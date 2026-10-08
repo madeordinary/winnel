@@ -207,8 +207,12 @@ acceptance.
   the fixed RTF subset used to isolate the earlier failure.
 - Content-free diagnostic logging reported successful Carbon handler
   installation and an active Open registration. Automated Command-Shift-Space
-  did not produce a shortcut delivery event. Physical-key delivery remains a
-  separate check; registration success alone is insufficient.
+  did not produce a shortcut delivery event. In the physical-key follow-up,
+  the tester reported that Command-Shift-Space worked; the log independently
+  recorded global Open delivery followed by a visible, key palette window.
+  This verifies default Open in the isolated build on this host. Custom
+  bindings, recorder conflicts, global Next and normal-launch acceptance
+  remain unverified.
 
 Application-source fingerprint: `6199dcf651655e22d83d92321169a978d0e27ace50c7d702ee114f6483781bd4`, using the per-file method above.
 Production executable SHA-256: `d20128d134cad2cd258317654c7a4a4df2173d760c4d87a9e92e31450804aefb`.
