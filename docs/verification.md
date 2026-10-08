@@ -124,7 +124,55 @@ and line breaks. The updated controls fit in the actual window. The producer
 built and passed ad-hoc signature verification. These observations validate the
 test input and destination, not Winnel's Copy as Plain Text action. A separate
 fixture build prepared the normal palette without constructing onboarding;
-inspection then reported a locked desktop, so its palette checks remain pending.
+inspection initially reported a locked desktop. The unlocked follow-up below
+records the later palette checks separately.
+
+## Native retrieval follow-up
+
+Recorded 2026-10-08 on macOS 27.0.1, arm64, using a named synthetic pasteboard
+and temporary encrypted storage. An isolated development build of the
+`9d4bcbd` application sources completed fixture onboarding at startup and added
+an app-reopen callback to show the palette. It also logged content-free window
+state. Copy, capture, keyboard routing, queue and panel behavior were unchanged;
+the production executable was not replaced. These observations do not establish
+normal onboarding or global Open-shortcut acceptance.
+
+- **Ordinary Copy, Copy as Plain Text and Shift-Return:** a supported RTF sample
+  was captured as Rich text. Ordinary Copy preserved RTF; the menu action and
+  Shift-Return produced only plain text plus the own-write marker, retaining all
+  92 UTF-8 bytes. Fixture Paste preserved Unicode, the URL and both line breaks.
+  Ordinary Copy of the same saved item subsequently restored RTF.
+- **Unsupported selections:** image and file-reference selections disabled
+  Copy as Plain Text. Shift-Return on an image reported the restriction and left
+  its image clipboard formats intact.
+- **Keyboard and queue:** native search typing, Command-A replacement, Up/Down
+  result selection and Return copying worked. Fresh reopen cleared the search.
+  In-app Copy Next completed a one-item queue, Back made it ready again, and
+  Escape removed it. Shift-Return preserved the ready queue's position. Active
+  and inactive Next labels followed the queue state; global key delivery was
+  not established.
+- **Pause/resume:** the 15-minute action displayed its dated deadline. A URL
+  copied while paused was absent after manual resume; a fresh subsequent color
+  sample was captured. Automatic deadline expiry, Until tomorrow and time-zone
+  transitions were not exercised.
+- **Saved stack and export:** creating a stack, adding one rich-text member,
+  switching Cards/List and showing/hiding the inspector worked. The inspector's
+  plain-text Copy retained all 92 bytes. The native versioned-JSON selection,
+  destination and confirmation flow wrote one `richText` item with schema
+  version 1; parsing the output confirmed exact text equality. This does not
+  cover mixed selections, image assets or export collision/cancellation paths.
+- **Retained failures and limits:** the original macOS-generated RTF sample was
+  reduced to plain text at capture because its formatting controls exceeded the
+  conservative allowlist. The producer now emits a fixed supported RTF subset;
+  the product compatibility limitation remains. Command-Shift-Space did not
+  reopen the palette through automation; the isolated reopen hook allowed the
+  other checks to proceed. Settings/onboarding inspection, composition,
+  multi-selection, VoiceOver, multiple displays and direct paste remain open.
+
+The producer build and ad-hoc signature checks passed. The replacement RTF was
+independently parsed to verify exact text equality and a bold font. The earlier
+165-test result remains the application test baseline; no application-source
+change or new full-suite result is claimed here.
 
 ## Remaining verification
 

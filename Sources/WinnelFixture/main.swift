@@ -74,14 +74,14 @@ import AppKit
     }
     @objc func copyRichText() {
         let text = "Synthetic bold text — café 🧪\nSecond line: https://example.com/winnel?sample=one%20two\n"
-        let attributed = NSAttributedString(string: text, attributes: [.font: NSFont.boldSystemFont(ofSize: 18)])
-        do {
-            let rtf = try attributed.data(from: NSRange(location: 0, length: attributed.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
-            editor.board.clearContents()
-            let richWritten = editor.board.setData(rtf, forType: .rtf)
-            let textWritten = editor.board.setString(text, forType: .string)
-            status.stringValue = richWritten && textWritten ? "Synthetic rich text copied: bold, Unicode and two lines" : "Synthetic rich text copy failed"
-        } catch { status.stringValue = "Synthetic RTF generation failed" }
+        // Use the supported RTF subset, independent of extra controls emitted by
+        // the current OS exporter. Both representations contain the same text.
+        let rtf = Data(#"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Helvetica;}}\f0\fs36\b Synthetic bold text \u8212? caf\u233? \u-10178?\u-8726?\par Second line: https://example.com/winnel?sample=one%20two\par }"#.utf8)
+        let item = NSPasteboardItem()
+        item.setData(rtf, forType: .rtf)
+        item.setString(text, forType: .string)
+        editor.board.clearContents()
+        status.stringValue = editor.board.writeObjects([item]) ? "Synthetic rich text copied: bold, Unicode and two lines" : "Synthetic rich text copy failed"
     }
     @objc func inspectClipboard() {
         let types = (editor.board.types ?? []).map(\.rawValue).sorted().joined(separator: ", ")
