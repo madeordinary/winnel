@@ -2,6 +2,16 @@
 
 Use a disposable fixture session started with `bash scripts/run-fixture.sh`. It uses a named synthetic pasteboard and temporary encrypted storage. Keep personal clipboard content and production libraries out of the run. Record the source fingerprint, executable hash, OS, keyboard layout, displays, exact steps, expected/actual results and failures. Automated tests and offscreen renders do not replace these observations.
 
+The producer's **Copy synthetic rich text** button writes a bold, two-line sample
+with Unicode and a URL in both RTF and plain-text formats. **Inspect synthetic
+clipboard** reports the named board's format identifiers and UTF-8 byte count.
+Before testing Winnel, expect `public.rtf`, plain-text formats and 92 UTF-8 bytes.
+After Winnel's ordinary Copy, rich text must remain available; after Copy as
+Plain Text or Shift-Return, RTF must be absent and all 92 text bytes must remain.
+macOS may expose equivalent plain-text aliases. Paste into the fixture editor to
+check the actual text and line breaks. The editor displays plain text, so its
+appearance alone does not prove that rich clipboard formats were removed.
+
 1. **Plain-text copy:** enable fixture capture explicitly, produce synthetic formatted text and select it. Invoke More → Copy as Plain Text, then read it through the fixture editor's named-board Paste. Repeat with Shift-Return, a long text item and a URL containing Unicode/percent escapes. Expect full text, no formatting, one palette dismissal and no queue advance. Ordinary Copy must still retain rich formats. Image/file and multiple selections must not enable plain-text copy. Start a delayed copy and change selection away/back, dismiss or lock; no stale write may appear.
 2. **Typing and composition:** use search arrows/Return normally, then repeat while an input method has marked text. The editor must own composition arrows/Return, and Shift-Return must not execute Copy until composition has ended. Check ordinary Command-C/V/A/Z in search and other text fields.
 3. **Display placement:** close the palette, move the pointer between each display, and reopen using Open. Expect centering inside that display's visible frame, without clipping behind the Dock/menu bar. Resize, close and reopen to check preferred size. Re-focus an already open palette and open while a sheet is active; its position and sheet selection must stay stable. Include a display left of/above the primary and unplug/reconnect where hardware is available.

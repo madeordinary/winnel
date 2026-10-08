@@ -45,7 +45,13 @@ import AppKit
         let fileButton = NSButton(title: "Copy synthetic file reference", target: self, action: #selector(copyFileReference))
         fileButton.setAccessibilityIdentifier("fixture-copy-file"); representations.addArrangedSubview(fileButton)
         root.addArrangedSubview(representations)
-        status = NSTextField(labelWithString: "No synthetic copies yet"); root.addArrangedSubview(status)
+        let richText = NSStackView(); richText.orientation = .horizontal; richText.spacing = 12
+        let richButton = NSButton(title: "Copy synthetic rich text", target: self, action: #selector(copyRichText))
+        richButton.setAccessibilityIdentifier("fixture-copy-rtf"); richText.addArrangedSubview(richButton)
+        let inspectButton = NSButton(title: "Inspect synthetic clipboard", target: self, action: #selector(inspectClipboard))
+        inspectButton.setAccessibilityIdentifier("fixture-inspect"); richText.addArrangedSubview(inspectButton)
+        root.addArrangedSubview(richText)
+        status = NSTextField(wrappingLabelWithString: "No synthetic copies yet"); root.addArrangedSubview(status)
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
         editor = FixtureTextView(frame: .init(x: 0,y: 0,width: 600,height: 200)); editor.isRichText = false
         editor.font = .monospacedSystemFont(ofSize: 15,weight: .regular)
@@ -65,6 +71,22 @@ import AppKit
         let board = editor.board
         board.clearContents(); board.setString(samples[counter % samples.count], forType: .string)
         counter += 1; status.stringValue = "Synthetic copy \(counter)"
+    }
+    @objc func copyRichText() {
+        let text = "Synthetic bold text — café 🧪\nSecond line: https://example.com/winnel?sample=one%20two\n"
+        let attributed = NSAttributedString(string: text, attributes: [.font: NSFont.boldSystemFont(ofSize: 18)])
+        do {
+            let rtf = try attributed.data(from: NSRange(location: 0, length: attributed.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+            editor.board.clearContents()
+            let richWritten = editor.board.setData(rtf, forType: .rtf)
+            let textWritten = editor.board.setString(text, forType: .string)
+            status.stringValue = richWritten && textWritten ? "Synthetic rich text copied: bold, Unicode and two lines" : "Synthetic rich text copy failed"
+        } catch { status.stringValue = "Synthetic RTF generation failed" }
+    }
+    @objc func inspectClipboard() {
+        let types = (editor.board.types ?? []).map(\.rawValue).sorted().joined(separator: ", ")
+        let bytes = editor.board.string(forType: .string)?.utf8.count ?? 0
+        status.stringValue = "Synthetic clipboard types: \(types.isEmpty ? "none" : types). UTF-8 text bytes: \(bytes)."
     }
     @objc func copyImage() {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 64, bitsPerPixel: 32) else { status.stringValue = "Synthetic PNG generation failed"; return }

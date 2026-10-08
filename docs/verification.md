@@ -117,6 +117,15 @@ environment and limits](native-inspection.md). Winnel's production sources and
 the previously verified executable were unchanged. This diagnoses an inspection
 blocker; it adds no product UI or VoiceOver acceptance.
 
+The subsequent synthetic producer update adds rich-text generation and a named
+clipboard inspector. Its native controls produced RTF and plain-text formats
+with 92 UTF-8 bytes, and fixture Command-V preserved the sample's Unicode, URL
+and line breaks. The updated controls fit in the actual window. The producer
+built and passed ad-hoc signature verification. These observations validate the
+test input and destination, not Winnel's Copy as Plain Text action. A separate
+fixture build prepared the normal palette without constructing onboarding;
+inspection then reported a locked desktop, so its palette checks remain pending.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.
