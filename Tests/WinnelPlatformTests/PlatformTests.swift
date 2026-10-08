@@ -166,6 +166,49 @@ final class PlatformTests: XCTestCase {
         XCTAssertEqual(LibraryState(items: [item]).search("synthetic").map(\.id), [item.id])
         XCTAssertEqual(try Combination.preview([.init(item: item, payload: payload)], format: .newline), text)
     }
+    @MainActor func testCocoaRTFRoundTripPreservesOriginalBytes() throws {
+        let board = NSPasteboard(name: .init("winnel-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let service = PasteboardService(pasteboard: board)
+        let text = "Synthetic bold text — café 🧪\nSecond line: https://example.com/winnel?sample=one%20two\n"
+        let colors: [NSColor?] = [nil, .textColor, NSColor(white: 0.3, alpha: 1),
+            NSColor(srgbRed: 0.2, green: 0.4, blue: 0.8, alpha: 1),
+            NSColor(displayP3Red: 0.2, green: 0.4, blue: 0.8, alpha: 1),
+            NSColor(calibratedRed: 0.2, green: 0.4, blue: 0.8, alpha: 1)]
+        for color in colors {
+            var attributes: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 18)]
+            if let color { attributes[.foregroundColor] = color }
+            let original = NSAttributedString(string: text, attributes: attributes)
+            let rich = try original.data(from: NSRange(location: 0, length: original.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+            for includePlainText in [false, true] {
+                let item = NSPasteboardItem(); item.setData(rich, forType: .rtf)
+                if includePlainText { item.setString(text, forType: .string) }
+                board.clearContents(); XCTAssertTrue(board.writeObjects([item]))
+                guard case let .captured(payload, _) = service.readSnapshot() else { return XCTFail("Cocoa text formatting should capture") }
+                XCTAssertEqual(payload.plainText, text)
+                XCTAssertEqual(payload.representations.first { $0.type == "public.rtf" }?.data, rich)
+                XCTAssertTrue(service.write(payload))
+                XCTAssertEqual(board.data(forType: .rtf), rich)
+                XCTAssertEqual(board.string(forType: .string), text)
+            }
+        }
+    }
+    func testCocoaRTFExtensionsStillRejectResourceDestinations() {
+        let policy = CapturePolicy()
+        let formatting = #"{\*\expandedcolortbl;\cssrgb\c0\c0\c0\cname textColor;}\pard\pardirnatural\partightenfactor0 "#
+        for resource in [
+            #"{\NeXTGraphic synthetic.png\width100\height100}"#,
+            #"{\field{\*\fldinst INCLUDEPICTURE "https://example.invalid/image"}}"#,
+            #"{\object\objdata 00}"#, #"{\pict\pngblip 00}"#,
+            #"{\filetbl file:///synthetic/private.txt}"#,
+            #"{\*\unknownDestination file:///synthetic/private.txt}"#, #"\bin4 test"#
+        ] {
+            for body in [formatting + resource, #"{\*\expandedcolortbl;"# + resource + "}"] {
+                XCTAssertNil(policy.plainTextFromSafeRTF(Data((#"{\rtf1\ansi "# + body + "}").utf8)))
+            }
+        }
+    }
     func testRTFExternalResourcesAndAttachmentsRejectedBeforeSystemParser() {
         let policy = CapturePolicy()
         for fixture in [

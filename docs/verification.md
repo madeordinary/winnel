@@ -174,6 +174,49 @@ independently parsed to verify exact text equality and a bold font. The earlier
 165-test result remains the application test baseline; no application-source
 change or new full-suite result is claimed here.
 
+## Cocoa RTF compatibility
+
+Recorded 2026-10-08 after the native retrieval follow-up exposed lost formatting
+in macOS-exported RTF. Capture now admits Cocoa's observed paragraph defaults
+and expanded color metadata. The original RTF bytes are retained. The lexical
+gate still scans every control, including controls nested inside color groups;
+external/resource destinations, embedded objects, images and binary data remain
+excluded. Apple's [RTF guide](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/AttributedStrings/Tasks/RTFAndAttrStrings.html)
+describes its extensions; the [wide-color example, slide 175](https://devstreaming-cdn.apple.com/videos/wwdc/2016/712ugi7vg8jznn3pc3u/712/712_working_with_wide_color.pdf#page=175)
+shows expanded color tables. This is explicit subset support, not arbitrary RTF
+acceptance.
+
+- The new regression failed before the fix: two tests ran, with 24 failed
+  rich-byte assertions. Afterward, all **30 platform tests** and the full
+  **167 XCTest tests** passed with zero failures, exit 0, under network denial.
+  Runtime Cocoa exports cover bold text, named system colors, gray, sRGB,
+  generic RGB and Display P3, with and without an explicit plain-text flavor.
+  Tests verify exact text and RTF byte preservation through capture and Copy.
+  Fourteen resource-bearing cases nested in or alongside the new metadata
+  remain rejected. The failed run is retained.
+- Optimized ad-hoc packaging and extracted signature, executable, license and
+  resource verification passed, including localization execution with network
+  and build-tree reads denied. No new offscreen render acceptance is claimed;
+  the change is limited to RTF admission and its test producer.
+- In the isolated startup/reopen build, the Cocoa-generated native sample was
+  captured as Rich text. Ordinary Copy retained RTF, the own-write marker and
+  all 92 UTF-8 text bytes. Copy as Plain Text and Shift-Return from the explicitly
+  focused search field removed RTF while retaining the complete text; fixture
+  Paste preserved Unicode, the URL and line breaks. Ordinary recopy restored
+  the original rich format. The producer again uses the OS exporter rather than
+  the fixed RTF subset used to isolate the earlier failure.
+- Content-free diagnostic logging reported successful Carbon handler
+  installation and an active Open registration. Automated Command-Shift-Space
+  did not produce a shortcut delivery event. Physical-key delivery remains a
+  separate check; registration success alone is insufficient.
+
+Application-source fingerprint: `6199dcf651655e22d83d92321169a978d0e27ace50c7d702ee114f6483781bd4`, using the per-file method above.
+Production executable SHA-256: `d20128d134cad2cd258317654c7a4a4df2173d760c4d87a9e92e31450804aefb`.
+Development ZIP SHA-256: `4371405b44d72241d45e6daef9e76dd75c1e7a34025b1b4a825270aac2a5b40b`.
+The isolated executable additionally contains fixture startup/reopen and
+content-free handler/window logging; it does not change dispatch or copy logic.
+No Developer ID signing, notarization or full PRD acceptance is implied.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.

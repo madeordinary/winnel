@@ -52,7 +52,11 @@ public struct CapturePolicy: Sendable {
             "super", "sub", "nosupersub", "caps", "scaps", "outl", "shad", "expnd", "expndtw", "kerning", "lang", "langfe", "loch", "hich", "dbch", "af",
             "emdash", "endash", "emspace", "enspace", "qmspace", "bullet", "lquote", "rquote", "ldblquote", "rdblquote",
             "paperw", "paperh", "margl", "margr", "margt", "margb", "vieww", "viewh", "viewkind", "viewscale", "fet",
-            "cocoartf", "cocoasubrtf", "cocoatextscaling", "cocoaplatform"]
+            "cocoartf", "cocoasubrtf", "cocoatextscaling", "cocoaplatform",
+            // Cocoa's paragraph defaults and expanded color metadata. Continue
+            // scanning every control inside these groups; no destination is skipped.
+            "pardirnatural", "partightenfactor", "expandedcolortbl", "c", "cname",
+            "cssrgb", "csgenericrgb", "csgray", "cspthree"]
         let bytes = [UInt8](data)
         var index = 0, depth = 0
         while index < bytes.count {

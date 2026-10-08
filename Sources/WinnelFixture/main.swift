@@ -74,9 +74,12 @@ import AppKit
     }
     @objc func copyRichText() {
         let text = "Synthetic bold text — café 🧪\nSecond line: https://example.com/winnel?sample=one%20two\n"
-        // Use the supported RTF subset, independent of extra controls emitted by
-        // the current OS exporter. Both representations contain the same text.
-        let rtf = Data(#"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0 Helvetica;}}\f0\fs36\b Synthetic bold text \u8212? caf\u233? \u-10178?\u-8726?\par Second line: https://example.com/winnel?sample=one%20two\par }"#.utf8)
+        // Exercise the current OS exporter, including Cocoa formatting metadata.
+        let attributed = NSAttributedString(string: text, attributes: [.font: NSFont.boldSystemFont(ofSize: 18)])
+        guard let rtf = try? attributed.data(from: NSRange(location: 0, length: attributed.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) else {
+            status.stringValue = "Synthetic RTF generation failed"; return
+        }
         let item = NSPasteboardItem()
         item.setData(rtf, forType: .rtf)
         item.setString(text, forType: .string)
