@@ -221,6 +221,39 @@ The isolated executable additionally contains fixture startup/reopen and
 content-free handler/window logging; it does not change dispatch or copy logic.
 No Developer ID signing, notarization or full PRD acceptance is implied.
 
+## Queue and keyboard follow-up
+
+Recorded 2026-10-08 using the same isolated `10aba0e` application build and
+synthetic producer identified above. No production source changed.
+
+- From palette search, Tab focused the result list and Shift-Down selected two
+  items. Copy and Copy as Plain Text were disabled for that selection. The
+  order-review sheet displayed both entries; Return dismissed it while retaining
+  selection. A typed stack name and Return created a two-item saved stack.
+- Reordering saved members was reflected in both Cards and List views. The
+  running queue kept its original order. Tabbing through the Library sidebar
+  into the member list enabled arrow selection and updated the inspector.
+  Pointer selection followed immediately by arrows did not move the selection
+  while the window retained focus; a complete keyboard-only flow is unverified.
+- In-app Next copied the two queued entries in order. Ordinary fixture Paste
+  delivered the exact plain text (30 UTF-8 bytes), then the rich sample's complete
+  text (92 bytes). The latter clipboard output retained RTF. Completion disabled
+  Next and showed its shortcut as inactive; Back restored a ready entry and the
+  active label. Escape removed the queue. Escape in a naming sheet dismissed
+  only the sheet, preserving the queue underneath.
+- An idle queue disappeared automatically during the five-minute follow-up,
+  leaving no empty queue strip. Observations were sampled; exact expiry latency
+  and Carbon unregistration were not measured.
+- Native export reviewed and wrote a versioned JSON file containing both saved
+  members in the reordered rich/plain sequence. Parsing the actual file verified
+  schema version 1, both kinds, exact text and line breaks, and no image assets.
+  Mixed image/file export and destination-collision behavior remain unverified.
+
+Automated global Next input did not visibly advance the queue. Physical Next
+delivery remains pending; in-app success and shortcut labels do not establish
+it. Recorder/conflicts, VoiceOver, lock/wake and direct-paste acceptance remain
+open. No new unit-suite or package run was needed for this observation-only pass.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.
