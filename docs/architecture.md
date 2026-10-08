@@ -15,5 +15,15 @@ Repository FIFO serialization spans actor suspension points. Main-actor controll
 ## Component relationships
 Payloads are shared by pins and ordered per-stack memberships, including membership-specific URLs. Queue retains bounded payload snapshots in RAM, is ephemeral and is canceled on lifecycle suspension/deletion. RAM-only recent payloads stay in process; deliberate saved references persist encrypted.
 
+## Retrieval conveniences
+
+Copy as Plain Text loads the authoritative stored payload and emits its supported text representation with Winnel's self-write marker. It does not change the saved original, copy timestamp or queue position. Selection changes, including a change away and back, revoke a pending copy; the controller rechecks operation and selection ownership immediately before writing. Palette Shift-Return is routed before normal submission and leaves marked-text composition to the editor.
+
+Fresh palette openings center on the display containing the pointer, using its visible frame and the primary display as fallback. Only the preferred size is remembered; programmatic clamping does not replace it. Re-focusing an already visible palette or preserving an attached sheet does not reposition it.
+
+Shortcut recording uses the existing key-code/modifier settings. The registry stages replacement bindings before releasing existing ones and reuses matching registrations when Open and Next swap. Registration failure preserves working bindings and does not save the draft. The Open binding remains registered during recording and routes its event to the recorder. Next is registered only while an unsuspended queue has an item ready; completion/cancel releases it and Back can register it again. Display labels reflect actual registrations. OS registration cannot detect every app or system conflict.
+
+English UI resources are compiler-extracted with explicit bundle lookup, separate from clipboard content and stored identifiers. Packaged apps load from their sealed Resources directory; [localization checks](localization.md) verify an extracted archive without build-tree access.
+
 ## Data flow
 Opt-in and lifecycle/exclusion/marker checks → stable allowlisted read with retained-payload limits (provider allocation is an explicitly accepted boundary under PRD v1.2 / ADR002) → deduplication and retention → authenticated encrypted persistence → local search/preview → explicit copy, validated paste or export. Error states pause capture and protect existing content.

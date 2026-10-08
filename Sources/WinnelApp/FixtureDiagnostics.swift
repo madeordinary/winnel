@@ -12,6 +12,8 @@ import WinnelCore
               directory.resolvingSymlinksInPath() == directory else { throw Failure.unsafeOutput }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let model = AppModel(fixtureMode: true)
+        // Inject display labels only; these renders do not establish hotkey registration.
+        model.activePaletteShortcut = ShortcutSpec.palette.displayName
         model.state = syntheticState()
         model.captureState = .disabled
         model.status = "Synthetic diagnostics: capture is off. No personal clipboard or stored library is loaded."
@@ -31,6 +33,7 @@ import WinnelCore
         queueModel.selectedIDs = [item.id]; queueModel.selectionOrder = [item.id]
         queueModel.injectFixturePreview(samplePreview, for: item.id)
         queueModel.queue = .init(entries: [.init(item: item, payload: samplePreview)], now: Date())
+        queueModel.activeNextShortcut = ShortcutSpec.next.displayName
         let filteredModel = AppModel(fixtureMode: true)
         filteredModel.state = model.state
         filteredModel.kindFilter = .richText
@@ -50,6 +53,7 @@ import WinnelCore
         let queued = stack.memberships.prefix(5).compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
         libraryQueueModel.queue = .init(entries: queued.map { .init(item: $0, payload: ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data($0.textPreview.utf8))])) }, now: Date())
         libraryQueueModel.queue?.recordDispatch(success: true, now: Date())
+        libraryQueueModel.activeNextShortcut = ShortcutSpec.next.displayName
         var captures: [String] = []
         let previousAppearance = NSApp.appearance
         defer { NSApp.appearance = previousAppearance }

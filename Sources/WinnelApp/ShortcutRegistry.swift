@@ -1,89 +1,163 @@
 import AppKit
 @preconcurrency import Carbon
 
-struct ShortcutSpec: Codable, Equatable {
+struct ShortcutSpec: Codable, Equatable, Hashable {
     var keyCode: UInt32
     var modifiers: UInt32
     static let palette = ShortcutSpec(keyCode: 49, modifiers: UInt32(cmdKey | shiftKey))
     static let next = ShortcutSpec(keyCode: 45, modifiers: UInt32(cmdKey | shiftKey))
-    var displayName: String {
-        let labels: [(Int, String)] = [(controlKey, "Control"), (optionKey, "Option"), (shiftKey, "Shift"), (cmdKey, "Command")]
+    static let supportedModifiers = UInt32(cmdKey | controlKey | optionKey | shiftKey)
+    init(keyCode: UInt32, modifiers: UInt32) { self.keyCode = keyCode; self.modifiers = modifiers }
+    init(event: NSEvent) {
+        keyCode = UInt32(event.keyCode)
+        modifiers = 0
+        for (flag, carbon): (NSEvent.ModifierFlags, Int) in [(.command, cmdKey), (.control, controlKey), (.option, optionKey), (.shift, shiftKey)] {
+            if event.modifierFlags.contains(flag) { modifiers |= UInt32(carbon) }
+        }
+    }
+    @MainActor var displayName: String {
+        let labels: [(Int, String)] = [(controlKey, String(localized: "Control", bundle: L10n.bundle)), (optionKey, String(localized: "Option", bundle: L10n.bundle)), (shiftKey, String(localized: "Shift", bundle: L10n.bundle)), (cmdKey, String(localized: "Command", bundle: L10n.bundle))]
         let keys = labels.filter { modifiers & UInt32($0.0) != 0 }.map(\.1)
-        let key = keyCode == 49 ? "Space" : keyCode == 45 ? "N" : "Key \(keyCode)"
-        return (keys + [key]).joined(separator: "–")
+        return (keys + [Self.keyLabel(keyCode)]).joined(separator: "–")
+    }
+    @MainActor static func keyLabel(_ code: UInt32) -> String {
+        let special: [UInt32: String] = [49: String(localized: "Space", bundle: L10n.bundle), 36: String(localized: "Return", bundle: L10n.bundle), 48: String(localized: "Tab", bundle: L10n.bundle), 53: String(localized: "Escape", bundle: L10n.bundle), 51: String(localized: "Delete", bundle: L10n.bundle), 76: String(localized: "Enter", bundle: L10n.bundle), 117: String(localized: "Forward Delete", bundle: L10n.bundle),
+            122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15", 106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20"]
+        if let label = special[code] { return label }
+        return layoutCharacter(code)?.uppercased() ?? String(localized: "Key \(code)", bundle: L10n.bundle)
+    }
+    @MainActor static func layoutCharacter(_ code: UInt32) -> String? {
+        guard code <= 127, let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+        var dead: UInt32 = 0, length = 0
+        var characters = [UniChar](repeating: 0, count: 8)
+        let result = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, characters.count, &length, &characters)
+        guard result == noErr, length > 0 else { return nil }
+        return String(utf16CodeUnits: characters, count: length)
+    }
+    /// Reject unmodified typing/navigation and common editing/application shortcuts.
+    /// OS registration cannot detect every shortcut claimed by another app.
+    @MainActor var isAllowed: Bool {
+        isAllowed(character: Self.layoutCharacter(keyCode))
+    }
+    func isAllowed(character: String?) -> Bool {
+        guard keyCode <= 127, modifiers & ~Self.supportedModifiers == 0,
+              modifiers & UInt32(cmdKey | controlKey) != 0,
+              ![36, 48, 51, 53, 76, 117, 123, 124, 125, 126].contains(keyCode) else { return false }
+        let editingModifiers = [UInt32(cmdKey), UInt32(cmdKey | shiftKey)]
+        if editingModifiers.contains(modifiers) {
+            if [0, 6, 7, 8, 9, 12, 13, 46, 4, 43].contains(keyCode) { return false }
+            if let character, ["a", "z", "x", "c", "v", "q", "w", "m", "h", ","].contains(character.lowercased()) { return false }
+        }
+        if [UInt32(controlKey), UInt32(controlKey | shiftKey)].contains(modifiers) {
+            // AppKit text movement/editing and cancellation in terminal-style editors.
+            if [0, 11, 8, 2, 14, 3, 4, 40, 37, 45, 31, 35, 17, 32, 9, 13, 16, 6].contains(keyCode) { return false }
+            if let character, ["a", "b", "c", "d", "e", "f", "h", "k", "l", "n", "o", "p", "t", "u", "v", "w", "y", "z"].contains(character.lowercased()) { return false }
+        }
+        if keyCode == 49 && [UInt32(cmdKey), UInt32(controlKey)].contains(modifiers) { return false }
+        return true
     }
 }
+
+@MainActor protocol HotKeyBackend {
+    func register(_ shortcut: ShortcutSpec, id: UInt32) -> Bool
+    func unregister(id: UInt32)
+}
+@MainActor private final class CarbonHotKeyBackend: HotKeyBackend {
+    private var references: [UInt32: EventHotKeyRef] = [:]
+    func register(_ shortcut: ShortcutSpec, id: UInt32) -> Bool {
+        var reference: EventHotKeyRef?
+        guard RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, EventHotKeyID(signature: 0x57696e6e, id: id), GetApplicationEventTarget(), 0, &reference) == noErr, let reference else { return false }
+        references[id] = reference; return true
+    }
+    func unregister(id: UInt32) { if let reference = references.removeValue(forKey: id) { UnregisterEventHotKey(reference) } }
+}
+
 @MainActor final class ShortcutRegistry {
-    private var registrations: [EventHotKeyRef] = []
-    private var activePair: (ShortcutSpec, ShortcutSpec)?
-    /// The Next shortcut macOS actually accepted, which can differ from the saved choice.
-    var activeNext: ShortcutSpec? { activePair?.1 }
+    private enum Action { case palette, next }
+    private struct Registration { var spec: ShortcutSpec; var action: Action }
+    private let backend: any HotKeyBackend
+    private var registrations: [UInt32: Registration] = [:]
+    private var configuredPair: (ShortcutSpec, ShortcutSpec)?
+    private var nextID: UInt32 = 1
     private var handler: EventHandlerRef?
+    private var nextEnabled = false
+    var recording = false
+    var activePalette: ShortcutSpec? { registrations.values.first { $0.action == .palette }?.spec }
+    var activeNext: ShortcutSpec? { registrations.values.first { $0.action == .next }?.spec }
     var onPalette: () -> Void = {}
     var onNext: () -> Void = {}
+    var onRecordedShortcut: (ShortcutSpec) -> Void = { _ in }
     private(set) var error: String?
-    init() {
+    init(backend: (any HotKeyBackend)? = nil) {
+        self.backend = backend ?? CarbonHotKeyBackend()
+        if backend != nil { return }
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let context = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var identifier = EventHotKeyID()
-            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier) == noErr else { return OSStatus(eventNotHandledErr) }
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier) == noErr,
+                  identifier.signature == 0x57696e6e else { return OSStatus(eventNotHandledErr) }
             let registry = Unmanaged<ShortcutRegistry>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated { if identifier.id == 1 { registry.onPalette() }; if identifier.id == 2 { registry.onNext() } }
+            MainActor.assumeIsolated { registry.invoke(id: identifier.id) }
             return noErr
         }, 1, &event, context, &handler)
     }
-    @discardableResult func configure(palette: ShortcutSpec, next: ShortcutSpec) -> Bool {
-        guard palette != next, ![palette, next].contains(where: { $0.keyCode == 9 && $0.modifiers == UInt32(cmdKey) }),
-              [palette, next].allSatisfy({ $0.modifiers & UInt32(cmdKey | controlKey | optionKey) != 0 }) else {
-            error = "Choose two distinct shortcuts with Command, Control or Option. Command-V is reserved for normal paste."; return false
-        }
-        let previous = activePair
-        unregister()
-        for (index, shortcut) in [palette, next].enumerated() {
-            var reference: EventHotKeyRef?
-            let result = RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, EventHotKeyID(signature: 0x57696e6e, id: UInt32(index + 1)), GetApplicationEventTarget(), 0, &reference)
-            guard result == noErr, let reference else {
-                unregister(); activePair = nil
-                let restored = previous.map { configure(palette: $0.0, next: $0.1) } ?? false
-                error = restored ? "A shortcut is unavailable. The previous working shortcuts were restored." : "Shortcuts are unavailable. Open Winnel from the menu bar and choose different shortcuts in Settings."; return false
-            }
-            registrations.append(reference)
-        }
-        activePair = (palette, next); error = nil; return true
+    func invoke(id: UInt32) {
+        guard let registration = registrations[id] else { return }
+        if recording { onRecordedShortcut(registration.spec); return }
+        if registration.action == .palette { onPalette() } else if nextEnabled { onNext() }
     }
-    func unregister() { for reference in registrations { UnregisterEventHotKey(reference) }; registrations.removeAll() }
-}
-
-import SwiftUI
-extension Notification.Name { static let winnelShortcutsChanged = Notification.Name("WinnelShortcutsChanged") }
-struct ShortcutSettingsView: View {
-    @ObservedObject var model: AppModel
-    @State private var paletteModifiers = UInt32(cmdKey | shiftKey)
-    @State private var nextModifiers = UInt32(cmdKey | shiftKey)
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Keyboard shortcuts").font(.headline)
-            Picker("Open palette (Space)", selection: $paletteModifiers) { choices }
-            Picker("Queue Next (N)", selection: $nextModifiers) { choices }
-            Button("Apply shortcuts") {
-                model.updateSettings { settings in
-                    settings.paletteShortcutKeyCode = 49; settings.paletteShortcutModifiers = paletteModifiers
-                    settings.nextShortcutKeyCode = 45; settings.nextShortcutModifiers = nextModifiers
+    /// Stage replacements while old bindings stay live. Reuse registrations by spec to
+    /// support swapping Open/Next; a failed stage removes only its own new registrations.
+    @discardableResult func configure(palette: ShortcutSpec, next: ShortcutSpec, validateInactiveNext: Bool = true) -> Bool {
+        guard palette != next, palette.isAllowed, next.isAllowed else {
+            error = String(localized: "Choose distinct shortcuts with Command or Control. Editing and system navigation keys are reserved.", bundle: L10n.bundle); return false
+        }
+        if configuredPair?.0 == palette, configuredPair?.1 == next, activePalette == palette,
+           nextEnabled ? activeNext == next : activeNext == nil { error = nil; return true }
+        var staged: [UInt32: Registration] = [:]
+        var created: [UInt32] = []
+        let requested: [(ShortcutSpec, Action)] = [(palette, .palette)] + ((nextEnabled || validateInactiveNext) ? [(next, .next)] : [])
+        for (spec, action) in requested {
+            if let existing = registrations.first(where: { $0.value.spec == spec }) {
+                staged[existing.key] = .init(spec: spec, action: action)
+            } else {
+                let id = nextID; nextID += 1
+                guard backend.register(spec, id: id) else {
+                    created.forEach { backend.unregister(id: $0) }
+                    error = String(localized: "A shortcut is unavailable. Existing working shortcuts remain unchanged. Try a different combination.", bundle: L10n.bundle)
+                    return false
                 }
+                created.append(id); staged[id] = .init(spec: spec, action: action)
             }
-            Text("Normal Command-V always belongs to macOS. Shortcut conflicts appear in the status message.").font(.caption).foregroundStyle(.secondary)
-        }.onAppear {
-            paletteModifiers = model.state.settings.paletteShortcutModifiers
-            nextModifiers = model.state.settings.nextShortcutModifiers
         }
-    }
-    private var choices: some View {
-        Group {
-            Text("Command Shift").tag(UInt32(cmdKey | shiftKey))
-            Text("Control Option").tag(UInt32(controlKey | optionKey))
-            Text("Command Option").tag(UInt32(cmdKey | optionKey))
+        for id in registrations.keys where staged[id] == nil { backend.unregister(id: id) }
+        if !nextEnabled {
+            for (id, registration) in staged where registration.action == .next { backend.unregister(id: id); staged.removeValue(forKey: id) }
         }
+        registrations = staged; configuredPair = (palette, next); error = nil
+        return true
     }
+    @discardableResult func setNextEnabled(_ enabled: Bool) -> Bool {
+        guard enabled != nextEnabled || (enabled && activeNext == nil) else { return true }
+        nextEnabled = enabled
+        if !enabled {
+            for (id, registration) in registrations where registration.action == .next { backend.unregister(id: id); registrations.removeValue(forKey: id) }
+            return true
+        }
+        guard let pair = configuredPair else { return false }
+        let success = configure(palette: pair.0, next: pair.1, validateInactiveNext: false)
+        if !success { error = String(localized: "Next shortcut unavailable. Use Next in Winnel or its menu-bar menu, or choose another shortcut.", bundle: L10n.bundle) }
+        return success
+    }
+    func unregister() { for id in registrations.keys { backend.unregister(id: id) }; registrations.removeAll() }
+    func removeDisallowedBindings() {
+        for (id, registration) in registrations where !registration.spec.isAllowed { backend.unregister(id: id); registrations.removeValue(forKey: id) }
+    }
+    func shutdown() { unregister(); if let handler { RemoveEventHandler(handler); self.handler = nil } }
 }

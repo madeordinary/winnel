@@ -16,7 +16,10 @@ struct LibraryView: View {
     @State private var export = false
     @State private var presentation: MemberPresentation
     @State private var inspectorVisible: Bool
-    enum MemberPresentation: String, CaseIterable { case cards = "Cards", list = "List" }
+    enum MemberPresentation: String, CaseIterable {
+        case cards = "Cards", list = "List"
+        var label: String { self == .cards ? String(localized: "Cards", bundle: L10n.bundle) : String(localized: "List", bundle: L10n.bundle) }
+    }
     init(model: AppModel, initialStackID: UUID? = nil, initialMemberID: UUID? = nil, initialPresentation: MemberPresentation = .cards) {
         self.model = model
         _stackID = State(initialValue: initialStackID)
@@ -39,10 +42,10 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text("Saved stacks").font(.headline)
+                    Text(String(localized: "Saved stacks", bundle: L10n.bundle)).font(.headline)
                     Spacer()
                     Button { create = true } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless).help("Create an empty named stack").accessibilityLabel("New stack")
+                        .buttonStyle(.borderless).help(String(localized: "Create an empty named stack", bundle: L10n.bundle)).accessibilityLabel(String(localized: "New stack", bundle: L10n.bundle))
                 }.padding(16)
                 Divider()
                 List(model.state.stacks, selection: $stackID) { stack in
@@ -50,9 +53,9 @@ struct LibraryView: View {
                         Image(systemName: "square.stack").foregroundStyle(.secondary).accessibilityHidden(true)
                         Text(stack.name).lineLimit(2).foregroundStyle(Color(nsColor: .labelColor))
                         Spacer(minLength: 4)
-                        Text("\(stack.memberships.count)").font(.caption.monospacedDigit())
+                        Text(String(localized: "\(stack.memberships.count)", bundle: L10n.bundle)).font(.caption.monospacedDigit())
                             .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                            .accessibilityLabel("\(stack.memberships.count) items")
+                            .accessibilityLabel(String(localized: "\(stack.memberships.count) items", bundle: L10n.bundle))
                     }.padding(.horizontal, 8).padding(.vertical, 6)
                         .background {
                             if stackID == stack.id {
@@ -63,8 +66,8 @@ struct LibraryView: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(stackID == stack.id ? WinnelStyle.accent.opacity(0.65) : Color.clear, lineWidth: 1))
                         .tag(stack.id).accessibilityElement(children: .combine)
                         .listRowSeparator(.hidden).listRowBackground(Color.clear)
-                }.listStyle(.plain).scrollContentBackground(.hidden).accessibilityLabel("Saved stacks")
-                Text("\(model.state.stacks.count) saved \(model.state.stacks.count == 1 ? "stack" : "stacks")")
+                }.listStyle(.plain).scrollContentBackground(.hidden).accessibilityLabel(String(localized: "Saved stacks", bundle: L10n.bundle))
+                Text(String(localized: "Saved stacks: \(model.state.stacks.count)", bundle: L10n.bundle))
                     .font(.caption).foregroundStyle(.secondary).padding(16)
             }.background(WinnelStyle.canvas).frame(minWidth: 180, idealWidth: 210, maxWidth: 240)
             if let stack {
@@ -80,12 +83,12 @@ struct LibraryView: View {
                                 }
                             }
                             if !stack.memberships.isEmpty && !stackCanCombine {
-                                Text("Combine supports text and links. This stack includes an unsupported item; you can still export the stack.")
+                                Text(String(localized: "Combine supports text and links. This stack includes an unsupported item; you can still export the stack.", bundle: L10n.bundle))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }.padding(.horizontal, 16).padding(.vertical, 10).background(WinnelStyle.surface)
                         Divider()
-                        if stack.memberships.isEmpty { EmptyLibraryView(title: "Ready to collect", description: "Select clipboard items in the palette, then choose Add to stack. An item can belong to several stacks.", symbol: "square.stack") }
+                        if stack.memberships.isEmpty { EmptyLibraryView(title: String(localized: "Ready to collect", bundle: L10n.bundle), description: String(localized: "Select clipboard items in the palette, then choose Add to stack. An item can belong to several stacks.", bundle: L10n.bundle), symbol: "square.stack") }
                         else {
                             HSplitView {
                                 Group {
@@ -100,8 +103,8 @@ struct LibraryView: View {
                         if model.queue != nil { Divider(); QueueStatusView(model: model).padding(12).background(WinnelStyle.accent.opacity(0.05)) }
                     }.frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
                 }
-            } else if model.state.stacks.isEmpty { EmptyLibraryView(title: "Gather what belongs together", description: "Make a named stack of excerpts, links, images or file references. Items are shared, so removing one membership leaves other stacks intact.", symbol: "square.stack.3d.up") }
-            else { EmptyLibraryView(title: "Choose a stack", description: "Select a saved stack on the left to see its items in order.", symbol: "sidebar.left") }
+            } else if model.state.stacks.isEmpty { EmptyLibraryView(title: String(localized: "Gather what belongs together", bundle: L10n.bundle), description: String(localized: "Make a named stack of excerpts, links, images or file references. Items are shared, so removing one membership leaves other stacks intact.", bundle: L10n.bundle), symbol: "square.stack.3d.up") }
+            else { EmptyLibraryView(title: String(localized: "Choose a stack", bundle: L10n.bundle), description: String(localized: "Select a saved stack on the left to see its items in order.", bundle: L10n.bundle), symbol: "sidebar.left") }
         }
         .background(WinnelStyle.canvas)
         .frame(minWidth: 900, minHeight: 500).tint(WinnelStyle.accent)
@@ -116,18 +119,18 @@ struct LibraryView: View {
             if let memberID, ids != [memberID] { self.memberID = nil }
         }
         .onChange(of: stackID) { _, _ in memberID = nil }
-        .sheet(isPresented: $create) { NamedTextSheet(title: "New saved stack", fieldLabel: "Stack name", actionLabel: "Create stack", initialValue: "") { name in model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name) } }
-        .sheet(isPresented: $rename) { NamedTextSheet(title: "Rename stack", fieldLabel: "Stack name", actionLabel: "Save", initialValue: stack?.name ?? "") { if let id = stackID { model.renameStack(id, name: $0) } } }
+        .sheet(isPresented: $create) { NamedTextSheet(title: String(localized: "New saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { name in model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name) } }
+        .sheet(isPresented: $rename) { NamedTextSheet(title: String(localized: "Rename stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Save", bundle: L10n.bundle), initialValue: stack?.name ?? "") { if let id = stackID { model.renameStack(id, name: $0) } } }
         .sheet(isPresented: $associate) { AssociationSheet(model: model, stackID: stackID, itemID: memberID) }
         .sheet(isPresented: $combine) { CombinationSheet(model: model, stackID: stackID) }
         .sheet(isPresented: $export) { ExportOptionsSheet(model: model, stackID: stackID) }
-        .alert("Delete this stack?", isPresented: $confirmDeleteStack) { Button("Cancel", role: .cancel) {}; Button("Delete stack", role: .destructive) { if let id = stackID { model.deleteStack(id) }; stackID = nil } } message: {
+        .alert(String(localized: "Delete this stack?", bundle: L10n.bundle), isPresented: $confirmDeleteStack) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Delete stack", bundle: L10n.bundle), role: .destructive) { if let id = stackID { model.deleteStack(id) }; stackID = nil } } message: {
             let removed = stackID.map(model.itemsRemovedByDeletingStack) ?? 0
-            Text("Only this stack is removed. Pins, other stack memberships and eligible recent items remain." + (removed > 0 ? " \(removed) \(removed == 1 ? "item has" : "items have") no other saved reference and \(removed == 1 ? "is" : "are") no longer kept in recent history, so \(removed == 1 ? "it" : "they") will be removed from Winnel." : ""))
+            Text(String(localized: "Only this stack is removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle) + (removed > 0 ? String(localized: " Items with no remaining saved reference or eligible recent copy will also be removed from Winnel. Items to remove: \(removed).", bundle: L10n.bundle) : ""))
         }
-        .alert("Unpin and remove this item?", isPresented: $confirmUnpin) { Button("Cancel", role: .cancel) {}; Button("Unpin and remove", role: .destructive) { if let id = memberID { model.togglePin(id) } } } message: { Text("It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.") }
-        .alert("Remove from stack and delete?", isPresented: $confirmRemoveMember) { Button("Cancel", role: .cancel) {}; Button("Remove", role: .destructive) { removeSelectedMember() } } message: { Text("This is the item's last saved reference and it is no longer kept in recent history, so it will be removed from Winnel.") }
-        .alert("Delete this item everywhere?", isPresented: $confirmDeleteItem) { Button("Cancel", role: .cancel) {}; Button("Delete everywhere", role: .destructive) { if let id = memberID { model.deleteEverywhere(id) }; memberID = nil } } message: { Text("Remove from recent history, pins and all affected stacks: \(memberID.map { model.state.affectedStacks(for: $0).map(\.name).joined(separator: ", ") } ?? ""). Original files and exports remain.") }
+        .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: $confirmUnpin) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) { if let id = memberID { model.togglePin(id) } } } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }
+        .alert(String(localized: "Remove from stack and delete?", bundle: L10n.bundle), isPresented: $confirmRemoveMember) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Remove", bundle: L10n.bundle), role: .destructive) { removeSelectedMember() } } message: { Text(String(localized: "This is the item's last saved reference and it is no longer kept in recent history, so it will be removed from Winnel.", bundle: L10n.bundle)) }
+        .alert(String(localized: "Delete this item everywhere?", bundle: L10n.bundle), isPresented: $confirmDeleteItem) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Delete everywhere", bundle: L10n.bundle), role: .destructive) { if let id = memberID { model.deleteEverywhere(id) }; memberID = nil } } message: { Text(String(localized: "Remove from recent history, pins and all affected stacks: \(memberID.map { model.state.affectedStacks(for: $0).map(\.name).joined(separator: ", ") } ?? ""). Original files and exports remain.", bundle: L10n.bundle)) }
     }
     private func memberCards(_ stack: SavedStack) -> some View {
         ScrollViewReader { proxy in
@@ -144,12 +147,12 @@ struct LibraryView: View {
                                     HStack {
                                         Label(item.kind.label, systemImage: item.kind.symbol).font(.caption.weight(.medium))
                                         Spacer()
-                                        Text("\(index + 1)").font(.caption.monospacedDigit())
+                                        Text(String(localized: "\(index + 1)", bundle: L10n.bundle)).font(.caption.monospacedDigit())
                                     }.foregroundStyle(.secondary)
                                     Text(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview))
                                         .font(.body).lineLimit(5).frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
                                     HStack {
-                                        Text(item.source.name ?? "Unknown source").lineLimit(1)
+                                        Text(item.source.name ?? String(localized: "Unknown source", bundle: L10n.bundle)).lineLimit(1)
                                         if item.source.confidence == .inferred { Text("(inferred)") }
                                         Spacer(minLength: 0)
                                         if item.isPinned { Image(systemName: "pin.fill") }
@@ -157,14 +160,14 @@ struct LibraryView: View {
                                 }.foregroundStyle(Color(nsColor: .labelColor))
                                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                                .accessibilityLabel("Item \(index + 1), \(item.kind.label): \(WinnelStyle.displayText(item.textPreview))")
-                                .accessibilityHint("Select and open the item inspector. This does not copy the item.")
+                                .accessibilityLabel(String(localized: "Item \(index + 1), \(item.kind.label): \(WinnelStyle.displayText(item.textPreview))", bundle: L10n.bundle))
+                                .accessibilityHint(String(localized: "Select and open the item inspector. This does not copy the item.", bundle: L10n.bundle))
                                 .accessibilityAddTraits(memberID == item.id ? .isSelected : [])
                             HStack {
                                 reorderButtons(stackID: stack.id, itemID: item.id, index: index, count: stack.memberships.count)
                                 Spacer()
                                 if membership.associatedURL != nil {
-                                    Image(systemName: "link").foregroundStyle(.secondary).accessibilityLabel("Associated link")
+                                    Image(systemName: "link").foregroundStyle(.secondary).accessibilityLabel(String(localized: "Associated link", bundle: L10n.bundle))
                                 }
                             }
                         }.padding(14).background(WinnelStyle.surface, in: RoundedRectangle(cornerRadius: 10))
@@ -173,8 +176,8 @@ struct LibraryView: View {
                     }
                 }
             }.padding(16)
-        }.accessibilityLabel("Ordered stack cards")
-            .accessibilityHint("Select a card to open it in the inspector. Switch to List for arrow-key navigation.")
+        }.accessibilityLabel(String(localized: "Ordered stack cards", bundle: L10n.bundle))
+            .accessibilityHint(String(localized: "Select a card to open it in the inspector. Switch to List for arrow-key navigation.", bundle: L10n.bundle))
             .onAppear { if let memberID { proxy.scrollTo(memberID, anchor: .center) } }
             .onChange(of: memberID) { _, id in if let id { proxy.scrollTo(id, anchor: .center) } }
             .onChange(of: inspectorVisible) { _, _ in if let memberID { proxy.scrollTo(memberID, anchor: .center) } }
@@ -186,24 +189,24 @@ struct LibraryView: View {
                 if let item = model.state.items.first(where: { $0.id == membership.itemID }) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .top, spacing: 10) {
-                            Text("\(index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 20).padding(.top, 8)
+                            Text(String(localized: "\(index + 1)", bundle: L10n.bundle)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 20).padding(.top, 8)
                             ItemRow(item: item, isSelected: memberID == item.id)
                         }
                         HStack {
                             reorderButtons(stackID: stack.id, itemID: item.id, index: index, count: stack.memberships.count)
-                            if membership.associatedURL != nil { Label("Associated link", systemImage: "link").font(.caption).foregroundStyle(.secondary) }
+                            if membership.associatedURL != nil { Label(String(localized: "Associated link", bundle: L10n.bundle), systemImage: "link").font(.caption).foregroundStyle(.secondary) }
                         }
                     }.tag(item.id).padding(.vertical, 3).listRowSeparator(.hidden).listRowBackground(Color.clear)
                 }
             }
-        }.listStyle(.plain).scrollContentBackground(.hidden).accessibilityLabel("Ordered stack items")
+        }.listStyle(.plain).scrollContentBackground(.hidden).accessibilityLabel(String(localized: "Ordered stack items", bundle: L10n.bundle))
     }
     private func reorderButtons(stackID: UUID, itemID: UUID, index: Int, count: Int) -> some View {
         HStack(spacing: 8) {
             Button { move(stackID: stackID, itemID: itemID, by: -1) } label: { Image(systemName: "arrow.up") }
-                .disabled(index == 0).accessibilityLabel("Move item \(index + 1) up")
+                .disabled(index == 0).accessibilityLabel(String(localized: "Move item \(index + 1) up", bundle: L10n.bundle))
             Button { move(stackID: stackID, itemID: itemID, by: 1) } label: { Image(systemName: "arrow.down") }
-                .disabled(index + 1 == count).accessibilityLabel("Move item \(index + 1) down")
+                .disabled(index + 1 == count).accessibilityLabel(String(localized: "Move item \(index + 1) down", bundle: L10n.bundle))
         }.buttonStyle(.borderless)
     }
     @ViewBuilder private var memberDetail: some View {
@@ -213,7 +216,7 @@ struct LibraryView: View {
                     HStack(spacing: 10) {
                         ClipTypeBadge(kind: item.kind)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Saved item").font(.headline)
+                            Text(String(localized: "Saved item", bundle: L10n.bundle)).font(.headline)
                             Text(item.kind.label).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -222,62 +225,63 @@ struct LibraryView: View {
                         PayloadPreviewView(item: item, payload: model.previewPayload, thumbnailData: model.previewThumbnailData, thumbnailFinished: model.previewThumbnailFinished)
                     }
                     HStack {
-                        Button { model.copySelected() } label: { Label("Copy", systemImage: "doc.on.doc") }
+                        Button { model.copySelected() } label: { Label(String(localized: "Copy", bundle: L10n.bundle), systemImage: "doc.on.doc") }
                             .buttonStyle(.borderedProminent)
-                        Button(item.isPinned ? "Unpin" : "Pin") { if item.isPinned && model.unpinWouldRemove(item.id) { confirmUnpin = true } else { model.togglePin(item.id) } }
+                        Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copySelected(asPlainText: true) }.disabled(!model.canCopyPlainText)
+                        Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { if item.isPinned && model.unpinWouldRemove(item.id) { confirmUnpin = true } else { model.togglePin(item.id) } }
                         Spacer()
                     }
                     WinnelCard {
-                        Text("Details").font(.headline)
+                        Text(String(localized: "Details", bundle: L10n.bundle)).font(.headline)
                         ItemMetadataView(item: item)
                     }
                     WinnelCard {
-                        Text("Source link").font(.headline)
+                        Text(String(localized: "Source link", bundle: L10n.bundle)).font(.headline)
                         if let url = stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL {
                             Text(url).textSelection(.enabled).font(.callout)
                         } else {
-                            Text("No associated URL").font(.callout).foregroundStyle(.secondary)
+                            Text(String(localized: "No associated URL", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
                         }
-                        Button("Associate a URL…") { associate = true }
-                        Text("This is an explicit citation for this stack membership. Winnel never discovers a page URL from nearby clips.")
+                        Button(String(localized: "Associate a URL…", bundle: L10n.bundle)) { associate = true }
+                        Text(String(localized: "This is an explicit citation for this stack membership. Winnel never discovers a page URL from nearby clips.", bundle: L10n.bundle))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Divider()
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Manage membership").font(.headline)
-                        Button("Remove from this stack") { if let id = stackID, model.stackRemovalWouldRemove(stackID: id, itemID: item.id) { confirmRemoveMember = true } else { removeSelectedMember() } }
-                        Text("Other stack memberships and pins remain.").font(.caption).foregroundStyle(.secondary)
-                        Button("Delete everywhere…", role: .destructive) { confirmDeleteItem = true }
+                        Text(String(localized: "Manage membership", bundle: L10n.bundle)).font(.headline)
+                        Button(String(localized: "Remove from this stack", bundle: L10n.bundle)) { if let id = stackID, model.stackRemovalWouldRemove(stackID: id, itemID: item.id) { confirmRemoveMember = true } else { removeSelectedMember() } }
+                        Text(String(localized: "Other stack memberships and pins remain.", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
+                        Button(String(localized: "Delete everywhere…", bundle: L10n.bundle), role: .destructive) { confirmDeleteItem = true }
                     }
                 }.padding(20)
             }
-        } else { EmptyLibraryView(title: "Inspect a saved item", description: "Select an item to copy it, pin it or associate a URL.", symbol: "doc.text.magnifyingglass") }
+        } else { EmptyLibraryView(title: String(localized: "Inspect a saved item", bundle: L10n.bundle), description: String(localized: "Select an item to copy it, pin it or associate a URL.", bundle: L10n.bundle), symbol: "doc.text.magnifyingglass") }
     }
     private func removeSelectedMember() { if let id = stackID, let itemID = memberID { model.removeFromStack(id, itemID: itemID) }; memberID = nil }
     private func stackTitle(_ stack: SavedStack) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(stack.name).font(.title3.weight(.semibold)).lineLimit(1)
-            Text("\(stack.memberships.count) \(stack.memberships.count == 1 ? "item" : "items")").font(.caption).foregroundStyle(.secondary).fixedSize()
+            Text(L10n.itemCount(stack.memberships.count)).font(.caption).foregroundStyle(.secondary).fixedSize()
         }
     }
     private func stackActions(_ stack: SavedStack) -> some View {
         HStack(spacing: 8) {
-            Button { selectWholeStack(); model.prepareCombination(format: .newline, stackID: stack.id); combine = true } label: { Label("Combine…", systemImage: "text.badge.plus") }
+            Button { selectWholeStack(); model.prepareCombination(format: .newline, stackID: stack.id); combine = true } label: { Label(String(localized: "Combine…", bundle: L10n.bundle), systemImage: "text.badge.plus") }
                 .disabled(!stackCanCombine)
-            Button { selectWholeStack(); export = true } label: { Label("Export…", systemImage: "square.and.arrow.up") }
+            Button { selectWholeStack(); export = true } label: { Label(String(localized: "Export…", bundle: L10n.bundle), systemImage: "square.and.arrow.up") }
                 .disabled(stack.memberships.isEmpty)
-            Button { selectWholeStack(); model.startQueue(mode: .copy) } label: { Label("Start Queue", systemImage: "list.number") }
-                .disabled(stack.memberships.isEmpty).help("Copy this stack's items one at a time with the Next shortcut")
-            Menu { Button("Rename…") { rename = true }; Divider(); Button("Delete stack…", role: .destructive) { confirmDeleteStack = true } } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Stack actions")
+            Button { selectWholeStack(); model.startQueue(mode: .copy) } label: { Label(String(localized: "Start Queue", bundle: L10n.bundle), systemImage: "list.number") }
+                .disabled(stack.memberships.isEmpty).help(String(localized: "Copy this stack's items one at a time with the Next shortcut", bundle: L10n.bundle))
+            Menu { Button(String(localized: "Rename…", bundle: L10n.bundle)) { rename = true }; Divider(); Button(String(localized: "Delete stack…", bundle: L10n.bundle), role: .destructive) { confirmDeleteStack = true } } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel(String(localized: "Stack actions", bundle: L10n.bundle))
         }.fixedSize()
     }
     private var presentationControls: some View {
         HStack(spacing: 8) {
-            Picker("View", selection: $presentation) { ForEach(MemberPresentation.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+            Picker(String(localized: "View", bundle: L10n.bundle), selection: $presentation) { ForEach(MemberPresentation.allCases, id: \.self) { Text($0.label).tag($0) } }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 110)
             Toggle(isOn: $inspectorVisible) { Image(systemName: "sidebar.right") }
-                .toggleStyle(.button).help("Show or hide item inspector").accessibilityLabel("Item inspector")
+                .toggleStyle(.button).help(String(localized: "Show or hide item inspector", bundle: L10n.bundle)).accessibilityLabel(String(localized: "Item inspector", bundle: L10n.bundle))
         }.fixedSize()
     }
     private func selectWholeStack() { let ids = stack?.memberships.map(\.itemID) ?? []; model.selectedIDs = Set(ids); model.selectionOrder = ids }
@@ -299,10 +303,10 @@ struct AssociationSheet: View {
     private var valid: Bool { guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased() else { return false }; return ["http", "https", "mailto"].contains(scheme) }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            WinnelSectionHeader(title: "Associate a URL", subtitle: "Provide the source link yourself. This association belongs only to this stack membership.", symbol: "link")
-            TextField("https://example.com/source", text: $url).textFieldStyle(.roundedBorder).accessibilityLabel("Associated URL")
-            if !url.isEmpty && !valid { Text("Enter an HTTP, HTTPS or mailto URL.").font(.callout).foregroundStyle(.red) }
-            HStack { Button("Remove association") { save(nil) }; Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button("Save link") { save(url) }.keyboardShortcut(.defaultAction).disabled(!valid) }
+            WinnelSectionHeader(title: String(localized: "Associate a URL", bundle: L10n.bundle), subtitle: String(localized: "Provide the source link yourself. This association belongs only to this stack membership.", bundle: L10n.bundle), symbol: "link")
+            TextField("https://example.com/source", text: $url).textFieldStyle(.roundedBorder).accessibilityLabel(String(localized: "Associated URL", bundle: L10n.bundle))
+            if !url.isEmpty && !valid { Text(String(localized: "Enter an HTTP, HTTPS or mailto URL.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.red) }
+            HStack { Button(String(localized: "Remove association", bundle: L10n.bundle)) { save(nil) }; Spacer(); Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }.keyboardShortcut(.cancelAction); Button(String(localized: "Save link", bundle: L10n.bundle)) { save(url) }.keyboardShortcut(.defaultAction).disabled(!valid) }
         }.padding(24).frame(minWidth: 450).onAppear { url = model.state.stacks.first { $0.id == stackID }?.memberships.first { $0.itemID == itemID }?.associatedURL ?? "" }
     }
     private func save(_ value: String?) { if let stackID, let itemID { model.associateURL(stackID: stackID, itemID: itemID, url: value) }; dismiss() }

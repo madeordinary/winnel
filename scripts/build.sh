@@ -19,6 +19,9 @@ for product in Winnel WinnelFixture; do
   cp "$bin_path/$product" "$app_path/Contents/MacOS/$product"
   cp "$PWD/build/Winnel.icns" "$app_path/Contents/Resources/Winnel.icns"
   cp "$PWD/LICENSE" "$app_path/Contents/Resources/LICENSE.txt"
+  if [ "$product" = Winnel ]; then
+    /usr/bin/ditto "$bin_path/Winnel_WinnelApp.bundle" "$app_path/Contents/Resources/Winnel_WinnelApp.bundle"
+  fi
   bundle_id="org.madeordinary.winnel"
   agent_app='<true/>'
   if [ "$product" = WinnelFixture ]; then bundle_id="org.madeordinary.winnel.fixture"; agent_app='<false/>'; fi
@@ -34,6 +37,7 @@ for product in Winnel WinnelFixture; do
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key>$agent_app
 <key>NSHighResolutionCapable</key><true/>

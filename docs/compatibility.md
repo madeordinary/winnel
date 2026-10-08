@@ -2,6 +2,8 @@
 
 Maintainer-recorded verification for application source `590589742b217d0f0a0d39cae558aaccae201a7a`: **123 offline tests passed**, local ad-hoc package checks passed, and bounded synthetic native observations and a 30-minute local resource fixture completed. These reports are not independent full acceptance. See [verification scope and provenance](verification.md). Full native/OS and release acceptance remains incomplete.
 
+The v0.1 retrieval conveniences add synthetic regression and package evidence, recorded in [verification](verification.md#v01-retrieval-conveniences). They do not add observed destination compatibility. Use the [retrieval recipe](retrieval-verification.md) for the new keyboard, display and recorder checks.
+
 **Declared production direct-paste compatibility set: `[]`.** No app/control/version/build entry, including WinnelFixture, is supported. Exact observed app version, build and control role are required before a rule can match.
 
 | Environment / behavior | Automated / source evidence | Manual compatibility status / next action |

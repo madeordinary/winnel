@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Version | 1.2 — C-09 provider-allocation boundary approved 2026-10-02; other product requirements unchanged |
+| Version | 1.3 — retrieval conveniences and shortcut recording added; existing safety and release gates retained |
 | Readiness | Ready for Phase 0 feasibility and implementation planning; technical release gates are unverified |
 | Owner | Made Ordinary |
 | Public name | Winnel by Made Ordinary — approved 2026-10-01. Final naming checks remain outstanding; see [naming review](docs/naming-review.md). |
@@ -33,7 +33,7 @@ Success depends on a fast, understandable UI and useful collection/paste workflo
 | Storage budget | 20 MiB serialized payload per capture; 2 GiB managed data total; visible usage and limits |
 | Capture | Explicit opt-in; pause, app exclusions, concealed/transient marker handling |
 | Paste | Copy-to-clipboard always available; optional direct paste after Accessibility permission and compatibility validation |
-| Sequential use | Explicit queue with a separate configurable Next shortcut; ordinary Command-V is never intercepted |
+| Sequential use | Explicit queue with a separate configurable Next shortcut, registered only while an item is ready; ordinary Command-V is never intercepted |
 | Formatting | Deterministic text combination with preview |
 | AI | No inference, model download, semantic search or rewriting in v0.1 |
 | Network | Core functions work offline; optional update traffic only after user choice |
@@ -46,6 +46,10 @@ Minimum OS is a release target, not proof of compatibility. Phase 0 must demonst
 ## 3. Launch scope and exclusions
 
 v0.1 includes text and safe rich-text representations, URLs, bounded images, file references, color previews for recognized text literals, search, pins, saved stacks, combination, sequential use, exports, exclusions, pause, retention, launch at login and optional updates.
+
+v0.1 also includes a named **Copy as Plain Text** action for one text or URL item. It writes the complete stored plain-text representation without changing the original item, copying file contents, or parsing additional rich formats. Unsupported selections remain unavailable. In the palette, Shift-Return invokes this action without interfering with text composition.
+
+A freshly opened palette appears on the display containing the pointer, falling back to the primary display if necessary. Its remembered size is constrained to the display's usable area for that invocation; moving to a smaller display does not replace the preferred size. An already visible palette or attached sheet keeps its position and state.
 
 Outside v0.1: OCR, browser extensions, automatic source-page discovery, text expansion/templates, cloud or iCloud sync, shared libraries, generative AI, audio/video storage, automatic form filling, automatic submission and a notch surface. No calendar, microphone or screen recording access is required. Intel builds and an App Store edition are later decisions.
 
@@ -70,6 +74,8 @@ Select recent entries and choose Create Stack, then name and reorder it. Select 
 ### Sequential use
 
 Select and order entries, start a queue, and use its dedicated Next action for one entry at a time. The indicator shows the current item, position, Copy Next/Paste Next mode, Back and Cancel. In manual mode each Next copies one item and the user pastes it. In direct mode each Next validates the currently intended target and sends a single paste request. The queue never sends Tab or Return. Blocked target or failed dispatch does not advance. Escape, five minutes without queue interaction, lock, sleep or user switch cancels it. Queue creation retains the selected entries only for that session; it does not turn them into permanent pins.
+
+Settings records key combinations for Open and Next, with reset defaults and feedback for reserved, duplicate or unavailable bindings. Common editing/navigation shortcuts and Option-only typing are protected. Registration failures preserve existing working shortcuts, and settings are saved only after registration succeeds. System registration cannot detect every conflict with another app; users can test the result. Next becomes inactive at completion or cancellation and returns when Back makes an item ready again. Buttons and the menu bar remain available when a shortcut cannot register.
 
 ## 5. Functional requirements
 

@@ -10,27 +10,27 @@ struct ExportOptionsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            WinnelSectionHeader(title: "Export selected items", subtitle: "\(model.selectedItems.count) \(model.selectedItems.count == 1 ? "item" : "items") · Review before writing", symbol: "square.and.arrow.up")
+            WinnelSectionHeader(title: String(localized: "Export selected items", bundle: L10n.bundle), subtitle: String(localized: "Selected items: \(model.selectedItems.count) · Review before writing", bundle: L10n.bundle), symbol: "square.and.arrow.up")
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     WinnelCard {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("Export options").font(.headline)
-                            Picker("Format", selection: $format) {
-                                Text("Markdown").tag(ExportFormat.markdown)
-                                Text("Versioned JSON").tag(ExportFormat.json)
+                            Text(String(localized: "Export options", bundle: L10n.bundle)).font(.headline)
+                            Picker(String(localized: "Format", bundle: L10n.bundle), selection: $format) {
+                                Text(String(localized: "Markdown", bundle: L10n.bundle)).tag(ExportFormat.markdown)
+                                Text(String(localized: "Versioned JSON", bundle: L10n.bundle)).tag(ExportFormat.json)
                             }
                             .pickerStyle(.radioGroup)
-                            Text(format == .markdown ? "A readable document for notes and sharing." : "Structured, versioned data for reuse outside Winnel.")
+                            Text(format == .markdown ? String(localized: "A readable document for notes and sharing.", bundle: L10n.bundle) : String(localized: "Structured, versioned data for reuse outside Winnel.", bundle: L10n.bundle))
                                 .font(.callout).foregroundStyle(.secondary)
                             Divider()
-                            Toggle("Include captured images as separate assets", isOn: $includeImages)
+                            Toggle(String(localized: "Include captured images as separate assets", bundle: L10n.bundle), isOn: $includeImages)
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Selected content").font(.headline)
+                        Text(String(localized: "Selected content", bundle: L10n.bundle)).font(.headline)
                         List(model.selectedItems) { item in ItemRow(item: item) }
                             .frame(height: 150)
                             .scrollContentBackground(.hidden)
@@ -39,9 +39,9 @@ struct ExportOptionsSheet: View {
 
                     WinnelCard {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("Choose a destination, then review", systemImage: "folder").font(.headline)
-                            Text("Next, choose a new destination folder and review the exact included content and assets before writing.")
-                            Text("File entries include metadata and references only. Original file contents are never copied. Missing or relative references remain labeled. Exports are plaintext and are not uploaded or opened automatically.")
+                            Label(String(localized: "Choose a destination, then review", bundle: L10n.bundle), systemImage: "folder").font(.headline)
+                            Text(String(localized: "Next, choose a new destination folder and review the exact included content and assets before writing.", bundle: L10n.bundle))
+                            Text(String(localized: "File entries include metadata and references only. Original file contents are never copied. Missing or relative references remain labeled. Exports are plaintext and are not uploaded or opened automatically.", bundle: L10n.bundle))
                                 .foregroundStyle(.secondary)
                         }.font(.callout)
                     }
@@ -53,8 +53,8 @@ struct ExportOptionsSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Choose destination…") {
+                Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(String(localized: "Choose destination…", bundle: L10n.bundle)) {
                     model.exportSelection(format: format, includeImages: includeImages, stackID: stackID)
                     dismiss()
                 }

@@ -1,4 +1,9 @@
 import AppKit
+if CommandLine.arguments.contains("--verify-localization") {
+    let valid = L10n.verifyPackagedResources()
+    print(valid ? "Packaged localization resources verified." : "Packaged localization resources missing or incomplete.")
+    exit(valid ? 0 : 1)
+}
 let application = NSApplication.shared
 if let index = CommandLine.arguments.firstIndex(of: "--preview-performance") {
     guard index + 1 < CommandLine.arguments.count, CommandLine.arguments[index + 1].hasPrefix("/") else { exit(2) }

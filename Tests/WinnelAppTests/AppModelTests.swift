@@ -113,11 +113,11 @@ final class AppModelTests: XCTestCase, @unchecked Sendable {
             await model.shutdown()
         }
     }
-    func testShortcutDisplayUsesConfiguredModifiersAndKey() {
+    @MainActor func testShortcutDisplayUsesConfiguredModifiersAndKey() {
         XCTAssertEqual(ShortcutSpec.palette.displayName, "Shift–Command–Space")
         XCTAssertEqual(ShortcutSpec(keyCode: 49, modifiers: UInt32(controlKey | optionKey)).displayName, "Control–Option–Space")
         XCTAssertEqual(ShortcutSpec(keyCode: 45, modifiers: UInt32(cmdKey | optionKey)).displayName, "Option–Command–N")
-        XCTAssertEqual(ShortcutSpec(keyCode: 99, modifiers: UInt32(cmdKey)).displayName, "Command–Key 99")
+        XCTAssertEqual(ShortcutSpec(keyCode: 99, modifiers: UInt32(cmdKey)).displayName, "Command–F3")
     }
 }
 
@@ -184,11 +184,11 @@ extension AppModelTests {
         await model.shutdown()
     }
 
-    @MainActor private func controlledModel(payloadGate: OperationBarrier? = nil, mutationGate: OperationBarrier? = nil) async throws -> (AppModel, LibraryRepository, ClipboardItem) {
+    @MainActor private func controlledModel(payloadGate: OperationBarrier? = nil, mutationGate: OperationBarrier? = nil, payload supplied: ClipPayload? = nil) async throws -> (AppModel, LibraryRepository, ClipboardItem) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-controller-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         let repo = try LibraryRepository(directory: url, provider: FixtureVaultKeys(), beforePayloadRead: { _ in await payloadGate?.intercept() }, beforeMutation: { await mutationGate?.intercept() })
-        let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("synthetic protected content".utf8))])
+        let payload = supplied ?? ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("synthetic protected content".utf8))])
         let snapshot = try await repo.ingest(payload, source: .init(), now: Date(), sessionIDs: [])
         let item = try XCTUnwrap(snapshot.state.items.first)
         let model = AppModel(fixtureMode: true, repository: repo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.controller-test." + UUID().uuidString)))
@@ -823,7 +823,7 @@ extension AppModelTests {
         model.captureSkipped(.unsupported)
         XCTAssertTrue(model.status.hasPrefix("Last copy wasn't saved: Winnel keeps one"))
         model.captureSkipped(.invalidImage)
-        XCTAssertEqual(model.status, "Last copy wasn't saved: the image is unreadable, has several frames, or is larger than 8192 pixels per side or 32 megapixels.")
+        XCTAssertEqual(model.status, "Last copy wasn't saved: the image is unreadable, has several frames, or is larger than \(8192.formatted()) pixels per side or 32 megapixels.")
         await model.shutdown()
     }
 
@@ -936,6 +936,107 @@ extension AppModelTests {
         model.handleLifecycleSuspension()
         model.loadPreview(item.id)
         XCTAssertNil(model.previewTargetID)
+        await model.shutdown()
+    }
+}
+
+extension AppModelTests {
+    @MainActor func testPlainTextCopyUsesCompleteStoredTextAndLeavesRichOriginalUnchanged() async throws {
+        let text = String(repeating: "Synthetic café 🐈 % text\n", count: 5_000)
+        let rich = Data("{\\rtf1 synthetic}".utf8)
+        let original = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(text.utf8)), .init(type: "public.rtf", data: rich)])
+        let (model, repo, item) = try await controlledModel(payload: original)
+        defer { model.pasteboardService.pasteboard.releaseGlobally() }
+        var dismissed = 0; model.onDismissPalette = { dismissed += 1 }
+        model.copySelected(asPlainText: true); await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), text)
+        XCTAssertNil(model.pasteboardService.pasteboard.data(forType: .rtf))
+        XCTAssertNotNil(model.pasteboardService.pasteboard.data(forType: PasteboardService.ownMarker))
+        XCTAssertEqual(model.status, "Copied as plain text.")
+        XCTAssertEqual(dismissed, 1)
+        let stored = try await repo.payload(item.id)
+        XCTAssertEqual(stored, original)
+        XCTAssertEqual(model.state.items.first?.copiedAt, item.copiedAt)
+        model.copySelected(); await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.data(forType: .rtf), rich)
+        await model.shutdown()
+    }
+    @MainActor func testPlainTextCopyPreservesURLBytesAndDoesNotAdvanceQueue() async throws {
+        let text = "https://example.invalid/path?q=100%25#synthetic"
+        let (model, repo, item) = try await controlledModel(payload: .init(representations: [.init(type: "public.url", data: Data(text.utf8))]))
+        let payload = try await repo.payload(item.id)
+        model.queue = .init(entries: [.init(item: item, payload: payload)], now: Date())
+        model.copySelected(asPlainText: true); await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), text)
+        XCTAssertNil(model.pasteboardService.pasteboard.data(forType: .URL))
+        XCTAssertEqual(model.queue?.position, 0)
+        await model.shutdown()
+    }
+    @MainActor func testPlainTextCopyRejectsUnsupportedAndMultipleSelectionWithoutWriting() async throws {
+        let (model, _, item) = try await controlledModel()
+        let before = model.pasteboardService.changeCount
+        for kind: ClipKind in [.image, .files] {
+            model.state.items[0].kind = kind
+            XCTAssertFalse(model.canCopyPlainText)
+            model.copySelected(asPlainText: true); await model.waitForContentOperations()
+            XCTAssertEqual(model.pasteboardService.changeCount, before)
+        }
+        model.state.items[0].kind = .text
+        var second = item; second.id = UUID(); model.state.items.append(second)
+        model.selectedIDs = [item.id, second.id]
+        model.copySelected(asPlainText: true); model.copySelected(); await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.changeCount, before)
+        await model.shutdown()
+    }
+    @MainActor func testPendingPlainTextCopyIsRevokedBySelectionRoundTripDismissalAndLock() async throws {
+        for reason in 0..<3 {
+            let gate = OperationBarrier(), (model, _, item) = try await controlledModel(payloadGate: gate)
+            let before = model.pasteboardService.changeCount
+            await gate.arm(); model.copySelected(asPlainText: true); await gate.waitUntilEntered()
+            switch reason {
+            case 0: model.selectedIDs = []; model.selectedIDs = [item.id]
+            case 1: model.cancelPendingClipboardAction()
+            default: model.handleLifecycleSuspension()
+            }
+            await gate.release(); await model.waitForContentOperations()
+            XCTAssertEqual(model.pasteboardService.changeCount, before)
+            await model.shutdown()
+        }
+    }
+}
+
+extension AppModelTests {
+    @MainActor func testTimedPauseBoundaryResumesWithoutImportingCopiesMadeDuringPause() async throws {
+        let (model, _, _) = try await controlledModel()
+        model.enableCapture(); try await settle { model.captureState == .active }
+        let deadline = Date().addingTimeInterval(3600)
+        model.pause(until: deadline); try await settle { model.settings.pauseUntil == deadline }
+        let board = model.pasteboardService.pasteboard
+        board.clearContents(); board.setString("synthetic copy during pause", forType: .string)
+        model.expireTimedPause(now: deadline.addingTimeInterval(-1))
+        XCTAssertEqual(model.captureState, .paused)
+        model.expireTimedPause(now: deadline)
+        try await settle { model.captureState == .active && model.settings.pauseUntil == nil }
+        model.monitor.poll(); model.monitor.poll()
+        XCTAssertFalse(model.state.items.contains { $0.textPreview == "synthetic copy during pause" })
+        board.clearContents(); board.setString("synthetic copy after resume", forType: .string)
+        model.monitor.poll(); model.monitor.poll()
+        try await settle { model.state.items.contains { $0.textPreview == "synthetic copy after resume" } }
+        await model.shutdown()
+    }
+    @MainActor func testShortcutRegistrationFailureDoesNotSaveDraftAndSuccessSurvivesReopen() async throws {
+        let (model, repo, _) = try await controlledModel()
+        let custom = ShortcutSpec(keyCode: 40, modifiers: UInt32(cmdKey | controlKey))
+        model.onApplyShortcuts = { _, _ in false }
+        XCTAssertFalse(model.applyShortcuts(palette: custom, next: .next))
+        XCTAssertEqual(model.settings.paletteShortcutKeyCode, ShortcutSpec.palette.keyCode)
+        model.onApplyShortcuts = { _, _ in true }
+        XCTAssertTrue(model.applyShortcuts(palette: custom, next: .next))
+        try await settle { model.settings.paletteShortcutKeyCode == custom.keyCode }
+        await model.waitForSettingsWrite()
+        let saved = try await repo.load(now: Date())
+        XCTAssertEqual(saved.state.settings.paletteShortcutKeyCode, custom.keyCode)
+        XCTAssertEqual(saved.state.settings.paletteShortcutModifiers, custom.modifiers)
         await model.shutdown()
     }
 }

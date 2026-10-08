@@ -12,11 +12,14 @@ The [keyboard and safety follow-up](verification.md#keyboard-and-safety-follow-u
 
 ## Run and reproduce
 
+The [v0.1 retrieval conveniences](verification.md#v01-retrieval-conveniences) add Copy as Plain Text/Shift-Return, pointer-display placement, a shortcut recorder with queue-only Next, and packaged English localization. The final source passes 165 offline tests; extracted package/resources and 38 offscreen renders passed. Native acceptance is still open. Start with the [retrieval recipe](retrieval-verification.md), then the existing keyboard, clipboard-consent and direct-paste compatibility gates.
+
 From the repository root:
 
 ```sh
 bash scripts/test-offline.sh
 bash scripts/package.sh
+bash scripts/verify-package.sh
 bash scripts/run-fixture.sh
 ```
 

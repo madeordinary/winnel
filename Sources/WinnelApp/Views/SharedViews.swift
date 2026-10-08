@@ -21,10 +21,10 @@ enum WinnelStyle {
     /// Storage sizes use binary units so the 20 MB and 2 GB budgets read as configured.
     static func bytes(_ count: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .binary) }
     /// The capture limit measures the encoded copy; Base64 encoding makes the original data about three quarters of it.
-    static func captureLimitLabel(_ serializedLimit: Int) -> String { "about " + bytes(serializedLimit / 4 * 3) }
+    static func captureLimitLabel(_ serializedLimit: Int) -> String { String(localized: "about \(bytes(serializedLimit / 4 * 3))", bundle: L10n.bundle) }
     /// A coarse, static age keeps rows calm; the inspector shows the exact copy time.
     static func age(_ date: Date, now: Date = Date()) -> String {
-        guard now.timeIntervalSince(date) >= 60 else { return "Just now" }
+        guard now.timeIntervalSince(date) >= 60 else { return String(localized: "Just now", bundle: L10n.bundle) }
         let formatter = RelativeDateTimeFormatter(); formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: date, relativeTo: now)
     }
@@ -81,27 +81,27 @@ extension CaptureState {
     /// One wording for capture state across the palette, Settings and the menu bar.
     var label: String {
         switch self {
-        case .active: "Capture on"
-        case .disabled: "Capture off"
-        case .paused: "Capture paused"
-        case .suspended: "Paused while locked or asleep"
+        case .active: String(localized: "Capture on", bundle: L10n.bundle)
+        case .disabled: String(localized: "Capture off", bundle: L10n.bundle)
+        case .paused: String(localized: "Capture paused", bundle: L10n.bundle)
+        case .suspended: String(localized: "Paused while locked or asleep", bundle: L10n.bundle)
         }
     }
 }
 
 extension ClipKind {
     var label: String {
-        switch self { case .text: "Text"; case .richText: "Rich text"; case .url: "Link"; case .image: "Image"; case .files: "Files" }
+        switch self { case .text: String(localized: "Text", bundle: L10n.bundle); case .richText: String(localized: "Rich text", bundle: L10n.bundle); case .url: String(localized: "Link", bundle: L10n.bundle); case .image: String(localized: "Image", bundle: L10n.bundle); case .files: String(localized: "Files", bundle: L10n.bundle) }
     }
     var symbol: String {
         switch self { case .text: "text.alignleft"; case .richText: "textformat"; case .url: "link"; case .image: "photo"; case .files: "doc" }
     }
 }
 extension Retention {
-    var label: String { switch self { case .oneHour: "1 hour"; case .oneDay: "24 hours"; case .sevenDays: "7 days"; case .ramOnly: "Clear on quit (RAM only)" } }
+    var label: String { switch self { case .oneHour: String(localized: "1 hour", bundle: L10n.bundle); case .oneDay: String(localized: "24 hours", bundle: L10n.bundle); case .sevenDays: String(localized: "7 days", bundle: L10n.bundle); case .ramOnly: String(localized: "Clear on quit (RAM only)", bundle: L10n.bundle) } }
 }
 extension CombinationFormat {
-    var label: String { switch self { case .newline: "Newline separated"; case .bullets: "Bullets"; case .numbered: "Numbered list"; case .markdownLinks: "Markdown links"; case .jsonArray: "JSON string array" } }
+    var label: String { switch self { case .newline: String(localized: "Newline separated", bundle: L10n.bundle); case .bullets: String(localized: "Bullets", bundle: L10n.bundle); case .numbered: String(localized: "Numbered list", bundle: L10n.bundle); case .markdownLinks: String(localized: "Markdown links", bundle: L10n.bundle); case .jsonArray: String(localized: "JSON string array", bundle: L10n.bundle) } }
 }
 
 struct ItemRow: View {
@@ -119,7 +119,7 @@ struct ItemRow: View {
                     Spacer(minLength: 2)
                     // Refreshes once a minute so a long-lived palette never shows a stale age.
                     TimelineView(.everyMinute) { context in Text(WinnelStyle.age(item.copiedAt, now: context.date)).font(.caption).lineLimit(1) }
-                    if item.isPinned { Image(systemName: "pin.fill").font(.caption).accessibilityLabel("Pinned") }
+                    if item.isPinned { Image(systemName: "pin.fill").font(.caption).accessibilityLabel(String(localized: "Pinned", bundle: L10n.bundle)) }
                 }.foregroundStyle(.secondary)
             }
         }
@@ -131,8 +131,8 @@ struct ItemRow: View {
         .accessibilityElement(children: .combine)
     }
     private var sourceLabel: String {
-        let name = item.source.name ?? "Unknown source"
-        return item.source.confidence == .inferred ? "\(name) (inferred)" : name
+        let name = item.source.name ?? String(localized: "Unknown source", bundle: L10n.bundle)
+        return item.source.confidence == .inferred ? String(localized: "\(name) (inferred)", bundle: L10n.bundle) : name
     }
     private func highlighted(_ text: String) -> AttributedString {
         var result = AttributedString(text)
@@ -168,11 +168,11 @@ struct ItemMetadataView: View {
     let item: ClipboardItem
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-            GridRow { Text("Type").foregroundStyle(.secondary); Text(item.kind.label) }
-            GridRow { Text("Copied").foregroundStyle(.secondary); Text(item.copiedAt.formatted(date: .abbreviated, time: .standard)) }
-            GridRow { Text("Source").foregroundStyle(.secondary); Text(item.source.name ?? "Unknown") }
-            if item.source.confidence == .inferred { GridRow { Text("Attribution").foregroundStyle(.secondary); Text("Inferred from app activity") } }
-            GridRow { Text("Payload").foregroundStyle(.secondary); Text(WinnelStyle.bytes(item.payloadByteCount)) }
+            GridRow { Text(String(localized: "Type", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(item.kind.label) }
+            GridRow { Text(String(localized: "Copied", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(item.copiedAt.formatted(date: .abbreviated, time: .standard)) }
+            GridRow { Text(String(localized: "Source", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(item.source.name ?? String(localized: "Unknown", bundle: L10n.bundle)) }
+            if item.source.confidence == .inferred { GridRow { Text(String(localized: "Attribution", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(String(localized: "Inferred from app activity", bundle: L10n.bundle)) } }
+            GridRow { Text(String(localized: "Payload", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(WinnelStyle.bytes(item.payloadByteCount)) }
         }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -190,8 +190,19 @@ struct NamedTextSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             Text(title).font(.title2.bold())
             TextField(fieldLabel, text: $value).textFieldStyle(.roundedBorder).focused($focused).onSubmit(save)
-            HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button(actionLabel, action: save).keyboardShortcut(.defaultAction).disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+            HStack { Spacer(); Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }.keyboardShortcut(.cancelAction); Button(actionLabel, action: save).keyboardShortcut(.defaultAction).disabled(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
         }.padding(24).frame(minWidth: 360).onAppear { value = initialValue; focused = true }
     }
     private func save() { let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines); guard !trimmed.isEmpty else { return }; onSave(trimmed); dismiss() }
+}
+
+extension FileAvailability {
+    var label: String {
+        switch self {
+        case .unknown: String(localized: "Unknown", bundle: L10n.bundle)
+        case .available: String(localized: "Available", bundle: L10n.bundle)
+        case .unavailable: String(localized: "Unavailable", bundle: L10n.bundle)
+        case .relative: String(localized: "Relative", bundle: L10n.bundle)
+        }
+    }
 }

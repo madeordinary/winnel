@@ -36,9 +36,12 @@ bash scripts/diagnostics.sh     # render actual views with synthetic state
 bash scripts/performance.sh    # full 30-minute synthetic encrypted fixture
 bash scripts/preview-performance.sh # separate large text/image preview measurement
 bash scripts/package.sh        # optimized ad-hoc development ZIP and receipts
+bash scripts/verify-package.sh # extracted signature, bytes and standalone localization
 ```
 
 Diagnostics require a built bundle. Offscreen renders establish component appearance, not keyboard, VoiceOver or cross-app interaction. Performance reports preserve failures and state their warm-cache conditions.
+
+For the new plain-text action, display placement and shortcut recorder, use the [retrieval verification recipe](docs/retrieval-verification.md). UI text changes follow the [localization workflow](docs/localization.md).
 
 ## Safe development fixture
 

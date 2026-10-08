@@ -20,10 +20,12 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     }
     @Published var libraryScope: LibraryScope = .recent { didSet { reconcileVisibleSelection() } }
     @Published var kindFilter: ClipKind? { didSet { if kindFilter != oldValue { reconcileVisibleSelection() } } }
-    @Published var selectedIDs: Set<UUID> = []
+    @Published var selectedIDs: Set<UUID> = [] {
+        didSet { if selectedIDs != oldValue { selectionRevision += 1; cancelPendingClipboardAction() } }
+    }
     @Published var selectionOrder: [UUID] = []
     @Published var queue: PasteQueue?
-    @Published var status = "Capture is off. Enable it when you are ready."
+    @Published var status = String(localized: "Capture is off. Enable it when you are ready.", bundle: L10n.bundle)
     @Published var recoveryMessage: String?
     @Published var captureState: CaptureState = .disabled
     @Published private(set) var clipboardAccessStatus: ClipboardAccessStatus = .allowed
@@ -48,6 +50,8 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     var onShowSettings: (() -> Void)?
     var onSettingsChanged: ((Settings) -> Void)?
     var onTestShortcuts: (() -> Void)?
+    var onApplyShortcuts: ((ShortcutSpec, ShortcutSpec) -> Bool)?
+    var onShortcutRecording: ((Bool) -> Void)?
     private var repository: LibraryRepository?
     private let performanceFixture: PerformanceFixtureSeed?
     private var vaultDirectory: URL?
@@ -59,6 +63,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     private var previewGeneration = 0
     private var captureControlGeneration = 0
     private var contentGeneration = 0
+    private var selectionRevision = 0
     private var queueGeneration = 0
     private var queueDispatchPending = false
     /// Lock, sleep or user switch suspended capture and plaintext work. Views key the
@@ -77,7 +82,8 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     /// The item whose preview is loading or shown, so views do not request the same load twice.
     private(set) var previewTargetID: UUID?
     /// Display name of the Next shortcut that is actually registered; nil when registration failed.
-    @Published var activeNextShortcut: String? = ShortcutSpec.next.displayName
+    @Published var activeNextShortcut: String?
+    @Published var activePaletteShortcut: String?
     /// Set by an observed screen-lock notification and cleared only by unlock or an explicit user action.
     private var screenLocked = false
     /// Undocumented session state is used only as an extra reason to stay suspended.
@@ -95,8 +101,8 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     }, onCaptureFailure: { [weak self] reason in
         guard let self else { return }
         self.refreshClipboardAccessStatus()
-        if reason == .permissionDenied { self.status = "Capture paused: clipboard access is denied in macOS. Review access in Settings." }
-        else if reason == .permissionRequired { self.status = "Capture paused: clipboard access needs your choice. Request access in Settings." }
+        if reason == .permissionDenied { self.status = String(localized: "Capture paused: clipboard access is denied in macOS. Review access in Settings.", bundle: L10n.bundle) }
+        else if reason == .permissionRequired { self.status = String(localized: "Capture paused: clipboard access needs your choice. Request access in Settings.", bundle: L10n.bundle) }
     }, onCaptureSkipped: { [weak self] reason in self?.captureSkipped(reason) })
     init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false) {
         precondition(performanceFixture == nil || (fixtureMode && pasteboard?.name.rawValue.hasPrefix("org.madeordinary.winnel.performance.") == true), "Performance data requires its isolated named pasteboard")
@@ -165,7 +171,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             if state.settings.updateChecksEnabled { checkForUpdates(automatic: true) }
         } catch {
             fail(error)
-            if fixtureRecovery { status = "Synthetic recovery fixture: the in-memory key is temporarily unavailable. Retry releases only this fixture key. Capture is off." }
+            if fixtureRecovery { status = String(localized: "Synthetic recovery fixture: the in-memory key is temporarily unavailable. Retry releases only this fixture key. Capture is off.", bundle: L10n.bundle) }
         }
         retentionTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -228,6 +234,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         let tasks = Array(contentTasks.values)
         for task in tasks { await task.value }
     }
+    func waitForSettingsWrite() async { await settingsWriteTask?.value }
     private func apply(_ snapshot: RepositorySnapshot) {
         guard snapshot.revision >= appliedRevision else { return }
         appliedRevision = snapshot.revision
@@ -241,18 +248,19 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         captureControlGeneration += 1
         invalidateContentOperations()
         state.settings = lastCommittedSettings
+        onSettingsChanged?(state.settings)
         monitor.pause()
         if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull {
-            recoveryMessage = "The managed storage budget is full, including encrypted metadata and transaction space. Pins and stacks have been preserved. Open Settings to clear recent history or Saved Stacks to remove items you no longer need, then retry capture."
+            recoveryMessage = String(localized: "The managed storage budget is full, including encrypted metadata and transaction space. Pins and stacks have been preserved. Open Settings to clear recent history or Saved Stacks to remove items you no longer need, then retry capture.", bundle: L10n.bundle)
         } else {
-            recoveryMessage = error is VaultError ? "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data." : "The action could not finish. Existing content is preserved. Check storage and try again."
+            recoveryMessage = error is VaultError ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
         }
-        status = "Capture paused: action or storage failed."
+        status = String(localized: "Capture paused: action or storage failed.", bundle: L10n.bundle)
     }
     private func perform(_ change: @escaping @Sendable (inout LibraryState) throws -> Void, success: String? = nil) {
         guard !shuttingDown else { return }
         Task {
-            guard let repository else { status = "Storage is not ready."; return }
+            guard let repository else { status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
             do { let snapshot = try await repository.mutate(change); apply(snapshot); if !snapshot.warning, let success { status = success } }
             catch { fail(error) }
         }
@@ -260,7 +268,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     private func capture(_ payload: ClipPayload, source: SourceApplication) {
         guard state.settings.captureEnabled, recoveryMessage == nil, captureState == .active, !shuttingDown else { return }
         guard captureTask == nil else {
-            status = "Skipped a clipboard change while the previous capture is saving."
+            status = String(localized: "Skipped a clipboard change while the previous capture is saving.", bundle: L10n.bundle)
             return
         }
         let ids = queue?.retainedIDs ?? []
@@ -273,7 +281,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
                     await MainActor.run { guard let self else { return false }; return generation == self.captureControlGeneration && self.captureState == .active && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil }
                 })
                 apply(snapshot)
-                if !snapshot.warning, generation == captureControlGeneration, captureState == .active { status = "Capture active." }
+                if !snapshot.warning, generation == captureControlGeneration, captureState == .active { status = String(localized: "Capture active.", bundle: L10n.bundle) }
             } catch let transition as RepositoryTransitionError {
                 apply(transition.snapshot)
                 if !(transition.cause is CancellationError) { fail(transition.cause) }
@@ -352,7 +360,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         if let next = selectedItems.first?.id { loadPreview(next) }
     }
     func enableCapture() {
-        guard recoveryMessage == nil else { status = "Resolve storage recovery before enabling capture."; return }
+        guard recoveryMessage == nil else { status = String(localized: "Resolve storage recovery before enabling capture.", bundle: L10n.bundle); return }
         acknowledgeUserPresence()
         captureControlGeneration += 1
         let generation = captureControlGeneration
@@ -361,14 +369,14 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             do {
                 apply(try await repository.mutate { $0.settings.captureEnabled = true; $0.settings.pauseUntil = nil; $0.settings.capturePaused = false })
                 guard recoveryMessage == nil, generation == captureControlGeneration else { return }; explicitPause = false; resumeIfPermitted()
-                if captureState == .active { status = "Capture active. Earlier clipboard contents were not imported." }
+                if captureState == .active { status = String(localized: "Capture active. Earlier clipboard contents were not imported.", bundle: L10n.bundle) }
             } catch { fail(error) }
         }
     }
-    func disableCapture() { captureControlGeneration += 1; monitor.stop(); perform({ $0.settings.captureEnabled = false; $0.settings.capturePaused = false }, success: "Capture is off.") }
+    func disableCapture() { captureControlGeneration += 1; monitor.stop(); perform({ $0.settings.captureEnabled = false; $0.settings.capturePaused = false }, success: String(localized: "Capture is off.", bundle: L10n.bundle)) }
     func pause(until: Date? = nil) {
         captureControlGeneration += 1; explicitPause = true; monitor.pause()
-        perform({ $0.settings.pauseUntil = until; $0.settings.capturePaused = true }, success: until.map { "Paused until \($0.formatted(date: .abbreviated, time: .shortened))." } ?? "Paused until you resume.")
+        perform({ $0.settings.pauseUntil = until; $0.settings.capturePaused = true }, success: until.map { String(localized: "Paused until \($0.formatted(date: .abbreviated, time: .shortened)).", bundle: L10n.bundle) } ?? String(localized: "Paused until you resume.", bundle: L10n.bundle))
     }
     func resumeCapture() {
         guard recoveryMessage == nil, state.settings.captureEnabled else { return }
@@ -404,11 +412,11 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     func captureSkipped(_ reason: CaptureSkipReason) {
         guard captureState == .active, recoveryMessage == nil else { return }
         switch reason {
-        case .oversized: status = "Last copy wasn't saved: together, its formats exceed Winnel's per-copy limit (\(WinnelStyle.captureLimitLabel(state.settings.captureByteLimit)) of data)."
+        case .oversized: status = String(localized: "Last copy wasn't saved: together, its formats exceed Winnel's per-copy limit (\(WinnelStyle.captureLimitLabel(state.settings.captureByteLimit)) of data).", bundle: L10n.bundle)
         case .invalidImage:
             let policy = pasteboardService.policy
-            status = "Last copy wasn't saved: the image is unreadable, has several frames, or is larger than \(policy.dimensionLimit) pixels per side or \(policy.pixelLimit / 1_000_000) megapixels."
-        case .unsupported: status = "Last copy wasn't saved: Winnel keeps one text, link or PNG, TIFF or JPEG image per copy, or file references."
+            status = String(localized: "Last copy wasn't saved: the image is unreadable, has several frames, or is larger than \(policy.dimensionLimit) pixels per side or \(policy.pixelLimit / 1_000_000) megapixels.", bundle: L10n.bundle)
+        case .unsupported: status = String(localized: "Last copy wasn't saved: Winnel keeps one text, link or PNG, TIFF or JPEG image per copy, or file references.", bundle: L10n.bundle)
         default: break
         }
     }
@@ -417,9 +425,9 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         guard !lifecycleSuspended else { monitor.suspend(); return }
         guard state.settings.captureEnabled, recoveryMessage == nil, !shuttingDown else { monitor.stop(); return }
         guard !explicitPause else { monitor.pause(); return }
-        if state.settings.capturePaused == true && state.settings.pauseUntil == nil { monitor.pause(); status = "Capture paused until you resume." }
+        if state.settings.capturePaused == true && state.settings.pauseUntil == nil { monitor.pause(); status = String(localized: "Capture paused until you resume.", bundle: L10n.bundle) }
         else if let deadline = state.settings.pauseUntil, deadline > Date() { monitor.pause() }
-        else { monitor.resume(); refreshClipboardAccessStatus(); if captureState == .active { status = "Capture active." } }
+        else { monitor.resume(); refreshClipboardAccessStatus(); if captureState == .active { status = String(localized: "Capture active.", bundle: L10n.bundle) } }
     }
     func refreshClipboardAccessStatus() { clipboardAccessStatus = pasteboardService.permissionStatus }
     /// Called only by the visible Request clipboard access button. The probe is discarded.
@@ -427,10 +435,10 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         clipboardAccessStatus = pasteboardService.requestAccessFromUserAction()
         if clipboardAccessStatus == .allowed {
             resumeIfPermitted()
-            if !state.settings.captureEnabled { status = "Clipboard access is available. Capture stays off until you enable it." }
+            if !state.settings.captureEnabled { status = String(localized: "Clipboard access is available. Capture stays off until you enable it.", bundle: L10n.bundle) }
         } else {
             monitor.pause()
-            status = clipboardAccessStatus == .denied ? "Clipboard access was not granted. Capture remains paused." : "Choose Allow in macOS for automatic capture, then recheck access. Capture remains paused."
+            status = clipboardAccessStatus == .denied ? String(localized: "Clipboard access was not granted. Capture remains paused.", bundle: L10n.bundle) : String(localized: "Choose Allow in macOS for automatic capture, then recheck access. Capture remains paused.", bundle: L10n.bundle)
         }
     }
     func updateSettings(_ transform: (inout Settings) -> Void) {
@@ -440,7 +448,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         guard enabled != previous else { return enabled }
         guard !fixtureMode else { return false }
         do { if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }; return enabled }
-        catch { status = "Launch at login could not be changed. Use a packaged app and review macOS Login Items."; return previous }
+        catch { status = String(localized: "Launch at login could not be changed. Use a packaged app and review macOS Login Items.", bundle: L10n.bundle); return previous }
     }
     func updateSettings(_ requested: Settings) {
         let baseline = state.settings
@@ -492,7 +500,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         monitor.stop()
         let login = loginChoice(launchAtLogin, previous: state.settings.launchAtLogin)
         Task { do {
-            guard let repository else { status = "Resolve storage recovery before finishing onboarding."; return }
+            guard let repository else { status = String(localized: "Resolve storage recovery before finishing onboarding.", bundle: L10n.bundle); return }
             let snapshot = try await repository.mutate {
                 $0.settings.onboardingComplete = true; $0.settings.captureEnabled = capture
                 $0.settings.directPasteEnabled = directPaste; $0.settings.launchAtLogin = login
@@ -509,11 +517,11 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             if updates { checkForUpdates(automatic: true) }
         } catch { fail(error) } }
     }
-    func completeOnboarding() { perform({ $0.settings.onboardingComplete = true }, success: "Ready. Capture starts when you enable it.") }
+    func completeOnboarding() { perform({ $0.settings.onboardingComplete = true }, success: String(localized: "Ready. Capture starts when you enable it.", bundle: L10n.bundle)) }
     func requestAccessibility() {
-        guard !fixtureRecovery else { status = "Accessibility requests are disabled in this synthetic recovery fixture."; return }
+        guard !fixtureRecovery else { status = String(localized: "Accessibility requests are disabled in this synthetic recovery fixture.", bundle: L10n.bundle); return }
         let granted = targetService.requestPermissionFromUserAction()
-        status = granted ? "Accessibility is available. Paste remains limited to validated apps." : "Accessibility has not been granted. Copy remains available."
+        status = granted ? String(localized: "Accessibility is available. Paste remains limited to validated apps.", bundle: L10n.bundle) : String(localized: "Accessibility has not been granted. Copy remains available.", bundle: L10n.bundle)
     }
     func capturePaletteTarget() { paletteTarget = targetService.captureTarget() }
     func loadPreview(_ id: UUID) {
@@ -551,32 +559,47 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         precondition(fixtureMode, "Injected previews are for synthetic diagnostics only")
         previewPayload = payload; previewTargetID = id
     }
-    func copySelected() { useSelected(paste: false) }
+    var canCopyPlainText: Bool { selectedItems.count == 1 && [.text, .richText, .url].contains(selectedItems[0].kind) }
+    func cancelPendingClipboardAction() { contentSlots[.clipboard]?.task.cancel() }
+    func copySelected(asPlainText: Bool = false) { useSelected(paste: false, plainText: asPlainText) }
     func pasteSelected() { useSelected(paste: true) }
-    private func useSelected(paste: Bool) {
-        guard let item = selectedItems.first else { return }
+    private func useSelected(paste: Bool, plainText: Bool = false) {
+        guard selectedItems.count == 1, let item = selectedItems.first else { return }
+        guard !plainText || canCopyPlainText else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
+        let selection = selectionRevision
         let expected = paletteTarget
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
-                guard let payload = try await repository?.payload(item.id) else { return }
-                guard contentOperationIsCurrent(operation) else { return }
-                guard pasteboardService.write(payload) else { status = "Clipboard write failed."; return }
+                guard var payload = try await repository?.payload(item.id) else { return }
+                if plainText {
+                    let original = payload
+                    guard let converted = try await detachedContent({
+                        guard original.fileReferences.isEmpty, let text = original.plainText else { return Optional<ClipPayload>.none }
+                        return ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(text.utf8))])
+                    }) else {
+                        if contentOperationIsCurrent(operation), selectionRevision == selection { status = String(localized: "This item has no supported plain-text representation.", bundle: L10n.bundle) }
+                        return
+                    }
+                    payload = converted
+                }
+                guard contentOperationIsCurrent(operation), selectionRevision == selection, selectedIDs == [item.id] else { return }
+                guard pasteboardService.write(payload) else { status = String(localized: "Clipboard write failed.", bundle: L10n.bundle); return }
                 let writtenCount = pasteboardService.changeCount
                 onDismissPalette?()
-                if paste, pasteboardService.changeCount != writtenCount { status = "Clipboard changed. Paste canceled; copy the selected item again when ready."; return }
+                if paste, pasteboardService.changeCount != writtenCount { status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle); return }
                 if paste, state.settings.directPasteEnabled, let expected {
                     let result = await targetService.waitForModifiersThenDispatch(to: expected, isCurrent: { [self] in
                         contentOperationIsCurrent(operation) && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
                     })
                     guard contentOperationIsCurrent(operation) else { return }
-                    guard pasteboardService.changeCount == writtenCount else { status = "Clipboard changed. Paste canceled; copy the selected item again when ready."; return }
-                    status = result == .dispatched ? "Paste request sent. Destination consumption is unconfirmed." : "Copied. Press Command-V in your destination."
-                } else { status = paste ? "Copied. Press Command-V in your destination." : "Copied." }
+                    guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle); return }
+                    status = result == .dispatched ? String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle)
+                } else { status = paste ? String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle) : plainText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle) }
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
     }
     func togglePin(_ id: UUID) { perform({ state in guard let item = state.items.first(where: { $0.id == id }) else { throw LibraryError.missingItem }; _ = try state.setPinned(id, !item.isPinned, now: Date()) }) }
-    func createStack(name: String) { let ids = selectedItems.map(\.id); perform({ _ = try $0.createStack(name: name, itemIDs: ids) }, success: "Stack saved.") }
+    func createStack(name: String) { let ids = selectedItems.map(\.id); perform({ _ = try $0.createStack(name: name, itemIDs: ids) }, success: String(localized: "Stack saved.", bundle: L10n.bundle)) }
     func renameStack(_ id: UUID, name: String) { perform { try $0.renameStack(id, name: name) } }
     func reorderStack(_ id: UUID, itemIDs: [UUID]) { perform { try $0.reorderStack(id, itemIDs: itemIDs) } }
     func deleteStack(_ id: UUID) { perform { _ = $0.deleteStack(id, now: Date()) } }
@@ -591,14 +614,14 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     }
     func removeFromStack(_ id: UUID, itemID: UUID) { perform { state in guard let stack = state.stacks.first(where: { $0.id == id }) else { throw LibraryError.missingStack }; _ = try state.setMemberships(id, memberships: stack.memberships.filter { $0.itemID != itemID }, now: Date()) } }
     func associateURL(stackID: UUID, itemID: UUID, url: String?) {
-        if let url, !(URL(string: url)?.scheme.map { ["http", "https", "mailto"].contains($0.lowercased()) } ?? false) { status = "Use an absolute HTTP, HTTPS or mailto URL."; return }
+        if let url, !(URL(string: url)?.scheme.map { ["http", "https", "mailto"].contains($0.lowercased()) } ?? false) { status = String(localized: "Use an absolute HTTP, HTTPS or mailto URL.", bundle: L10n.bundle); return }
         perform { state in guard let stack = state.stacks.first(where: { $0.id == stackID }) else { throw LibraryError.missingStack }; var members = stack.memberships; guard let index = members.firstIndex(where: { $0.itemID == itemID }) else { throw LibraryError.missingItem }; members[index].associatedURL = url; _ = try state.setMemberships(stackID, memberships: members, now: Date()) }
     }
     func deleteEverywhere(_ id: UUID) { deleteEverywhere([id]) }
     func deleteEverywhere(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
         invalidateContentOperations()
-        perform({ state in for id in ids { state.deleteEverywhere(id) } }, success: ids.count == 1 ? "Deleted from all app locations." : "Deleted \(ids.count) items from all app locations.")
+        perform({ state in for id in ids { state.deleteEverywhere(id) } }, success: ids.count == 1 ? String(localized: "Deleted from all app locations.", bundle: L10n.bundle) : String(localized: "Deleted \(ids.count) items from all app locations.", bundle: L10n.bundle))
     }
     /// Runs the real library mutation on a copy so confirmations name exactly what would be removed.
     private func simulatedRemovals(_ change: (inout LibraryState) throws -> Set<UUID>) -> Set<UUID> {
@@ -626,18 +649,18 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             return removed
         }.count
     }
-    func clearRecent() { invalidateContentOperations(); perform({ _ = $0.clearRecent() }, success: "Recent history cleared. Saved items remain.") }
+    func clearRecent() { invalidateContentOperations(); perform({ _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
     func resetStorageAfterConfirmation() { deleteAllData() }
     func deleteAllData() {
         captureControlGeneration += 1; invalidateContentOperations(); monitor.pause()
         Task { do {
-            guard let repository else { status = "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry."; return }
+            guard let repository else { status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
             apply(try await repository.reset())
             // Only an explicit reset of the generated fixture releases its RAM key.
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             recoveryMessage = nil; explicitPause = true
             apply(try await repository.mutate { $0.settings.capturePaused = true })
-            status = "All app content deleted. Capture is paused; resume when ready."
+            status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
         } catch { fail(error) } }
     }
     func startQueue(mode: ItemAction = .copy) {
@@ -646,18 +669,18 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         runContentOperation(kind: .queuePreparation) { [self] operation in do { guard let repository else { return }; var entries: [QueueEntry] = []; var bytes = 0
             for item in items {
                 guard contentOperationIsCurrent(operation), queueGeneration == generation else { return }
-                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = "Queue exceeds the 64 MiB session limit."; return }
+                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Queue exceeds the 64 MiB session limit.", bundle: L10n.bundle); return }
                 let payload = try await repository.payload(item.id)
                 guard contentOperationIsCurrent(operation), queueGeneration == generation else { return }
                 entries.append(.init(item: item, payload: payload))
             }
-            guard contentOperationIsCurrent(operation), queueGeneration == generation, !entries.isEmpty else { return }; queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? "Queue ready. Next validates your target and sends one paste request." : "Queue ready. Each Next copies one item; paste it with Command-V."
+            guard contentOperationIsCurrent(operation), queueGeneration == generation, !entries.isEmpty else { return }; queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
         } catch { if contentOperationIsCurrent(operation), queueGeneration == generation { fail(error) } } }
     }
     @discardableResult func expireQueue(now: Date = Date()) -> Bool {
         guard queue?.expire(now: now) == true || queue?.cancellation == .idle else { return false }
         cancelQueue()
-        status = "Queue cancelled after five minutes without interaction."
+        status = String(localized: "Queue cancelled after five minutes without interaction.", bundle: L10n.bundle)
         return true
     }
     func nextInQueue() {
@@ -668,21 +691,21 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             guard !expireQueue(), !queueDispatchPending, queueGeneration == generation, queue?.current?.id == entry.id, queue?.position == position else { return }
             queueDispatchPending = true
             defer { if queueGeneration == generation { queueDispatchPending = false } }
-            guard pasteboardService.write(entry.payload) else { queue?.recordDispatch(success: false, now: Date()); status = "Clipboard write failed. Queue did not advance."; return }
+            guard pasteboardService.write(entry.payload) else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle); return }
             let writtenCount = pasteboardService.changeCount
             if mode == .paste {
-                guard state.settings.directPasteEnabled, let target else { queue?.recordDispatch(success: false, now: Date()); status = "Copied for manual paste. Queue did not advance; switch to Copy Next or retry."; return }
+                guard state.settings.directPasteEnabled, let target else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle); return }
                 let result = await targetService.waitForModifiersThenDispatch(to: target, isCurrent: { [self] in
                     !expireQueue() && contentOperationIsCurrent(operation) && queueGeneration == generation && queue?.position == position && queue?.current?.id == entry.id && queue?.mode == mode && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
                 })
                 guard !expireQueue(), contentOperationIsCurrent(operation), queueGeneration == generation, queue?.position == position, queue?.current?.id == entry.id else { return }
                 guard result == .dispatched else {
                     queue?.recordDispatch(success: false, now: Date())
-                    status = pasteboardService.changeCount == writtenCount ? "Copied for manual paste. Queue did not advance; switch to Copy Next or retry." : "Clipboard changed. Queue did not advance; use Next to copy this item again."
+                    status = pasteboardService.changeCount == writtenCount ? String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle) : String(localized: "Clipboard changed. Queue did not advance; use Next to copy this item again.", bundle: L10n.bundle)
                     return
                 }
-                status = "Paste request sent. Destination consumption is unconfirmed."
-            } else { status = "Copied queue item. Press Command-V in your destination." }
+                status = String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle)
+            } else { status = String(localized: "Copied queue item. Press Command-V in your destination.", bundle: L10n.bundle) }
             queue?.recordDispatch(success: true, now: Date())
         }
     }
@@ -702,7 +725,7 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             do { guard let repository else { return }; var entries: [CombinationEntry] = []; var bytes = 0
             for item in items {
                 guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
-                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = "Combination exceeds the 64 MiB preview limit."; return }
+                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Combination exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
                 let payload = try await repository.payload(item.id)
                 guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
                 entries.append(.init(item: item, payload: payload, associatedURL: stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL))
@@ -711,37 +734,37 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
             let capturedEntries = entries
             let preview = try await detachedContent { try Combination.preview(capturedEntries, format: format) }
             guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }; combinationPreview = preview
-        } catch { guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }; combinationPreview = ""; status = "This selection cannot use that combination format." } }
+        } catch { guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }; combinationPreview = ""; status = String(localized: "This selection cannot use that combination format.", bundle: L10n.bundle) } }
     }
     func copyCombination() {
         guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
-        status = pasteboardService.write(payload) ? "Exact preview copied." : "Preview exceeds the clipboard limit."
+        status = pasteboardService.write(payload) ? String(localized: "Exact preview copied.", bundle: L10n.bundle) : String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
     }
     func pasteCombination() {
         guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
-        guard pasteboardService.write(payload) else { status = "Preview exceeds the clipboard limit."; return }
+        guard pasteboardService.write(payload) else { status = String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle); return }
         let writtenCount = pasteboardService.changeCount
         let target = paletteTarget; onDismissPalette?()
         runContentOperation(kind: .clipboard) { [self] operation in await Task.yield()
             guard contentOperationIsCurrent(operation) else { return }
-            guard pasteboardService.changeCount == writtenCount else { status = "Clipboard changed. Paste canceled; copy the preview again when ready."; return }
+            guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
             if state.settings.directPasteEnabled, let target {
                 let result = await targetService.waitForModifiersThenDispatch(to: target, isCurrent: { [self] in
                     contentOperationIsCurrent(operation) && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
                 })
                 guard contentOperationIsCurrent(operation) else { return }
-                guard pasteboardService.changeCount == writtenCount else { status = "Clipboard changed. Paste canceled; copy the preview again when ready."; return }
-                status = result == .dispatched ? "Exact preview paste request sent. Consumption is unconfirmed." : "Exact preview copied. Press Command-V in your destination."
-            } else { status = "Exact preview copied. Press Command-V in your destination." }
+                guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
+                status = result == .dispatched ? String(localized: "Exact preview paste request sent. Consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle)
+            } else { status = String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle) }
         }
     }
     func exportCombination() {
         guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
         let preview = combinationPreview
         runContentOperation(kind: .exportPreparation) { [self] operation in
-            let panel = NSSavePanel(); panel.nameFieldStringValue = "winnel-combination.txt"; panel.message = "Export the exact combination preview."
+            let panel = NSSavePanel(); panel.nameFieldStringValue = "winnel-combination.txt"; panel.message = String(localized: "Export the exact combination preview.", bundle: L10n.bundle)
             prepareExportModal()
             guard contentOperationIsCurrent(operation) else { return }
             guard panel.runModal() == .OK, let url = panel.url, contentOperationIsCurrent(operation) else { return }
@@ -752,8 +775,8 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
                     try bytes.write(to: url, options: .atomic)
                 }
                 guard contentOperationIsCurrent(operation) else { return }
-                status = "Combination exported."
-            } catch { if contentOperationIsCurrent(operation) { status = "Export failed." } }
+                status = String(localized: "Combination exported.", bundle: L10n.bundle)
+            } catch { if contentOperationIsCurrent(operation) { status = String(localized: "Export failed.", bundle: L10n.bundle) } }
         }
     }
     func exportSelected() { exportSelection(format: .markdown, includeImages: false) }
@@ -764,12 +787,12 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     }
     func exportSelection(format: ExportFormat, includeImages: Bool, stackID: UUID? = nil) {
         let stack = state.stacks.first { $0.id == stackID }
-        let title = stack?.name ?? "Winnel Export"
+        let title = stack?.name ?? String(localized: "Winnel Export", bundle: L10n.bundle)
         let items = selectedItems
         runContentOperation(kind: .exportPreparation) { [self] operation in do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
             for item in items {
                 guard contentOperationIsCurrent(operation) else { return }
-                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = "Export selection exceeds the 64 MiB preview limit."; return }
+                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Export selection exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
                 let payload = try await repository.payload(item.id)
                 guard contentOperationIsCurrent(operation) else { return }
                 entries.append(.init(item: item, payload: payload, associatedURL: stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL))
@@ -781,27 +804,27 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
                 return try ExportBuilder.make(entries: resolved, title: title, format: format, includeImages: includeImages)
             }
             guard contentOperationIsCurrent(operation) else { return }
-            let panel = NSSavePanel(); panel.nameFieldStringValue = "Winnel Export"; panel.message = "Export \(entries.count) selected items and \(document.assets.count) image assets into a new folder."
+            let panel = NSSavePanel(); panel.nameFieldStringValue = String(localized: "Winnel Export", bundle: L10n.bundle); panel.message = String(localized: "Export \(entries.count) selected items and \(document.assets.count) image assets into a new folder.", bundle: L10n.bundle)
             prepareExportModal()
             guard contentOperationIsCurrent(operation) else { return }
             guard panel.runModal() == .OK, let url = panel.url, contentOperationIsCurrent(operation) else { return }
-            let confirmation = NSAlert(); confirmation.messageText = "Export this preview?"; confirmation.informativeText = "Destination: " + url.path + "\nAssets: " + document.assets.keys.sorted().joined(separator: ", ")
+            let confirmation = NSAlert(); confirmation.messageText = String(localized: "Export this preview?", bundle: L10n.bundle); confirmation.informativeText = String(localized: "Destination: \(url.path)\nAssets: \(document.assets.keys.sorted().joined(separator: ", "))", bundle: L10n.bundle)
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 360)); scroll.hasVerticalScroller = true
             let text = NSTextView(frame: scroll.bounds); text.isEditable = false; text.string = document.preview; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular); text.isVerticallyResizable = true; text.textContainer?.widthTracksTextView = true
             scroll.documentView = text; confirmation.accessoryView = scroll
-            confirmation.addButton(withTitle: "Export"); confirmation.addButton(withTitle: "Cancel")
+            confirmation.addButton(withTitle: String(localized: "Export", bundle: L10n.bundle)); confirmation.addButton(withTitle: String(localized: "Cancel", bundle: L10n.bundle))
             guard confirmation.runModal() == .alertFirstButtonReturn, contentOperationIsCurrent(operation) else { return }
             try await detachedContent { try ExportWriter.write(document: document, to: url) }
-            guard contentOperationIsCurrent(operation) else { return }; status = "Selected content exported."
-        } catch { if contentOperationIsCurrent(operation) { status = "Export failed. No referenced file contents were read." } } }
+            guard contentOperationIsCurrent(operation) else { return }; status = String(localized: "Selected content exported.", bundle: L10n.bundle)
+        } catch { if contentOperationIsCurrent(operation) { status = String(localized: "Export failed. No referenced file contents were read.", bundle: L10n.bundle) } } }
     }
     func requestClearSystemClipboardApproval() { clearClipboardCount = pasteboardService.changeCount }
     func clearSystemClipboardIfUnchanged() {
         guard let count = clearClipboardCount else { return }; clearClipboardCount = nil
-        status = pasteboardService.clear(expectedChangeCount: count) ? "System clipboard cleared." : "Clipboard changed; the newer copy was preserved."
+        status = pasteboardService.clear(expectedChangeCount: count) ? String(localized: "System clipboard cleared.", bundle: L10n.bundle) : String(localized: "Clipboard changed; the newer copy was preserved.", bundle: L10n.bundle)
     }
     func checkForUpdates(automatic: Bool = false) {
-        guard !fixtureMode else { status = "Update checks are disabled in fixture mode."; return }
+        guard !fixtureMode else { status = String(localized: "Update checks are disabled in fixture mode.", bundle: L10n.bundle); return }
         if automatic {
             guard state.settings.updateChecksEnabled else { return }
             if let last = UserDefaults.standard.object(forKey: "winnel.lastUpdateCheck") as? Date, Date().timeIntervalSince(last) < 86_400 { return }
@@ -809,21 +832,30 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         UserDefaults.standard.set(Date(), forKey: "winnel.lastUpdateCheck")
         Task { do {
             switch try await UpdateChecker().check(currentVersion: "0.1.0") {
-            case .current: status = "Winnel is up to date."
-            case .notPublished: status = "No public release is available yet."
-            case .available(let update): status = "Winnel \(update.version) is available. Release page: \(update.releaseURL.absoluteString)"
+            case .current: status = String(localized: "Winnel is up to date.", bundle: L10n.bundle)
+            case .notPublished: status = String(localized: "No public release is available yet.", bundle: L10n.bundle)
+            case .available(let update): status = String(localized: "Winnel \(update.version) is available. Release page: \(update.releaseURL.absoluteString)", bundle: L10n.bundle)
             }
-        } catch { status = "Update check failed. Core features remain available offline." } }
+        } catch { status = String(localized: "Update check failed. Core features remain available offline.", bundle: L10n.bundle) } }
     }
-    func testShortcuts() { onTestShortcuts?(); status = "Press your palette and Next shortcuts to test them." }
+    func testShortcuts() { onTestShortcuts?(); status = String(localized: "Press your Open shortcut to test it. Start a queue to test Next.", bundle: L10n.bundle) }
+    @discardableResult func applyShortcuts(palette: ShortcutSpec, next: ShortcutSpec) -> Bool {
+        guard recoveryMessage == nil, repository != nil else { status = String(localized: "Resolve storage recovery before changing shortcuts.", bundle: L10n.bundle); return false }
+        guard onApplyShortcuts?(palette, next) == true else { return false }
+        updateSettings {
+            $0.paletteShortcutKeyCode = palette.keyCode; $0.paletteShortcutModifiers = palette.modifiers
+            $0.nextShortcutKeyCode = next.keyCode; $0.nextShortcutModifiers = next.modifiers
+        }
+        return true
+    }
     func addPracticeExamples() {
-        guard fixtureMode else { status = "Copy the three practice examples yourself after enabling capture."; return }
+        guard fixtureMode else { status = String(localized: "Copy the three practice examples yourself after enabling capture.", bundle: L10n.bundle); return }
         Task { do { guard let repository else { return }
             for text in ["Winnel synthetic practice: first copy", "https://example.com/winnel-fixture", "Winnel synthetic practice: third copy"] {
                 let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(text.utf8))])
                 apply(try await repository.ingest(payload, source: .init(bundleIdentifier: "org.madeordinary.winnel.fixture", name: "Synthetic fixture", confidence: .established), now: Date(), sessionIDs: []))
             }
-            status = "Three synthetic examples added to the isolated fixture store."
+            status = String(localized: "Three synthetic examples added to the isolated fixture store.", bundle: L10n.bundle)
         } catch { fail(error) } }
     }
     func retryStorage() {
@@ -831,23 +863,24 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
         Task { do {
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             guard let repository else { startupComplete = false; recoveryMessage = nil; await start(); return }
-            let snapshot = try await repository.load(now: Date()); recoveryMessage = nil; apply(snapshot); explicitPause = true; monitor.pause(); status = "Storage reopened. Resume capture when ready."
+            let snapshot = try await repository.load(now: Date()); recoveryMessage = nil; apply(snapshot); explicitPause = true; monitor.pause(); status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
         } catch { fail(error) } }
     }
     private func prepareExportModal() {
+        cancelPendingClipboardAction()
         onDismissPalette?()
         NSApp.activate(ignoringOtherApps: true)
     }
     func exportRecovery() {
         guard vaultDirectory != nil else { return }
-        let panel = NSSavePanel(); panel.nameFieldStringValue = "Winnel Encrypted Recovery"; panel.message = "Copy encrypted app storage for recovery. This includes no decrypted preview."
+        let panel = NSSavePanel(); panel.nameFieldStringValue = String(localized: "Winnel Encrypted Recovery", bundle: L10n.bundle); panel.message = String(localized: "Copy encrypted app storage for recovery. This includes no decrypted preview.", bundle: L10n.bundle)
         prepareExportModal()
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         Task { do {
-            guard let repository else { status = "Storage must be safely reopened before recovery export."; return }
+            guard let repository else { status = String(localized: "Storage must be safely reopened before recovery export.", bundle: L10n.bundle); return }
             try await repository.exportRecovery(to: destination)
-            status = "Encrypted recovery files exported. The original key is still required."
-        } catch { status = "Encrypted recovery export failed." } }
+            status = String(localized: "Encrypted recovery files exported. The original key is still required.", bundle: L10n.bundle)
+        } catch { status = String(localized: "Encrypted recovery export failed.", bundle: L10n.bundle) } }
     }
     func handleLifecycleSuspension(screenLocked locked: Bool = false) {
         if locked { screenLocked = true }
@@ -863,9 +896,12 @@ enum LibraryScope: String, CaseIterable { case recent, pinned, all }
     }
     private func tick() {
         expireQueue()
-        if let until = state.settings.pauseUntil, until <= Date(), recoveryMessage == nil { explicitPause = false; resumeCapture() }
+        expireTimedPause()
         let ids = queue?.retainedIDs ?? []
         perform { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
+    }
+    func expireTimedPause(now: Date = Date()) {
+        if let until = state.settings.pauseUntil, until <= now, recoveryMessage == nil { explicitPause = false; resumeCapture() }
     }
     func shutdown() async {
         captureControlGeneration += 1; shuttingDown = true; invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); searchTask?.cancel()
