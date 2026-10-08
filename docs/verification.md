@@ -107,6 +107,16 @@ Recorded 2026-10-07 for PRD v1.3. Copy as Plain Text and palette Shift-Return us
 
 Application-source fingerprint: `5fd0cead11da72125863eae7797001a6e9bf83bdd328b417b3ea2fe4ea0bc581` using the per-file method above. Executable SHA-256: `af271d85bd855efd45be74b2e6a8cf7459f75f53e9d0062eec45e3d45aad76eb`. Development ZIP SHA-256: `1069d4a236d4bf41f4c893ed8a47422c583151a513760ee3ee508dbfa3bed556`. The archive remains a local ad-hoc development build. Production direct-paste compatibility is still empty; the full PRD and release gates remain incomplete.
 
+## Native inspection diagnostic
+
+Recorded 2026-10-08 after an unlocked-desktop retry. The native producer remained
+readable, while Winnel inspection crashed the separate `SkyComputerUseService`.
+An isolated diagnostic reduced the trigger to a standalone labelled SwiftUI
+`GroupBox`; the same probe with plain text was readable. See the [reproduction,
+environment and limits](native-inspection.md). Winnel's production sources and
+the previously verified executable were unchanged. This diagnoses an inspection
+blocker; it adds no product UI or VoiceOver acceptance.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.
