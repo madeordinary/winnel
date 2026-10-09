@@ -249,10 +249,16 @@ synthetic producer identified above. No production source changed.
   schema version 1, both kinds, exact text and line breaks, and no image assets.
   Mixed image/file export and destination-collision behavior remain unverified.
 
-Automated global Next input did not visibly advance the queue. Physical Next
-delivery remains pending; in-app success and shortcut labels do not establish
-it. Recorder/conflicts, VoiceOver, lock/wake and direct-paste acceptance remain
-open. No new unit-suite or package run was needed for this observation-only pass.
+Automated global Next input did not visibly advance the queue. A subsequent
+physical-key trial passed after restarting the same isolated binary: following
+the requested Command-Shift-N and Command-V sequence, the tester supplied a
+screenshot showing the exact first entry in the fixture editor. Inspection
+confirmed the queue had advanced from 1 of 2 to 2 of 2 and reported that the
+queue item was copied. The named clipboard had been deliberately set to the
+different rich-text sample before the trial. This establishes default global
+Next delivery and manual Paste for that sequence on this host; recorder/conflicts,
+VoiceOver, lock/wake and direct-paste acceptance remain open. No new unit-suite
+or package run was needed for this observation-only pass.
 
 ## Remaining verification
 
