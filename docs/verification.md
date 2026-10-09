@@ -260,6 +260,24 @@ Next delivery and manual Paste for that sequence on this host; recorder/conflict
 VoiceOver, lock/wake and direct-paste acceptance remain open. No new unit-suite
 or package run was needed for this observation-only pass.
 
+## Lock/unlock follow-up
+
+Recorded 2026-10-08 on the same isolated `10aba0e` build. A fresh synthetic
+saved stack had one rich-text item and an active one-item Copy Next queue.
+The tester locked the Mac with Control-Command-Q, unlocked normally and
+reported returning. Within a minute of the recorded ready checkpoint, native
+inspection showed the queue removed and the saved stack still containing its
+item. This was well before the five-minute idle timeout.
+
+Without pressing Resume, a fresh synthetic 16-by-16 PNG was captured afterward.
+The palette showed Capture on, Capture active and the image preview. The
+isolated reopen handler was used to inspect the palette; it does not resume
+capture. These observations establish queue cancellation, saved-item retention
+and resumed capture for this lock/unlock sequence on this host. Capture state
+throughout the locked interval was not directly observed. Sleep/wake, user
+switching, pending-work races and full lifecycle acceptance remain unverified.
+No product code, privacy permission or system setting changed.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.
