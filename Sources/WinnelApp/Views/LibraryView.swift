@@ -153,7 +153,7 @@ struct LibraryView: View {
                                         .font(.body).lineLimit(5).frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
                                     HStack {
                                         Text(item.source.name ?? String(localized: "Unknown source", bundle: L10n.bundle)).lineLimit(1)
-                                        if item.source.confidence == .inferred { Text("(inferred)") }
+                                        if item.source.confidence == .inferred { Text(String(localized: "(inferred)", bundle: L10n.bundle)) }
                                         Spacer(minLength: 0)
                                         if item.isPinned { Image(systemName: "pin.fill") }
                                     }.font(.caption).foregroundStyle(.secondary)
@@ -304,7 +304,7 @@ struct AssociationSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             WinnelSectionHeader(title: String(localized: "Associate a URL", bundle: L10n.bundle), subtitle: String(localized: "Provide the source link yourself. This association belongs only to this stack membership.", bundle: L10n.bundle), symbol: "link")
-            TextField("https://example.com/source", text: $url).textFieldStyle(.roundedBorder).accessibilityLabel(String(localized: "Associated URL", bundle: L10n.bundle))
+            TextField(text: $url, prompt: Text(verbatim: "https://example.com/source")) { Text(String(localized: "Associated URL", bundle: L10n.bundle)) }.textFieldStyle(.roundedBorder).accessibilityLabel(String(localized: "Associated URL", bundle: L10n.bundle))
             if !url.isEmpty && !valid { Text(String(localized: "Enter an HTTP, HTTPS or mailto URL.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.red) }
             HStack { Button(String(localized: "Remove association", bundle: L10n.bundle)) { save(nil) }; Spacer(); Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }.keyboardShortcut(.cancelAction); Button(String(localized: "Save link", bundle: L10n.bundle)) { save(url) }.keyboardShortcut(.defaultAction).disabled(!valid) }
         }.padding(24).frame(minWidth: 450).onAppear { url = model.state.stacks.first { $0.id == stackID }?.memberships.first { $0.itemID == itemID }?.associatedURL ?? "" }

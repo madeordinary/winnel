@@ -80,4 +80,39 @@ final class ShortcutRegistryTests: XCTestCase {
         XCTAssertTrue(ShortcutSpec.palette.isAllowed(character: " "))
         XCTAssertTrue(ShortcutSpec.next.isAllowed(character: "n"))
     }
+    @MainActor func testRestoreKeepsCustomOpenWhenInactiveNextIsTaken() {
+        let backend = FakeHotKeys(), registry = ShortcutRegistry(backend: backend)
+        XCTAssertTrue(registry.restore(palette: .palette, next: .next))
+        let custom = ShortcutSpec(keyCode: 40, modifiers: UInt32(cmdKey | controlKey))
+        let savedNext = ShortcutSpec(keyCode: 37, modifiers: UInt32(cmdKey | controlKey))
+        backend.reject = [savedNext]
+        XCTAssertTrue(registry.restore(palette: custom, next: savedNext))
+        XCTAssertEqual(registry.activePalette, custom)
+        XCTAssertFalse(registry.setNextEnabled(true))
+        XCTAssertEqual(registry.activePalette, custom)
+        XCTAssertNil(registry.activeNext)
+    }
+    @MainActor func testNextStillRegistersWhenOpenIsTaken() {
+        let backend = FakeHotKeys(), registry = ShortcutRegistry(backend: backend)
+        backend.reject = [.palette]
+        XCTAssertFalse(registry.restore(palette: .palette, next: .next))
+        XCTAssertNil(registry.activePalette)
+        XCTAssertTrue(registry.setNextEnabled(true))
+        XCTAssertEqual(registry.activeNext, .next)
+    }
+    @MainActor func testRestoreSwapsOpenAndNextWithoutLosingEither() {
+        let backend = FakeHotKeys(), registry = ShortcutRegistry(backend: backend)
+        XCTAssertTrue(registry.restore(palette: .palette, next: .next))
+        XCTAssertTrue(registry.setNextEnabled(true))
+        XCTAssertTrue(registry.restore(palette: .next, next: .palette))
+        XCTAssertEqual(registry.activePalette, .next)
+        XCTAssertEqual(registry.activeNext, .palette)
+        XCTAssertEqual(backend.registered.count, 2)
+    }
+    @MainActor func testDocumentNavigationKeysAreReserved() {
+        for code: UInt32 in [115, 116, 119, 121] {
+            XCTAssertFalse(ShortcutSpec(keyCode: code, modifiers: UInt32(cmdKey)).isAllowed(character: nil), "key \(code)")
+            XCTAssertFalse(ShortcutSpec(keyCode: code, modifiers: UInt32(cmdKey | shiftKey)).isAllowed(character: nil), "key \(code)")
+        }
+    }
 }

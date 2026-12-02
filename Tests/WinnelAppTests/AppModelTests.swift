@@ -3,6 +3,7 @@ import AppKit
 import ImageIO
 import Carbon
 @testable import WinnelApp
+import WinnelStorage
 import WinnelCore
 import WinnelPlatform
 
@@ -116,7 +117,8 @@ final class AppModelTests: XCTestCase, @unchecked Sendable {
     @MainActor func testShortcutDisplayUsesConfiguredModifiersAndKey() {
         XCTAssertEqual(ShortcutSpec.palette.displayName, "Shift–Command–Space")
         XCTAssertEqual(ShortcutSpec(keyCode: 49, modifiers: UInt32(controlKey | optionKey)).displayName, "Control–Option–Space")
-        XCTAssertEqual(ShortcutSpec(keyCode: 45, modifiers: UInt32(cmdKey | optionKey)).displayName, "Option–Command–N")
+        // The letter follows the current keyboard layout; only the modifier order is fixed.
+        XCTAssertEqual(ShortcutSpec(keyCode: 45, modifiers: UInt32(cmdKey | optionKey)).displayName, "Option–Command–" + ShortcutSpec.keyLabel(45))
         XCTAssertEqual(ShortcutSpec(keyCode: 99, modifiers: UInt32(cmdKey)).displayName, "Command–F3")
     }
 }
@@ -1018,6 +1020,8 @@ extension AppModelTests {
         model.expireTimedPause(now: deadline)
         try await settle { model.captureState == .active && model.settings.pauseUntil == nil }
         model.monitor.poll(); model.monitor.poll()
+        // Keep the paused copy on the board until any read and capture it started have settled.
+        await model.monitor.waitForPendingRead(); await model.waitForCapture()
         XCTAssertFalse(model.state.items.contains { $0.textPreview == "synthetic copy during pause" })
         board.clearContents(); board.setString("synthetic copy after resume", forType: .string)
         model.monitor.poll(); model.monitor.poll()
@@ -1040,3 +1044,70 @@ extension AppModelTests {
         await model.shutdown()
     }
 }
+
+extension AppModelTests {
+    @MainActor func testNextAfterPendingCopyKeepsTheNewerClipboardWrite() async throws {
+        let gate = OperationBarrier(), (model, repo, item) = try await controlledModel(payloadGate: gate)
+        let queued = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("synthetic queue item".utf8))])
+        let snapshot = try await repo.ingest(queued, source: .init(), now: Date(), sessionIDs: [])
+        model.state = snapshot.state
+        let queuedItem = try XCTUnwrap(snapshot.state.items.first { $0.id != item.id })
+        model.queue = .init(entries: [.init(item: queuedItem, payload: queued)], now: Date())
+        await gate.arm(); model.copySelected(); await gate.waitUntilEntered()
+        model.nextInQueue()
+        try await settle { model.pasteboardService.pasteboard.string(forType: .string) == "synthetic queue item" }
+        await gate.release(); await model.waitForContentOperations()
+        // The older Copy finished reading but no longer owns the clipboard.
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), "synthetic queue item")
+        await model.shutdown()
+    }
+
+    @MainActor func testQueueExpiryIsScheduledAtItsIdleDeadline() async throws {
+        let (model, repo, item) = try await controlledModel()
+        let payload = try await repo.payload(item.id)
+        let now = Date()
+        model.queue = .init(entries: [.init(item: item, payload: payload)], now: now)
+        let deadline = try XCTUnwrap(model.queueExpiryDeadline)
+        XCTAssertEqual(deadline.timeIntervalSince1970, now.addingTimeInterval(PasteQueue.idleLimit).timeIntervalSince1970, accuracy: 0.01)
+        let later = now.addingTimeInterval(30)
+        model.queue?.interact(now: later)
+        XCTAssertEqual(try XCTUnwrap(model.queueExpiryDeadline).timeIntervalSince1970, later.addingTimeInterval(PasteQueue.idleLimit).timeIntervalSince1970, accuracy: 0.01)
+        model.cancelQueue()
+        XCTAssertNil(model.queueExpiryDeadline)
+        await model.shutdown()
+    }
+
+    @MainActor func testFullLibraryKeepsEditsButUnreadableLibraryLocksThem() async throws {
+        let (model, _, _) = try await controlledModel()
+        model.simulateFailure(VaultError.storageLimit)
+        XCTAssertEqual(model.recoveryKind, .storageFull)
+        XCTAssertFalse(model.editsLocked)
+        model.simulateFailure(VaultError.garbageCollectionFailed)
+        XCTAssertEqual(model.recoveryKind, .cleanupFailed)
+        XCTAssertFalse(model.editsLocked)
+        model.simulateFailure(RepositoryWriteRefused())
+        XCTAssertEqual(model.recoveryKind, .unreadable)
+        XCTAssertTrue(model.editsLocked)
+        model.updateSettings { $0.updateChecksEnabled = true }
+        XCTAssertEqual(model.status, "Settings are locked until Winnel can open your library.")
+        model.recoveryMessage = nil
+        XCTAssertNil(model.recoveryKind)
+        await model.shutdown()
+    }
+
+    @MainActor func testSupersededSettingsWriteDoesNotReconfigureShortcuts() async throws {
+        let gate = OperationBarrier(), (model, _, _) = try await controlledModel(mutationGate: gate)
+        var reported: [UInt32] = []
+        model.onSettingsChanged = { reported.append($0.paletteShortcutKeyCode) }
+        await gate.arm()
+        model.updateSettings { $0.paletteShortcutKeyCode = 40 }
+        await gate.waitUntilEntered()
+        model.updateSettings { $0.paletteShortcutKeyCode = 37 }
+        await gate.release()
+        await model.waitForSettingsWrite()
+        try await settle { model.state.settings.paletteShortcutKeyCode == 37 }
+        XCTAssertEqual(reported, [37])
+        await model.shutdown()
+    }
+}
+

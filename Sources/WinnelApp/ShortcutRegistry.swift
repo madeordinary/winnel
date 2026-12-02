@@ -30,13 +30,16 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
         guard code <= 127, let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
               let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
         let data = Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
-        guard let bytes = CFDataGetBytePtr(data) else { return nil }
-        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
-        var dead: UInt32 = 0, length = 0
-        var characters = [UniChar](repeating: 0, count: 8)
-        let result = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, characters.count, &length, &characters)
-        guard result == noErr, length > 0 else { return nil }
-        return String(utf16CodeUnits: characters, count: length)
+        // The layout bytes are borrowed from the input source; keep it alive through the call.
+        return withExtendedLifetime(source) { () -> String? in
+            guard let bytes = CFDataGetBytePtr(data) else { return nil }
+            let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+            var dead: UInt32 = 0, length = 0
+            var characters = [UniChar](repeating: 0, count: 8)
+            let result = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, characters.count, &length, &characters)
+            guard result == noErr, length > 0 else { return nil }
+            return String(utf16CodeUnits: characters, count: length)
+        }
     }
     /// Reject unmodified typing/navigation and common editing/application shortcuts.
     /// OS registration cannot detect every shortcut claimed by another app.
@@ -46,7 +49,7 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
     func isAllowed(character: String?) -> Bool {
         guard keyCode <= 127, modifiers & ~Self.supportedModifiers == 0,
               modifiers & UInt32(cmdKey | controlKey) != 0,
-              ![36, 48, 51, 53, 76, 117, 123, 124, 125, 126].contains(keyCode) else { return false }
+              ![36, 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126].contains(keyCode) else { return false }
         let editingModifiers = [UInt32(cmdKey), UInt32(cmdKey | shiftKey)]
         if editingModifiers.contains(modifiers) {
             if [0, 6, 7, 8, 9, 12, 13, 46, 4, 43].contains(keyCode) { return false }
@@ -84,6 +87,8 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
     private var configuredPair: (ShortcutSpec, ShortcutSpec)?
     private var nextID: UInt32 = 1
     private var handler: EventHandlerRef?
+    /// False when the Carbon event handler could not be installed: registered keys would never fire.
+    private(set) var deliveryAvailable = true
     private var nextEnabled = false
     var recording = false
     var activePalette: ShortcutSpec? { registrations.values.first { $0.action == .palette }?.spec }
@@ -97,7 +102,7 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
         if backend != nil { return }
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let context = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var identifier = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier) == noErr,
@@ -106,6 +111,7 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
             MainActor.assumeIsolated { registry.invoke(id: identifier.id) }
             return noErr
         }, 1, &event, context, &handler)
+        deliveryAvailable = status == noErr
     }
     func invoke(id: UInt32) {
         guard let registration = registrations[id] else { return }
@@ -115,6 +121,7 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
     /// Stage replacements while old bindings stay live. Reuse registrations by spec to
     /// support swapping Open/Next; a failed stage removes only its own new registrations.
     @discardableResult func configure(palette: ShortcutSpec, next: ShortcutSpec, validateInactiveNext: Bool = true) -> Bool {
+        guard deliveryAvailable else { error = Self.deliveryError; return false }
         guard palette != next, palette.isAllowed, next.isAllowed else {
             error = String(localized: "Choose distinct shortcuts with Command or Control. Editing and system navigation keys are reserved.", bundle: L10n.bundle); return false
         }
@@ -150,11 +157,42 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
             for (id, registration) in registrations where registration.action == .next { backend.unregister(id: id); registrations.removeValue(forKey: id) }
             return true
         }
-        guard let pair = configuredPair else { return false }
-        let success = configure(palette: pair.0, next: pair.1, validateInactiveNext: false)
-        if !success { error = String(localized: "Next shortcut unavailable. Use Next in Winnel or its menu-bar menu, or choose another shortcut.", bundle: L10n.bundle) }
+        // Next registers on its own, so a taken Open shortcut never blocks it.
+        guard let pair = configuredPair, deliveryAvailable else { return false }
+        let success = replace(.next, with: pair.1)
+        error = success ? nil : String(localized: "Next shortcut unavailable. Use Next in Winnel or its menu-bar menu, or choose another shortcut.", bundle: L10n.bundle)
         return success
     }
+    /// Restores saved bindings at launch or after recovery. Unlike an interactive edit, each
+    /// action succeeds or fails on its own: a taken inactive Next never rolls back a valid Open.
+    @discardableResult func restore(palette: ShortcutSpec, next: ShortcutSpec) -> Bool {
+        guard deliveryAvailable else { error = Self.deliveryError; return false }
+        let open = palette.isAllowed ? palette : .palette
+        var queueNext = next.isAllowed ? next : .next
+        if open == queueNext { queueNext = open == .next ? .palette : .next }
+        configuredPair = (open, queueNext)
+        var success = replace(.palette, with: open)
+        if nextEnabled { success = replace(.next, with: queueNext) && success }
+        error = success ? nil : String(localized: "A shortcut is unavailable. Existing working shortcuts remain unchanged. Try a different combination.", bundle: L10n.bundle)
+        return success
+    }
+    /// Moves one action to a new combination, keeping its old registration until the new one works.
+    private func replace(_ action: Action, with spec: ShortcutSpec) -> Bool {
+        let current = registrations.first { $0.value.action == action }
+        if current?.value.spec == spec { return true }
+        if let other = registrations.first(where: { $0.value.spec == spec }) {
+            // The other action holds this combination (a swap): hand the registration over.
+            registrations[other.key] = .init(spec: spec, action: action)
+            if let current { backend.unregister(id: current.key); registrations.removeValue(forKey: current.key) }
+            return true
+        }
+        let id = nextID; nextID += 1
+        guard backend.register(spec, id: id) else { return false }
+        if let current { backend.unregister(id: current.key); registrations.removeValue(forKey: current.key) }
+        registrations[id] = .init(spec: spec, action: action)
+        return true
+    }
+    private static var deliveryError: String { String(localized: "Global shortcuts are unavailable. Open Winnel from its menu-bar icon instead.", bundle: L10n.bundle) }
     func unregister() { for id in registrations.keys { backend.unregister(id: id) }; registrations.removeAll() }
     func removeDisallowedBindings() {
         for (id, registration) in registrations where !registration.spec.isAllowed { backend.unregister(id: id); registrations.removeValue(forKey: id) }

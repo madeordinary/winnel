@@ -62,6 +62,8 @@ public enum CaptureState: String, Sendable { case disabled, active, paused, susp
     }
     /// Lets tests wait for the bounded read to finish instead of sleeping.
     var hasPendingRead: Bool { readInFlight || pendingSource != nil }
+    /// Lets deterministic tests join a read already in flight instead of sleeping.
+    public func waitForPendingRead() async { await readTask?.value }
     public func poll() {
         guard state == .active, preflightPermission() else { return }
         let app = NSWorkspace.shared.frontmostApplication

@@ -176,7 +176,7 @@ struct PaletteView: View {
             Menu(String(localized: "More", bundle: L10n.bundle)) {
                 Button(String(localized: "Copy", bundle: L10n.bundle)) { model.copySelected() }.disabled(model.selectedItems.count != 1)
                 Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copySelected(asPlainText: true) }
-                    .keyboardShortcut(.return, modifiers: .shift).disabled(!model.canCopyPlainText)
+                    .disabled(!model.canCopyPlainText) // Shift-Return belongs to the composition-aware key monitor alone.
                 if model.directPasteAvailable { Button(String(localized: "Paste", bundle: L10n.bundle)) { model.pasteSelected() }.disabled(model.selectedItems.count != 1) }
                 Divider()
                 Button(String(localized: "Create stack…", bundle: L10n.bundle)) { createStack = true }
@@ -194,7 +194,7 @@ struct PaletteView: View {
             Button { defaultAction() } label: {
                 HStack(spacing: 8) {
                     Text(model.effectiveDefaultAction == .paste ? String(localized: "Paste", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle))
-                    Text("↩").accessibilityHidden(true)
+                    Text(verbatim: "↩").accessibilityHidden(true)
                 }
             }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                 .disabled(model.selectedItems.count != 1)

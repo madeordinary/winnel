@@ -32,8 +32,13 @@ final class PalettePanel: NSPanel {
         model.onTestShortcuts = { [weak self] in self?.showPalette() }
         // @Published emits before the new value is stored; refresh on the next main-queue turn.
         model.$captureState.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
-        model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.updateQueueShortcut(); self?.refreshMenu() }.store(in: &subscriptions)
-        model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.updateQueueShortcut(); self?.refreshMenu() }.store(in: &subscriptions)
+        model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
+        model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
+        // Next registers only on ready/not-ready transitions, so a taken Next shortcut doesn't
+        // overwrite the status of every queue step with the same registration error.
+        Publishers.CombineLatest(model.$queue.map { $0?.current != nil }, model.$lifecycleSuspended)
+            .map { ready, suspended in ready && !suspended }.removeDuplicates()
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.updateQueueShortcut() }.store(in: &subscriptions)
         // Turning capture off changes the saved setting after the monitor state has already published.
         model.$state.map(\.settings.captureEnabled).removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
         model.$recoveryMessage.sink { [weak self] message in
@@ -127,16 +132,12 @@ final class PalettePanel: NSPanel {
         return main
     }
     private func configureShortcuts() {
+        guard !quitting else { return }
         let configuration = model.state.settings
         let palette = ShortcutSpec(keyCode: configuration.paletteShortcutKeyCode, modifiers: configuration.paletteShortcutModifiers)
         let next = ShortcutSpec(keyCode: configuration.nextShortcutKeyCode, modifiers: configuration.nextShortcutModifiers)
-        if !shortcuts.configure(palette: palette, next: next), let error = shortcuts.error {
-            model.status = error
-            if shortcuts.activePalette == nil {
-                // An unavailable inactive Next must not prevent opening Winnel.
-                _ = shortcuts.configure(palette: palette.isAllowed ? palette : .palette, next: next.isAllowed ? next : .next, validateInactiveNext: false)
-            }
-        }
+        // Saved bindings restore per action; only an interactive edit validates the pair as a unit.
+        if !shortcuts.restore(palette: palette, next: next), let error = shortcuts.error { model.status = error }
         updateQueueShortcut(); updateShortcutLabels(); refreshMenu()
     }
     private func updateShortcutLabels() {
@@ -144,6 +145,7 @@ final class PalettePanel: NSPanel {
         model.activeNextShortcut = shortcuts.activeNext?.displayName
     }
     private func updateQueueShortcut() {
+        guard !quitting else { return }
         if !shortcuts.setNextEnabled(model.queue?.current != nil && !model.lifecycleSuspended), let error = shortcuts.error { model.status = error }
         updateShortcutLabels()
     }
@@ -196,6 +198,7 @@ final class PalettePanel: NSPanel {
         let inFront = panel?.isVisible == true && panel?.isOnActiveSpace == true
         if !inFront, panel?.attachedSheet == nil, library?.attachedSheet == nil { model.prepareForPaletteOpen() }
         else { model.requestPaletteFocus() }
+        let createdPanel = panel == nil
         if panel == nil {
             let storedSize = UserDefaults.standard.string(forKey: "paletteSize").map(NSSizeFromString) ?? NSSize(width: 760, height: 600)
             let size = NSSize(width: max(620, min(storedSize.width, 1000)), height: max(420, min(storedSize.height, 900)))
@@ -206,7 +209,8 @@ final class PalettePanel: NSPanel {
             window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             window.contentView = NSHostingView(rootView: PaletteView(model: model)); window.delegate = self; panel = window
         }
-        if !inFront, let panel, panel.attachedSheet == nil, library?.attachedSheet == nil {
+        // A newly created panel is always placed, even while a Library sheet keeps the selection.
+        if let panel, !inFront, panel.attachedSheet == nil, library?.attachedSheet == nil || createdPanel {
             let saved = UserDefaults.standard.string(forKey: "paletteSize").map(NSSizeFromString) ?? NSSize(width: 760, height: 600)
             let content = NSRect(origin: .zero, size: NSSize(width: max(620, min(saved.width, 1000)), height: max(420, min(saved.height, 900))))
             let size = panel.frameRect(forContentRect: content).size

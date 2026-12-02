@@ -213,6 +213,7 @@
 "Gather what belongs together" = "Gather what belongs together";
 "General" = "General";
 "Get started" = "Get started";
+"Global shortcuts are unavailable. Open Winnel from its menu-bar icon instead." = "Global shortcuts are unavailable. Open Winnel from its menu-bar icon instead.";
 "History deletion removes active app-managed content and caches. It does not erase the system clipboard, exports, backups, snapshots or original files. No forensic erasure guarantee is made." = "History deletion removes active app-managed content and caches. It does not erase the system clipboard, exports, backups, snapshots or original files. No forensic erasure guarantee is made.";
 "Image" = "Image";
 "Image preview unavailable" = "Image preview unavailable";
@@ -393,6 +394,7 @@
 "Sequential queue" = "Sequential queue";
 "Set your startup and update preferences." = "Set your startup and update preferences.";
 "Settings" = "Settings";
+"Settings are locked until Winnel can open your library." = "Settings are locked until Winnel can open your library.";
 "Settings category" = "Settings category";
 "Settings…" = "Settings…";
 "Shift" = "Shift";
@@ -486,11 +488,10 @@
 "Winnel, %@" = "Winnel, %@";
 "You can continue without Accessibility." = "You can continue without Accessibility.";
 "You control what stays." = "You control what stays.";
+"Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup." = "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.";
 "Your library needs attention" = "Your library needs attention";
 "Your library stays on this Mac. Winnel has no account, cloud sync, analytics, AI or automatic crash uploads. Captured payloads, paths, stack names, metadata, search indexes and previews are encrypted at rest with a Keychain key." = "Your library stays on this Mac. Winnel has no account, cloud sync, analytics, AI or automatic crash uploads. Captured payloads, paths, stack names, metadata, search indexes and previews are encrypted at rest with a Keychain key.";
 "about %@" = "about %@";
 "by Made Ordinary" = "by Made Ordinary";
-"https://example.com/source" = "https://example.com/source";
 "macOS requires a separate clipboard choice. Capture stays paused until access is available; Winnel does not import copies made while paused." = "macOS requires a separate clipboard choice. Capture stays paused until access is available; Winnel does not import copies made while paused.";
 "winnel.localization.probe" = "Winnel localization resources loaded";
-"↩" = "↩";

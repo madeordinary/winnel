@@ -17,11 +17,10 @@ final class PalettePlacementTests: XCTestCase {
             XCTAssertTrue(displays[index].visibleFrame.contains(frame))
         }
     }
-    func testTinyDisplayClampsWithoutChangingPreferredSizeAndNoScreensIsSafe() throws {
+    func testTinyDisplayClampsToItsVisibleFrameAndNoScreensIsSafe() throws {
         let small = NSRect(x: -200, y: 30, width: 400, height: 300)
         let size = NSSize(width: 900, height: 700)
         XCTAssertEqual(PalettePlacement.frame(size: size, pointer: .zero, displays: [.init(frame: small, visibleFrame: small)]), small)
-        XCTAssertEqual(size, NSSize(width: 900, height: 700))
         XCTAssertNil(PalettePlacement.frame(size: size, pointer: .zero, displays: []))
     }
     func testShiftReturnRoutingDoesNotCaptureOtherModifiersOrInputComposition() {

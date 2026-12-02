@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import AppKit
 @testable import WinnelApp
 import WinnelCore
 import WinnelStorage
@@ -85,6 +86,60 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
             catch { XCTAssertEqual(error as? VaultError, .unsupportedVersion) }
             XCTAssertEqual(try ciphertext(url), before)
         }
+        // A rejected library must never be replaced: an empty in-memory state would commit
+        // a manifest without the saved payloads, and garbage collection would delete them.
+        do { _ = try await repo.mutate { $0.settings.updateChecksEnabled = true }; XCTFail("Settings writes must be refused") }
+        catch { XCTAssertTrue(error is RepositoryWriteRefused) }
+        let incoming = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("synthetic copy after rejection".utf8))])
+        do { _ = try await repo.ingest(incoming, source: .init(), now: Date(), sessionIDs: []); XCTFail("Captures must be refused") }
+        catch { XCTAssertTrue(error is RepositoryWriteRefused) }
+        _ = try await repo.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }
+        XCTAssertEqual(try ciphertext(url), before)
+    }
+
+    @MainActor func testRejectedLibraryLocksSettingsAndShutdownLeavesCiphertextUnchanged() async throws {
+        let url = try directory(), keys = RecoverableSchemaKeys()
+        let (future, payload) = fixture(schemaVersion: 2)
+        try await seed(url, provider: keys, state: future, payload: payload, manifest: JSONEncoder().encode(future))
+        let before = try ciphertext(url)
+        let repo = try LibraryRepository(directory: url, provider: keys)
+        let model = AppModel(fixtureMode: true, repository: repo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.schema-test." + UUID().uuidString)))
+        model.retryStorage()
+        let deadline = Date().addingTimeInterval(5)
+        while model.recoveryKind != .unreadable, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.recoveryKind, .unreadable)
+        XCTAssertTrue(model.editsLocked)
+        model.updateSettings { $0.updateChecksEnabled = true }
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(model.status, "Settings are locked until Winnel can open your library.")
+        await model.shutdown()
+        XCTAssertEqual(try ciphertext(url), before)
+    }
+
+    @MainActor func testRetryAfterUnavailableKeyRestoresSavedSettingsCallbacks() async throws {
+        let url = try directory(), keys = RecoverableSchemaKeys()
+        var (expected, payload) = fixture()
+        let manifest = try initialV1Manifest(expected)
+        expected.settings.capturePaused = nil
+        try await seed(url, provider: keys, state: expected, payload: payload, manifest: manifest)
+        await keys.setAvailable(false)
+        let repo = try LibraryRepository(directory: url, provider: keys)
+        let model = AppModel(fixtureMode: true, repository: repo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.schema-test." + UUID().uuidString)))
+        var restored: [Settings] = []
+        model.onSettingsChanged = { restored.append($0) }
+        model.retryStorage()
+        var deadline = Date().addingTimeInterval(5)
+        while model.recoveryKind != .unreadable, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.recoveryKind, .unreadable)
+        restored.removeAll()
+        await keys.setAvailable(true)
+        model.retryStorage()
+        deadline = Date().addingTimeInterval(5)
+        while model.recoveryMessage != nil || restored.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.recoveryKind)
+        XCTAssertEqual(restored.last?.paletteShortcutKeyCode, expected.settings.paletteShortcutKeyCode)
+        XCTAssertEqual(model.state.items.map(\.id), expected.items.map(\.id))
+        await model.shutdown()
     }
 
     func testUnavailableKeyRetryLoadsInitialV1WithoutReplacingSavedBytes() async throws {

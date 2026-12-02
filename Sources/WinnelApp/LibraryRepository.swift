@@ -19,8 +19,14 @@ actor FixtureVaultKeys: VaultKeyProvider {
     private let bytes = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
     func key(createIfMissing: Bool) -> Data? { bytes }
 }
+/// A write was refused because this repository has not validated the library it would replace.
+struct RepositoryWriteRefused: Error, Equatable {}
 /// FIFO transaction ownership extends across vault awaits; actor isolation alone would not suffice.
 actor LibraryRepository {
+    /// Saving replaces the whole manifest and garbage-collects every payload it omits, so only a
+    /// validated load, a verified-empty vault or an explicit reset may authorize writes.
+    private enum WriteAuthorization { case unknown, granted, revoked }
+    private var writeAuthorization = WriteAuthorization.unknown
     private let vault: EncryptedVault
     private var state = LibraryState()
     private var memoryPayloads: [UUID: ClipPayload] = [:]
@@ -57,7 +63,7 @@ actor LibraryRepository {
         let previousState = state
         let previousMemory = memoryPayloads
         do {
-            guard let manifest = try await vault.loadManifest() else { hasLoaded = true; return .init(state: state, usage: 0, revision: revision) }
+            guard let manifest = try await vault.loadManifest() else { hasLoaded = true; writeAuthorization = .granted; return .init(state: state, usage: 0, revision: revision) }
             var loaded = try JSONDecoder().decode(LibraryState.self, from: manifest)
             guard loaded.schemaVersion == LibraryState.currentSchemaVersion else { throw VaultError.unsupportedVersion }
             guard loaded.items.count <= 100_000, Set(loaded.items.map(\.id)).count == loaded.items.count,
@@ -81,13 +87,26 @@ actor LibraryRepository {
                 let liveIDs = Set(loaded.items.map(\.id)); memoryPayloads = memoryPayloads.filter { liveIDs.contains($0.key) }
                 revision += 1; snapshot = .init(state: loaded, usage: try await vault.usageBytes(), revision: revision)
             }
-            hasLoaded = true
+            hasLoaded = true; writeAuthorization = .granted
             return snapshot
         } catch {
             state = previousState; memoryPayloads = previousMemory
+            writeAuthorization = .revoked
             throw error
         }
     }
+    /// Runs inside the FIFO transaction, before any candidate state is built.
+    private func authorizeWrite() async throws {
+        switch writeAuthorization {
+        case .granted: return
+        case .revoked: throw RepositoryWriteRefused()
+        case .unknown:
+            // Used before any load: only an empty vault may be written.
+            guard try await vault.loadManifest() == nil else { throw RepositoryWriteRefused() }
+            writeAuthorization = .granted
+        }
+    }
+    var isWritable: Bool { writeAuthorization == .granted }
     private func save(_ candidate: LibraryState, additions: [UUID: ClipPayload], isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> RepositorySnapshot {
         var candidate = candidate
         if candidate.settings.retention == .ramOnly { candidate.trimUnsavedRAM(budget: Self.ramBudget) }
@@ -121,12 +140,14 @@ actor LibraryRepository {
         await beforeMutation?()
         var candidate = state; try change(&candidate)
         if candidate == state { return .init(state: state, usage: try await vault.usageBytes(), revision: revision) }
+        try await authorizeWrite()
         // Promote RAM entries before dropping their memory payloads; switching to RAM removes disk recent immediately.
         return try await save(candidate, additions: [:])
     }
     func ingest(_ payload: ClipPayload, source: SourceApplication, now: Date, sessionIDs: Set<UUID>, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
         guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+        try await authorizeWrite()
         let encoded = try JSONEncoder().encode(payload)
         guard encoded.count <= state.settings.captureByteLimit else { throw LibraryError.captureTooLarge }
         let kind: ClipKind = !payload.fileReferences.isEmpty ? .files : payload.representations.contains(where: { $0.type == "public.url" }) ? .url : payload.representations.contains(where: { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) }) ? .image : payload.representations.contains(where: { $0.type == "public.rtf" }) ? .richText : .text
@@ -203,6 +224,8 @@ actor LibraryRepository {
     func reset() async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
         try await vault.reset(); state = LibraryState(settings: state.settings); memoryPayloads.removeAll(); revision += 1
+        // An explicit, confirmed reset leaves a verified-empty vault.
+        hasLoaded = true; writeAuthorization = .granted
         return .init(state: state, usage: 0, revision: revision)
     }
 }
