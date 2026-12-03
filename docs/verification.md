@@ -278,6 +278,18 @@ throughout the locked interval was not directly observed. Sleep/wake, user
 switching, pending-work races and full lifecycle acceptance remain unverified.
 No product code, privacy permission or system setting changed.
 
+## Redesign, safety fixes and updates
+
+Recorded 2026-12-02 on macOS 27.0.1 (Apple silicon) with Xcode 27.0. Two independent automated code reviews of the branch and two of the redesign plan preceded this work, and two more reviewed the implementation before publication; every finding was checked against the source before it was fixed or recorded.
+
+- **Data-loss fix.** Changing a setting while the library was unreadable could commit an empty manifest and garbage-collect saved payloads. The repository now refuses writes until a validated load, a verified-empty vault or a confirmed reset. The future-schema regression attempts a settings write, a capture and shutdown after rejection and compares every ciphertext file byte for byte; it fails without the fix.
+- **Other review fixes** cover clipboard-write ownership across Copy and queue Next, superseded settings writes, shortcut restore after launch and recovery, Next registration transitions, reserved navigation keys, queue expiry at its deadline and Shift-Return ownership. The Copy/Next race regression fails without its fix.
+- **Implementation review fixes:** a read or commit failure after a successful load now also revokes writes until a reload validates the library; maintenance, shutdown and edits skip an unreadable library; a failed cleanup is retried on reload; withdrawing update consent reaches Sparkle before the settings write commits; the menu bar shows queue position without clipboard text; Library combinations and exports use the stack's own members; Next can no longer take the working Open binding; each app bundle is assembled fresh before signing; the release script takes its signing and notary settings from the environment.
+- **Tests:** 185 XCTest tests, zero failures, exit 0, with the test process's network denied.
+- **Package:** `scripts/package.sh` and `scripts/verify-package.sh` passed. The extracted app launches its localization probe with build-tree reads denied and Sparkle loaded from `Contents/Frameworks`; nested signatures, the absence of the sandbox-only XPC services, the Sparkle license and the shipped update keys are checked.
+- **Renders:** `scripts/diagnostics.sh` renders the redesigned palette, Library, Settings tabs, first-run steps and recovery states in light and dark. Offscreen renders show an inactive window, so selection and default buttons appear grey, and they cannot show the panel's glass, the bridged toolbar or Settings' toolbar tabs.
+- **Not established:** native keyboard and VoiceOver use of the new surfaces, glass and focus behavior of the nonactivating panel on macOS 26–27 and its fallback on 14–25, the Copied pop-up and menu, and an end-to-end Sparkle update between two signed releases.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.

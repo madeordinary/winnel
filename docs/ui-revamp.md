@@ -95,3 +95,18 @@ The initial revamp passed 125 network-denied XCTest tests, including two regress
 These are component appearance checks. The native test producer was readable, but accessibility-based automation repeatedly failed to read Winnel's window state, so no new native JSON-export or keyboard result is claimed. VoiceOver, complete scrolling/focus behavior, real consent and cross-app paste remain unverified. The combination and selection-order renders cover their supplied empty/single-item state only. See [verification scope](verification.md#ui-revamp-verification) for provenance and remaining limits.
 
 The subsequent [PRD follow-up](verification.md#prd-follow-up) adds tested onboarding practice/pause behavior, configured shortcut labels, shared Combine eligibility and a mixed JSON export regression. Native acceptance remains a separate gate.
+
+## Liquid Glass redesign
+
+Reviewed 2026-12-02. The owner asked for a more modern, Apple-like look and a rethink of how the palette appears. Research covered command palettes and Apple's own welcome sheets on Mobbin (which lists iOS and web apps only), the presentation of current Mac clipboard managers and Spotlight from official pages and source, and Apple's Human Interface Guidelines and WWDC25 sessions on Liquid Glass.
+
+| Finding | Decision |
+|---|---|
+| Mac clipboard tools and Spotlight's clipboard view converge on a vertical list with a preview beside it; a bottom shelf shows only a few cards at once. | Keep a list with a preview, placed high and centred like Spotlight; remember a moved position per display. |
+| Apple reserves glass for controls and navigation, never content, and avoids glass on glass. | One glass frame for the palette; rows and previews on solid paper; opaque Actions list. |
+| Motion should be brief and never make people wait; Reduce Motion replaces movement with fades. | The panel is key at once, fades in over 80 ms and closes instantly; no motion with Reduce Motion. |
+| Standard Mac containers adopt the current system look automatically. | Library on a split view with an inspector and bridged toolbar; Settings as toolbar tabs with grouped forms. |
+| Confirmations in a status line are easy to miss. | A short pop-up under the menu bar for Winnel's own copies, without clipboard content. |
+
+The palette groups results by day in the same order the arrow keys follow, shows tinted type tiles, keeps exact copy time and source attribution in the preview, and puts every former "More" action, including Review Selection Order and the disabled-Combine explanation, in a ⌘K list. Selection follows the macOS accent colour; Winnel's blue stays on the icon. A floating queue card was designed but deferred until native focus and VoiceOver checks pass; the menu bar count and the in-window queue strip cover the queue meanwhile. Thumbnails, numbered quick copy and drag reordering remain v0.2 candidates.
+

@@ -1,12 +1,14 @@
 # Architecture
 
 ## Architecture
-One native process: SwiftUI onboarding, palette, stacks and settings; AppKit menu bar, nonactivating panel, pasteboard and focus lifecycle. SwiftPM targets separate WinnelCore, WinnelStorage, WinnelPlatform and WinnelApp; WinnelFixture is development-only.
+One native process: SwiftUI onboarding, palette, stacks and settings; AppKit menu bar, nonactivating panel, pasteboard and focus lifecycle. SwiftPM targets separate WinnelCore, WinnelStorage, WinnelPlatform and WinnelApp; WinnelFixture is development-only. Optional updates use the embedded Sparkle framework, whose installer helper runs only for an update the user confirms.
 
 ## Key decisions
 - CryptoKit AES-GCM seals manifest metadata and per-UUID payload files. Winnel owns one non-synchronizing Keychain item; no plaintext fallback. Atomic manifest replacement precedes garbage collection; GC failure is a committed-state warning, not rollback.
 - Direct paste is optional and restricted to exact empirically tested app versions/builds. Production allowlist currently empty. Target observation must begin before snapshot, and any focus/selection change permanently invalidates that invocation.
 - Capture admission: the complete raw representation payload is checked before content parsers; derived RTF text/file metadata is checked again before publication. Repository size rejection precedes plaintext/search/fingerprint processing. ADR002 records the approved provider-allocation exposure.
+- Saving replaces the whole manifest and garbage-collects omitted payloads, so the repository authorizes writes only after a validated load, a verified-empty vault or a confirmed reset. A failed load revokes that authorization; no-op mutations stay reads. Recovery distinguishes an unreadable library (edits locked) from a full or partly cleaned-up one (still editable so space can be freed).
+- Every clipboard write (copy, plain text, paste, combination, queue Next, clear) claims an ownership token when invoked; an older pending write never writes, dispatches, advances a queue or reports success.
 - ADR: decisions/001-native-encrypted-vault.md. Privacy/OS observations remain separate evidence gates.
 
 ## Patterns in use
@@ -19,11 +21,17 @@ Payloads are shared by pins and ordered per-stack memberships, including members
 
 Copy as Plain Text loads the authoritative stored payload and emits its supported text representation with Winnel's self-write marker. It does not change the saved original, copy timestamp or queue position. Selection changes, including a change away and back, revoke a pending copy; the controller rechecks operation and selection ownership immediately before writing. Palette Shift-Return is routed before normal submission and leaves marked-text composition to the editor.
 
-Fresh palette openings center on the display containing the pointer, using its visible frame and the primary display as fallback. Only the preferred size is remembered; programmatic clamping does not replace it. Re-focusing an already visible palette or preserving an attached sheet does not reposition it.
+Fresh palette openings sit centred horizontally and high on the display containing the pointer (primary display as fallback). If the user moves the panel, its origin is remembered for that display (by CoreGraphics display UUID) and clamped to the visible frame; size is remembered and clamped too. Programmatic placement never records a position. Re-focusing an already visible palette or preserving an attached sheet does not reposition it; a newly created panel is always placed.
 
-Shortcut recording uses the existing key-code/modifier settings. The registry stages replacement bindings before releasing existing ones and reuses matching registrations when Open and Next swap. Registration failure preserves working bindings and does not save the draft. The Open binding remains registered during recording and routes its event to the recorder. Next is registered only while an unsuspended queue has an item ready; completion/cancel releases it and Back can register it again. Display labels reflect actual registrations. OS registration cannot detect every app or system conflict.
+Saved shortcuts restore per action at launch and after recovery: a taken Next keeps a custom Open and a taken Open does not block Next. Interactive edits stay transactional. Shortcut recording uses the existing key-code/modifier settings. The registry stages replacement bindings before releasing existing ones and reuses matching registrations when Open and Next swap. Registration failure preserves working bindings and does not save the draft. The Open binding remains registered during recording and routes its event to the recorder. Next is registered only while an unsuspended queue has an item ready; completion/cancel releases it and Back can register it again. Display labels reflect actual registrations. OS registration cannot detect every app or system conflict.
 
 English UI resources are compiler-extracted with explicit bundle lookup, separate from clipboard content and stored identifiers. Packaged apps load from their sealed Resources directory; [localization checks](localization.md) verify an extracted archive without build-tree access.
+
+## Interface
+
+The palette is a titled, resizable, nonactivating panel with a hidden, transparent title bar and a clear background. Its frame is one `NSGlassEffectView` on macOS 26 and later and an active `.popover` `NSVisualEffectView` before that; content inside stays on solid surfaces (no glass on glass). The panel is key before anything animates: opening fades in over 80 ms (no motion with Reduce Motion) and closing is immediate, so focus returns to the destination at once. A separate never-key pop-up under the menu bar confirms Winnel's own successful writes without showing any clipboard content.
+
+The Library is a `NavigationSplitView` with `.inspector`, hosted in an `NSHostingController` that bridges its toolbar into a real `NSToolbar`. Settings is an `NSTabViewController` with toolbar tabs, each tab a SwiftUI `Form` with the grouped style. Using standard containers lets macOS draw its current materials (Liquid Glass on macOS 26 and later) while macOS 14–25 keep their native look.
 
 ## Data flow
 Opt-in and lifecycle/exclusion/marker checks → stable allowlisted read with retained-payload limits (provider allocation is an explicitly accepted boundary under PRD v1.2 / ADR002) → deduplication and retention → authenticated encrypted persistence → local search/preview → explicit copy, validated paste or export. Error states pause capture and protect existing content.

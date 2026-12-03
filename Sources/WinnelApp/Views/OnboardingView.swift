@@ -1,82 +1,157 @@
 import SwiftUI
 import WinnelCore
 
+/// First run in three short steps, after Apple's "Welcome to…" sheets: what Winnel is, an
+/// explicit choice to capture (with practice copies), then the shortcut and optional settings.
+/// Login and update choices are separate and start off.
 struct OnboardingView: View {
     @ObservedObject var model: AppModel
+    @State private var step: Int
     @State private var capture = false
     @State private var directPaste = false
     @State private var launchAtLogin = false
     @State private var updates = false
     @State private var practiced = false
+    init(model: AppModel, initialStep: Int = 0) {
+        self.model = model
+        _step = State(initialValue: initialStep)
+    }
     var body: some View {
-        VStack(spacing: 0) {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(spacing: 16) { Image(systemName: "square.stack.3d.up.fill").font(.system(size: 42)).foregroundStyle(WinnelStyle.accent).accessibilityHidden(true); VStack(alignment: .leading, spacing: 4) { Text(String(localized: "Welcome to Winnel", bundle: L10n.bundle)).font(.largeTitle.bold()); Text(String(localized: "by Made Ordinary", bundle: L10n.bundle)).foregroundStyle(.secondary) } }
-                Text(String(localized: "Copy freely. Bring back exactly what you need.", bundle: L10n.bundle)).font(.title2)
-                HStack(alignment: .top, spacing: 20) {
-                    benefit(String(localized: "Find a recent copy", bundle: L10n.bundle), symbol: "clock.arrow.circlepath")
-                    benefit(String(localized: "Save an ordered stack", bundle: L10n.bundle), symbol: "square.stack")
-                    benefit(String(localized: "Keep it on this Mac", bundle: L10n.bundle), symbol: "lock.shield")
-                }.padding(16).frame(maxWidth: .infinity).background(WinnelStyle.surface, in: RoundedRectangle(cornerRadius: 14))
-                Text(String(localized: "Winnel keeps a private library on this Mac. Recent copies expire after 24 hours or 200 unsaved items. Pins and saved stacks stay until you remove them. Captured content, previews and search data are encrypted at rest.", bundle: L10n.bundle))
-                GroupBox(String(localized: "1. Choose capture", bundle: L10n.bundle)) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Toggle(String(localized: "Enable clipboard capture", bundle: L10n.bundle), isOn: Binding(get: { capture }, set: { enabled in
-                            capture = enabled
-                            if enabled { model.enableCapture() } else { model.disableCapture() }
-                        }))
-                        ClipboardAccessView(model: model)
-                        Text(String(localized: "Capture starts only when you choose it. Pause any time. Exclusions help skip selected apps, but cannot guarantee every secret is detected. macOS may separately ask for clipboard access.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                    }.padding(6)
-                }
-                GroupBox(String(localized: "2. Try three examples", bundle: L10n.bundle)) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        LabeledContent(String(localized: "Open palette", bundle: L10n.bundle), value: model.activePaletteShortcut ?? String(localized: "Use Open Winnel in the menu bar; the shortcut is unavailable.", bundle: L10n.bundle))
-                        Text(String(localized: "Use this shortcut to find a copy, then press Return to Copy. You can select several items to create a saved stack.", bundle: L10n.bundle))
-                        if model.fixtureMode {
-                            Button(practiced ? String(localized: "Examples added", bundle: L10n.bundle) : String(localized: "Add synthetic practice examples", bundle: L10n.bundle)) { model.addPracticeExamples(); practiced = true }.disabled(practiced)
-                        } else {
-                            Text(model.captureState == .active ? String(localized: "Capture is ready. Select and copy each practice line with Command-C:", bundle: L10n.bundle) : String(localized: "Enable capture above and allow clipboard access before copying these lines with Command-C:", bundle: L10n.bundle)).font(.callout)
-                            Text(String(localized: "First practice copy\nhttps://example.com\nThird practice copy", bundle: L10n.bundle)).textSelection(.enabled).font(.system(.body, design: .monospaced))
-                        }
-                        Text(String(localized: "Practice uses these examples. Your existing clipboard is not imported.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                    }.padding(6)
-                }
-                GroupBox(String(localized: "3. Optional conveniences", bundle: L10n.bundle)) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if model.directPasteAvailable {
-                            Toggle(String(localized: "Use direct paste in supported apps", bundle: L10n.bundle), isOn: $directPaste)
-                            Text(String(localized: "Direct paste needs Accessibility permission. Winnel validates the intended app and field before sending one paste request. Secure, terminal or uncertain targets use Copy and manual Command-V.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                            if directPaste { Button(String(localized: "Open Accessibility permission request", bundle: L10n.bundle)) { model.requestAccessibility() }; Text(model.accessibilityGranted ? String(localized: "Accessibility is available.", bundle: L10n.bundle) : String(localized: "You can continue without Accessibility.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary) }
-                        } else {
-                            Text(String(localized: "Return copies the item you choose; then press Command-V where you want it. Direct paste will appear here once an app has been verified for it, so Winnel does not ask for Accessibility permission.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                        }
-                        Divider()
-                        Toggle(String(localized: "Launch Winnel at login", bundle: L10n.bundle), isOn: $launchAtLogin)
-                        Toggle(String(localized: "Check for updates", bundle: L10n.bundle), isOn: $updates)
-                        Text(String(localized: "Update checks are separate from capture. Core features work offline. No analytics or automatic crash uploads.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                    }.padding(6)
-                }
-                if model.fixtureMode { Label(String(localized: "Fixture mode uses a named test clipboard and temporary storage.", bundle: L10n.bundle), systemImage: "testtube.2").font(.callout).foregroundStyle(.secondary) }
-
-            }.padding(32).frame(maxWidth: 660, alignment: .leading).frame(maxWidth: .infinity)
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView {
+                Group {
+                    switch step {
+                    case 0: welcome
+                    case 1: captureStep
+                    default: shortcutStep
+                    }
+                }.padding(.horizontal, 44).padding(.top, 40).padding(.bottom, 20).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    ForEach(0..<3) { index in Circle().fill(index == step ? WinnelStyle.accent : Color.secondary.opacity(0.3)).frame(width: 7, height: 7) }
+                }.accessibilityElement().accessibilityLabel(String(localized: "Step \(step + 1) of 3", bundle: L10n.bundle))
+                Spacer()
+                if step > 0 { Button(String(localized: "Back", bundle: L10n.bundle)) { step -= 1 }.controlSize(.large) }
+                Button(step == 2 ? String(localized: "Get Started", bundle: L10n.bundle) : String(localized: "Continue", bundle: L10n.bundle)) {
+                    if step == 2 { finish() } else { step += 1 }
+                }.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+            }.padding(.horizontal, 44).padding(.vertical, 22)
         }
-        Divider()
-        HStack {
-            Label(String(localized: "You control what stays.", bundle: L10n.bundle), systemImage: "hand.raised")
-                .font(.callout).foregroundStyle(.secondary)
-            Spacer()
-            Button(String(localized: "Get started", bundle: L10n.bundle)) { finish() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-        }.padding(.horizontal, 32).padding(.vertical, 20).background(WinnelStyle.surface)
-        }.background(WinnelStyle.canvas).frame(minWidth: 600, minHeight: 600).tint(WinnelStyle.accent)
+        .frame(minWidth: 540, minHeight: 600)
+        .tint(WinnelStyle.accent)
         .onAppear { capture = model.settings.captureEnabled; model.refreshClipboardAccessStatus() }
     }
-    private func benefit(_ title: String, symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: symbol).font(.title3).foregroundStyle(WinnelStyle.accent).accessibilityHidden(true)
-            Text(title).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-        }.frame(maxWidth: .infinity, alignment: .leading)
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Image(systemName: "square.stack.3d.up.fill").font(.system(size: 34, weight: .medium)).foregroundStyle(.white)
+                .frame(width: 72, height: 72)
+                .background(LinearGradient(colors: [Color(red: 0.23, green: 0.53, blue: 0.97), Color(red: 0.04, green: 0.32, blue: 0.82)], startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                .accessibilityHidden(true)
+            Text(String(localized: "Welcome to Winnel", bundle: L10n.bundle)).font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 18) {
+                feature(String(localized: "Find anything you copied", bundle: L10n.bundle), String(localized: "Search your recent copies and bring any of them back in a keystroke.", bundle: L10n.bundle), symbol: "clock.arrow.circlepath", tint: .blue)
+                feature(String(localized: "Keep what matters in stacks", bundle: L10n.bundle), String(localized: "Collect related text, links and images in order, then paste them one after another.", bundle: L10n.bundle), symbol: "square.stack", tint: .purple)
+                feature(String(localized: "Private by design", bundle: L10n.bundle), String(localized: "Everything stays on this Mac, encrypted. No account, no cloud, nothing sent anywhere.", bundle: L10n.bundle), symbol: "lock", tint: .green)
+            }
+            Text(String(localized: "Recent copies are removed after 24 hours or 200 unsaved items. Pins and saved stacks stay until you remove them.", bundle: L10n.bundle))
+                .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.fixtureMode { Label(String(localized: "Fixture mode uses a named test clipboard and temporary storage.", bundle: L10n.bundle), systemImage: "testtube.2").font(.system(size: 12)).foregroundStyle(.secondary) }
+        }
+    }
+
+    private var captureStep: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Toggle(isOn: Binding(get: { capture }, set: { enabled in
+                capture = enabled
+                if enabled { model.enableCapture() } else { model.disableCapture() }
+            })) { Text(String(localized: "Turn on clipboard history", bundle: L10n.bundle)) }
+                .toggleStyle(.switch).controlSize(.large).labelsHidden()
+                .accessibilityLabel(String(localized: "Turn on clipboard history", bundle: L10n.bundle))
+            Text(String(localized: "Turn on clipboard history?", bundle: L10n.bundle)).font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 14) {
+                promise(String(localized: "Starts from now", bundle: L10n.bundle), String(localized: "Nothing you copied before is imported.", bundle: L10n.bundle))
+                promise(String(localized: "Forgets by default", bundle: L10n.bundle), String(localized: "Recent copies are removed after 24 hours unless you pin them or save them to a stack.", bundle: L10n.bundle))
+                promise(String(localized: "You stay in control", bundle: L10n.bundle), String(localized: "Pause any time from the menu bar. Ignore apps like your password manager in Settings. Winnel can’t promise to detect every secret.", bundle: L10n.bundle))
+            }
+            ClipboardAccessView(model: model)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(String(localized: "Try three examples", bundle: L10n.bundle)).font(.system(size: 13, weight: .semibold))
+                if model.fixtureMode {
+                    Button(practiced ? String(localized: "Examples added", bundle: L10n.bundle) : String(localized: "Add synthetic practice examples", bundle: L10n.bundle)) { model.addPracticeExamples(); practiced = true }.disabled(practiced)
+                } else {
+                    Text(model.captureState == .active ? String(localized: "Capture is ready. Select and copy each practice line with Command-C:", bundle: L10n.bundle) : String(localized: "Turn on capture and allow clipboard access before copying these lines with Command-C:", bundle: L10n.bundle))
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(String(localized: "First practice copy\nhttps://example.com\nThird practice copy", bundle: L10n.bundle)).textSelection(.enabled)
+                        .font(.system(size: 12, design: .monospaced)).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                Text(String(localized: "Practice uses these examples. Your existing clipboard is not imported.", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var shortcutStep: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let shortcut = model.activePaletteShortcut {
+                HStack(spacing: 8) {
+                    ForEach(Array(shortcut.split(separator: "–").enumerated()), id: \.offset) { _, key in
+                        Text(String(key)).font(.system(size: 15, weight: .medium)).padding(.horizontal, 14).frame(minWidth: 52, minHeight: 52)
+                            .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(WinnelStyle.paperEdge))
+                            .shadow(color: .black.opacity(0.12), radius: 0, y: 2)
+                    }
+                }.accessibilityElement().accessibilityLabel(shortcut)
+            }
+            Text(String(localized: "Open Winnel from anywhere", bundle: L10n.bundle)).font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
+            Text(model.activePaletteShortcut == nil
+                 ? String(localized: "The shortcut is unavailable right now. Use Open Winnel in the menu bar, or choose another shortcut in Settings.", bundle: L10n.bundle)
+                 : String(localized: "Press the shortcut in any app. Type a few words, press Return to copy, then paste with Command-V as usual. Winnel never changes how Command-V works.", bundle: L10n.bundle))
+                .font(.system(size: 14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            // Natural height, so larger text never clips a choice.
+            VStack(alignment: .leading, spacing: 12) {
+                if model.directPasteAvailable {
+                    switchRow(String(localized: "Use direct paste in supported apps", bundle: L10n.bundle), isOn: $directPaste)
+                    Text(String(localized: "Direct paste needs Accessibility permission. Winnel validates the intended app and field before sending one paste request. Secure, terminal or uncertain targets use Copy and manual Command-V.", bundle: L10n.bundle))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if directPaste { Button(String(localized: "Open Accessibility permission request", bundle: L10n.bundle)) { model.requestAccessibility() } }
+                    Divider()
+                }
+                switchRow(String(localized: "Launch Winnel at login", bundle: L10n.bundle), isOn: $launchAtLogin)
+                switchRow(String(localized: "Check for updates automatically", bundle: L10n.bundle), isOn: $updates)
+                Text(String(localized: "Both start off and are separate from capture. Core features work offline. No analytics or automatic crash uploads.", bundle: L10n.bundle))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WinnelStyle.paperEdge, lineWidth: 0.5))
+        }
+    }
+
+    /// Label leading, switch trailing, as in System Settings.
+    private func switchRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(.system(size: 13))
+            Spacer(minLength: 12)
+            Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch)
+        }
+    }
+    private func feature(_ title: String, _ body: String, symbol: String, tint: Color) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: symbol).font(.system(size: 18, weight: .medium)).foregroundStyle(tint)
+                .frame(width: 36, height: 36).background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 14, weight: .bold))
+                Text(body).font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }.accessibilityElement(children: .combine)
+    }
+    private func promise(_ title: String, _ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 14, weight: .bold))
+            Text(body).font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.accessibilityElement(children: .combine)
     }
     private func finish() {
         model.finishOnboarding(capture: capture, directPaste: directPaste, launchAtLogin: launchAtLogin, updates: updates)

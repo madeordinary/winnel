@@ -2,11 +2,25 @@
 # Verify the standalone development archive, including resources without build-tree access.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/version.env
 winnel_extract=$(mktemp -d "${TMPDIR:-/tmp}/winnel-package-check.XXXXXX")
 trap 'rm -rf "$winnel_extract"' EXIT
-/usr/bin/ditto -x -k build/distribution/Winnel-0.1.0-development.zip "$winnel_extract"
+/usr/bin/ditto -x -k build/distribution/Winnel-$WINNEL_VERSION-development.zip "$winnel_extract"
 winnel_app="$winnel_extract/Winnel.app"
 /usr/bin/codesign --verify --strict "$winnel_app"
+# Sparkle: nested code signed, sandbox-only XPC services absent, reviewed update keys shipped,
+# and no runtime search path into the build tree.
+framework="$winnel_app/Contents/Frameworks/Sparkle.framework"
+/usr/bin/codesign --verify --deep --strict "$framework"
+test ! -e "$framework/Versions/B/XPCServices"
+sparkle_dirs=(.build/artifacts/*/Sparkle)
+cmp "${sparkle_dirs[0]}/LICENSE" "$winnel_app/Contents/Resources/ThirdPartyLicenses/Sparkle.txt"
+plist="$winnel_app/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print SUPublicEDKey' "$plist")" = "$(tr -d '[:space:]' < scripts/sparkle-public-key.txt)"
+test "$(/usr/libexec/PlistBuddy -c 'Print SUFeedURL' "$plist")" = "https://github.com/madeordinary/winnel/releases/latest/download/appcast.xml"
+for key in SURequireSignedFeed SUVerifyUpdateBeforeExtraction; do test "$(/usr/libexec/PlistBuddy -c "Print $key" "$plist")" = true; done
+for key in SUEnableAutomaticChecks SUAllowsAutomaticUpdates SUEnableSystemProfiling; do test "$(/usr/libexec/PlistBuddy -c "Print $key" "$plist")" = false; done
+if /usr/bin/otool -l "$winnel_app/Contents/MacOS/Winnel" | grep -A2 LC_RPATH | grep -q "$PWD/.build"; then echo "Build-tree rpath found" >&2; exit 1; fi
 cmp build/Winnel.app/Contents/MacOS/Winnel "$winnel_app/Contents/MacOS/Winnel"
 cmp LICENSE "$winnel_app/Contents/Resources/LICENSE.txt"
 for file in Localizable.strings Localizable.stringsdict; do

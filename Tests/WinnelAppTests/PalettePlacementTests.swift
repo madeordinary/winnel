@@ -13,7 +13,8 @@ final class PalettePlacementTests: XCTestCase {
         for (point, index) in [(NSPoint(x: -1, y: 400), 1), (.init(x: 0, y: 400), 0), (.init(x: 100, y: 900), 2), (.init(x: 2000, y: 2000), 0)] {
             let frame = try XCTUnwrap(PalettePlacement.frame(size: size, pointer: point, displays: displays))
             XCTAssertEqual(frame.midX, displays[index].visibleFrame.midX)
-            XCTAssertEqual(frame.midY, displays[index].visibleFrame.midY)
+            let bounds = displays[index].visibleFrame
+            XCTAssertEqual(frame.maxY, bounds.maxY - (bounds.height - frame.height) * PalettePlacement.topFraction, accuracy: 0.001)
             XCTAssertTrue(displays[index].visibleFrame.contains(frame))
         }
     }
@@ -30,5 +31,17 @@ final class PalettePlacementTests: XCTestCase {
             XCTAssertFalse(PaletteKeyboard.copiesPlainText(keyCode: 36, modifiers: modifiers, hasMarkedText: false))
         }
         XCTAssertFalse(PaletteKeyboard.copiesPlainText(keyCode: 36, modifiers: .shift, hasMarkedText: true))
+    }
+    func testMovedPanelReopensWhereTheUserLeftItClampedToItsDisplay() throws {
+        let main = PalettePlacement.Display(frame: .init(x: 0, y: 0, width: 1440, height: 900), visibleFrame: .init(x: 0, y: 0, width: 1440, height: 875), id: "main")
+        let side = PalettePlacement.Display(frame: .init(x: 1440, y: 0, width: 1280, height: 800), visibleFrame: .init(x: 1440, y: 0, width: 1280, height: 775), id: "side")
+        let size = NSSize(width: 720, height: 480)
+        let moved = try XCTUnwrap(PalettePlacement.frame(size: size, pointer: .init(x: 10, y: 10), displays: [main, side], remembered: ["main": .init(x: 40, y: 60)]))
+        XCTAssertEqual(moved.origin, NSPoint(x: 40, y: 60))
+        let clamped = try XCTUnwrap(PalettePlacement.frame(size: size, pointer: .init(x: 10, y: 10), displays: [main, side], remembered: ["main": .init(x: 1400, y: 800)]))
+        XCTAssertTrue(main.visibleFrame.contains(clamped))
+        // Another display never inherits the remembered origin.
+        let other = try XCTUnwrap(PalettePlacement.frame(size: size, pointer: .init(x: 1500, y: 10), displays: [main, side], remembered: ["main": .init(x: 40, y: 60)]))
+        XCTAssertEqual(other.midX, side.visibleFrame.midX)
     }
 }

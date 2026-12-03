@@ -1111,3 +1111,74 @@ extension AppModelTests {
     }
 }
 
+extension AppModelTests {
+    @MainActor func testCopyAndQueueStepsReportFeedbackWithoutContent() async throws {
+        let (model, repo, item) = try await controlledModel()
+        var events: [CopyFeedback] = []
+        model.onFeedback = { events.append($0) }
+        model.copySelected()
+        await model.waitForContentOperations()
+        XCTAssertEqual(events, [.copied])
+        let payload = try await repo.payload(item.id)
+        model.queue = .init(entries: [.init(item: item, payload: payload), .init(item: item, payload: payload)], now: Date())
+        model.nextInQueue(); await model.waitForContentOperations()
+        model.nextInQueue(); await model.waitForContentOperations()
+        XCTAssertEqual(events, [.copied, .queueStep(1, 2), .queueFinished(2)])
+        // The pop-up text names the action only, never the copied content.
+        for event in events { XCTAssertFalse(FeedbackHUD.content(event).detail.contains("synthetic protected content")) }
+        await model.shutdown()
+    }
+
+    @MainActor func testFixtureModeNeverReachesTheUpdater() async throws {
+        let (model, _, _) = try await controlledModel()
+        var asked = false
+        model.onCheckForUpdates = { asked = true }
+        model.checkForUpdates()
+        XCTAssertFalse(asked)
+        XCTAssertEqual(model.status, "Update checks are disabled in fixture mode.")
+        await model.shutdown()
+    }
+}
+
+extension AppModelTests {
+    @MainActor func testWithdrawingUpdateConsentAppliesBeforeTheWriteCommits() async throws {
+        let gate = OperationBarrier(), (model, _, _) = try await controlledModel(mutationGate: gate)
+        var preferences: [Bool] = []
+        model.onUpdatePreference = { preferences.append($0) }
+        model.updateSettings { $0.updateChecksEnabled = true }
+        XCTAssertEqual(preferences, [], "Consent applies only once committed")
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(preferences, [true])
+        await gate.arm()
+        model.updateSettings { $0.updateChecksEnabled = false }
+        await gate.waitUntilEntered()
+        XCTAssertEqual(preferences, [true, false], "Withdrawal applies before the write commits")
+        await gate.release(); await model.waitForSettingsWrite()
+        XCTAssertEqual(preferences.last, false)
+        await model.shutdown()
+    }
+
+    @MainActor func testStackCombinationUsesTheStackNotTheCurrentSelection() async throws {
+        let (model, repo, item) = try await controlledModel()
+        let stacked = try await repo.mutate { _ = try $0.createStack(name: "Synthetic stack", itemIDs: [item.id]) }
+        let other = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("unrelated synthetic clip".utf8))])
+        let snapshot = try await repo.ingest(other, source: .init(), now: Date(), sessionIDs: [])
+        model.state = snapshot.state
+        let otherItem = try XCTUnwrap(snapshot.state.items.first { $0.id != item.id })
+        model.selectedIDs = [otherItem.id]; model.selectionOrder = [otherItem.id]
+        model.prepareCombination(format: .newline, stackID: try XCTUnwrap(stacked.state.stacks.first).id)
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.combinationPreview.contains("synthetic protected content"))
+        XCTAssertFalse(model.combinationPreview.contains("unrelated synthetic clip"))
+        await model.shutdown()
+    }
+
+    @MainActor func testUpdaterIsNeverStartedWithoutConsentOrInFixtures() {
+        let fixture = Updater(available: false)
+        fixture.apply(automaticChecks: true); fixture.checkNow()
+        XCTAssertFalse(fixture.hasStarted)
+        let production = Updater(available: true)
+        production.apply(automaticChecks: false)
+        XCTAssertFalse(production.hasStarted)
+    }
+}

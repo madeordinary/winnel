@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Version | 1.3 — retrieval conveniences and shortcut recording added; existing safety and release gates retained |
+| Version | 1.4 — optional updates through Sparkle (owner decision 2026-12-02); 1.3 retrieval conveniences and all safety and release gates retained |
 | Readiness | Ready for Phase 0 feasibility and implementation planning; technical release gates are unverified |
 | Owner | Made Ordinary |
 | Public name | Winnel by Made Ordinary — approved 2026-10-01. Final naming checks remain outstanding; see [naming review](docs/naming-review.md). |
@@ -124,13 +124,13 @@ No analytics or third-party crash upload SDK. App logs exclude captured text, UR
 
 No-Accessibility mode remains useful but may still require OS clipboard consent. Do not request Input Monitoring, Full Disk Access or Screen Recording by default. Any newly necessary permission is a documented Phase 0 decision. Unavailable protected-file access results in an unavailable reference rather than broader permission demands.
 
-Optional update checks may contact documented release infrastructure; manual checks are also available. Publish domains, data fields and authentication/signature behavior before beta. Direct distribution is a product choice for the selected paste workflow. An unsandboxed build cannot prove a no-network promise merely by omitting a network entitlement; inspect code paths and verify network behavior during testing.
+Optional update checks may contact documented release infrastructure; manual checks are also available. Updates use Sparkle with an EdDSA-signed feed and archives on top of Developer ID signing and notarization; Sparkle downloads and installs only after the user confirms. Domains, data fields and signature behavior are published in docs/network-and-privacy.md. Direct distribution is a product choice for the selected paste workflow. An unsandboxed build cannot prove a no-network promise merely by omitting a network entitlement; inspect code paths and verify network behavior during testing.
 
 ## 7. Swift architecture and data model
 
 - SwiftUI: onboarding, settings, saved-stack library and reusable views.
 - AppKit: NSPasteboard integration, menu-bar item, panel lifecycle, shortcuts, focus restoration and compatible paste dispatch.
-- A single app process, with capture, storage, search, export and presentation separated into testable components. Expensive work runs off the main thread.
+- A single app process, with capture, storage, search, export and presentation separated into testable components. Expensive work runs off the main thread. The only exception is Sparkle's bundled installer helper, which runs during an update the user confirmed and then exits; it is not a daemon.
 - Entities: ClipboardItem (typed payload, timestamps, provenance), Stack, ordered StackMembership, Pin, ephemeral PasteQueue and Settings. Persisted schema is versioned and migrations are recoverable.
 - Select an established local encrypted-storage implementation in Phase 0. Record the exact dependency versions, license and key/backup behavior before persisting real user content.
 - Swift 6 language/concurrency direction with a pinned supported Xcode/SDK version in the project. Runtime APIs remain availability-checked against macOS 14. No embedded Python, Node, Electron or required inference runtime.

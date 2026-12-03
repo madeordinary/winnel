@@ -31,8 +31,11 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     @Published var status = String(localized: "Capture is off. Enable it when you are ready.", bundle: L10n.bundle)
     @Published var recoveryMessage: String? { didSet { if recoveryMessage == nil { recoveryKind = nil } } }
     @Published private(set) var recoveryKind: RecoveryKind?
-    /// Settings and library edits are refused while the library cannot be read.
-    var editsLocked: Bool { recoveryKind == .unreadable }
+    /// True once a load validated the library or a confirmed reset emptied it.
+    @Published private(set) var libraryReady = false
+    /// Settings and library edits (and their side effects such as login items) are refused
+    /// until the library is validated, and while it cannot be read.
+    var editsLocked: Bool { recoveryKind == .unreadable || !libraryReady }
     @Published var captureState: CaptureState = .disabled
     @Published private(set) var clipboardAccessStatus: ClipboardAccessStatus = .allowed
     @Published var usageBytes = 0
@@ -54,8 +57,14 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     var onDismissOnboarding: (() -> Void)?
     var onShowLibrary: (() -> Void)?
     var onShowSettings: (() -> Void)?
+    var onShowStorageSettings: (() -> Void)?
     var onSettingsChanged: ((Settings) -> Void)?
     var onTestShortcuts: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    /// Drives automatic update checks: withdrawal applies at once, consent only once committed.
+    var onUpdatePreference: ((Bool) -> Void)?
+    /// Reported only after Winnel's own successful write; never carries clipboard content.
+    var onFeedback: ((CopyFeedback) -> Void)?
     var onApplyShortcuts: ((ShortcutSpec, ShortcutSpec) -> Bool)?
     var onShortcutRecording: ((Bool) -> Void)?
     private var repository: LibraryRepository?
@@ -125,6 +134,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         self.fixtureRecovery = fixtureRecovery
         self.repository = repository
         self.startupComplete = repository != nil
+        self.libraryReady = repository != nil
         let fixtureBoard = fixtureRecovery ? "org.madeordinary.winnel.fixture.recovery." + UUID().uuidString : "org.madeordinary.winnel.fixture"
         pasteboardService = PasteboardService(pasteboard: pasteboard ?? (fixtureMode ? NSPasteboard(name: .init(fixtureBoard)) : .general))
         clipboardAccessStatus = pasteboardService.permissionStatus
@@ -154,7 +164,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     var settings: Settings { state.settings }
     var isShuttingDown: Bool { shuttingDown }
     var isPaused: Bool { captureState == .paused || captureState == .suspended }
-    func start() async {
+    func start(afterRecovery: Bool = false) async {
         guard !startupComplete else { return }
         startupComplete = true
         do {
@@ -178,16 +188,24 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             let repo = try LibraryRepository(directory: directory, provider: provider)
             repository = repo
             apply(try await repo.load(now: Date()))
+            libraryReady = true
             onSettingsChanged?(state.settings)
-            explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
-            resumeIfPermitted()
-            if state.settings.updateChecksEnabled { checkForUpdates(automatic: true) }
+            onUpdatePreference?(state.settings.updateChecksEnabled)
+            if afterRecovery {
+                // A retry never restarts capture on its own; the user resumes when ready.
+                explicitPause = true; monitor.pause(); status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+            } else {
+                explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
+                resumeIfPermitted()
+            }
         } catch {
             fail(error)
             if fixtureRecovery { status = String(localized: "Synthetic recovery fixture: the in-memory key is temporarily unavailable. Retry releases only this fixture key. Capture is off.", bundle: L10n.bundle) }
         }
-        retentionTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        if retentionTimer == nil {
+            retentionTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
         }
     }
     /// Only the isolated performance mode calls this. It measures the production
@@ -207,7 +225,9 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         searchTask?.cancel(); searchResults = []; autoSelectPending = false; previewTargetID = nil
     }
     private func contentOperationIsCurrent(_ generation: Int) -> Bool {
-        !Task.isCancelled && generation == contentGeneration && !shuttingDown && !lifecycleSuspended && recoveryMessage == nil
+        // Reads stay available in a readable recovery (full library, unfinished cleanup) so
+        // items can be previewed, copied and removed; an unreadable library revokes them.
+        !Task.isCancelled && generation == contentGeneration && !shuttingDown && !lifecycleSuspended && !editsLocked
     }
     private func runContentOperation(kind: ContentOperationKind, _ action: @escaping @MainActor (Int) async -> Void) {
         let generation = contentGeneration
@@ -277,13 +297,21 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             recoveryKind = .cleanupFailed
             recoveryMessage = String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
         } else {
-            recoveryKind = error is VaultError || error is RepositoryWriteRefused ? .unreadable : .actionFailed
-            recoveryMessage = error is VaultError || error is RepositoryWriteRefused ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
+            let unreadable = Self.makesLibraryUnreadable(error)
+            recoveryKind = unreadable ? .unreadable : .actionFailed
+            if unreadable { libraryReady = false }
+            recoveryMessage = unreadable ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
         }
         status = String(localized: "Capture paused: action or storage failed.", bundle: L10n.bundle)
     }
+    /// Errors that mean the library can't be trusted as read: a sealed vault failure, a refused
+    /// write, or an authenticated manifest that doesn't decode.
+    nonisolated static func makesLibraryUnreadable(_ error: Error) -> Bool {
+        error is VaultError || error is RepositoryWriteRefused || error is DecodingError
+    }
     private func perform(_ change: @escaping @Sendable (inout LibraryState) throws -> Void, success: String? = nil) {
         guard !shuttingDown else { return }
+        guard !editsLocked else { status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle); return }
         Task {
             guard let repository else { status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
             do { let snapshot = try await repository.mutate(change); apply(snapshot); if !snapshot.warning, let success { status = success } }
@@ -317,7 +345,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     private func refreshSearch() {
         searchTask?.cancel()
         let query = searchQuery
-        guard !lifecycleSuspended, !shuttingDown, recoveryMessage == nil else { searchResults = []; autoSelectPending = false; return }
+        guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; autoSelectPending = false; return }
         guard !query.isEmpty, let repository else {
             searchResults = state.search(query)
             autoSelectFirstIfPending()
@@ -478,6 +506,8 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     func updateSettings(_ requested: Settings) {
         guard !editsLocked else { status = String(localized: "Settings are locked until Winnel can open your library.", bundle: L10n.bundle); return }
         settingsGeneration += 1; let settingsWrite = settingsGeneration
+        // Withdrawing update consent takes effect at once, before the write commits.
+        if !requested.updateChecksEnabled { onUpdatePreference?(false) }
         let baseline = state.settings
         var settings = requested
         settings.launchAtLogin = loginChoice(requested.launchAtLogin, previous: state.settings.launchAtLogin)
@@ -495,11 +525,15 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                     _ = state.enforceRetention(now: Date())
                 }
                 apply(snapshot)
-                // A newer write supersedes this one: only the latest may reconfigure shortcuts or schedule checks.
-                guard recoveryMessage == nil, settingsWrite == settingsGeneration else { return }
+                // A newer write supersedes this one: only the latest may publish its effects.
+                guard settingsWrite == settingsGeneration else { return }
+                onUpdatePreference?(state.settings.updateChecksEnabled)
+                guard recoveryMessage == nil else { return }
                 onSettingsChanged?(state.settings); if generation == captureControlGeneration { resumeIfPermitted() }
-                if state.settings.updateChecksEnabled { checkForUpdates(automatic: true) }
-            } catch { fail(error) }
+            } catch {
+                // A superseded request's failure only matters if it shows the library is unreadable.
+                if settingsWrite == settingsGeneration || Self.makesLibraryUnreadable(error) { fail(error) }
+            }
         }
     }
     nonisolated private static func mergeSettings(requested: Settings, baseline: Settings, current: Settings) -> Settings {
@@ -538,12 +572,12 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             }
             apply(snapshot); guard recoveryMessage == nil else { return }
             onSettingsChanged?(state.settings)
+            onUpdatePreference?(state.settings.updateChecksEnabled)
             if generation == captureControlGeneration {
                 explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
                 resumeIfPermitted()
             }
             onDismissOnboarding?()
-            if updates { checkForUpdates(automatic: true) }
         } catch { fail(error) } }
     }
     func completeOnboarding() { perform({ $0.settings.onboardingComplete = true }, success: String(localized: "Ready. Capture starts when you enable it.", bundle: L10n.bundle)) }
@@ -624,7 +658,11 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                     guard contentOperationIsCurrent(operation), ownsClipboard(token) else { return }
                     guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle); return }
                     status = result == .dispatched ? String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle)
-                } else { status = paste ? String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle) : plainText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle) }
+                    onFeedback?(result == .dispatched ? .pasteSent : .copied)
+                } else {
+                    status = paste ? String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle) : plainText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle)
+                    onFeedback?(plainText ? .copiedPlain : .copied)
+                }
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
     }
@@ -686,6 +724,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         Task { do {
             guard let repository else { status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
             apply(try await repository.reset())
+            libraryReady = true
             // Only an explicit reset of the generated fixture releases its RAM key.
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             recoveryMessage = nil; explicitPause = true
@@ -749,6 +788,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                 status = String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle)
             } else { status = String(localized: "Copied queue item. Press Command-V in your destination.", bundle: L10n.bundle) }
             queue?.recordDispatch(success: true, now: Date())
+            if let queue { onFeedback?(queue.isComplete ? .queueFinished(queue.entries.count) : (mode == .paste ? .queuePasteSent(queue.position, queue.entries.count) : .queueStep(queue.position, queue.entries.count))) }
         }
     }
     func backInQueue() { guard !expireQueue() else { return }; queueGeneration += 1; queueDispatchPending = false; queue?.back(now: Date()) }
@@ -760,7 +800,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         combinationFormat = format; combinationPreview = ""; combinationGeneration += 1
         let generation = combinationGeneration
         let stack = state.stacks.first { $0.id == stackID }
-        let items = selectedItems
+        let items = stack.map(stackItems) ?? selectedItems
         combinationLoading = contentOperationIsCurrent(contentGeneration) && !items.isEmpty
         runContentOperation(kind: .combination) { [self] operation in
             defer { if generation == combinationGeneration { combinationLoading = false } }
@@ -782,7 +822,9 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
         _ = claimClipboard()
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
-        status = pasteboardService.write(payload) ? String(localized: "Exact preview copied.", bundle: L10n.bundle) : String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
+        let written = pasteboardService.write(payload)
+        status = written ? String(localized: "Exact preview copied.", bundle: L10n.bundle) : String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
+        if written { onFeedback?(.copied) }
     }
     func pasteCombination() {
         guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
@@ -801,7 +843,8 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                 guard contentOperationIsCurrent(operation), ownsClipboard(token) else { return }
                 guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
                 status = result == .dispatched ? String(localized: "Exact preview paste request sent. Consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle)
-            } else { status = String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle) }
+                onFeedback?(result == .dispatched ? .pasteSent : .copied)
+            } else { status = String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle); onFeedback?(.copied) }
         }
     }
     func exportCombination() {
@@ -823,6 +866,13 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             } catch { if contentOperationIsCurrent(operation) { status = String(localized: "Export failed.", bundle: L10n.bundle) } }
         }
     }
+    /// A stack action works on that stack's members in order, so another window's selection
+    /// can never change what a Library export or combination contains.
+    private func stackItems(_ stack: SavedStack) -> [ClipboardItem] {
+        stack.memberships.compactMap { membership in state.items.first { $0.id == membership.itemID } }
+    }
+    /// Synthetic diagnostics render Settings as for a loaded library.
+    func markLibraryReadyForDiagnostics() { precondition(fixtureMode, "Diagnostics only"); libraryReady = true }
     func exportSelected() { exportSelection(format: .markdown, includeImages: false) }
     nonisolated private static func resolvingFileMetadata(_ payload: ClipPayload) -> ClipPayload {
         var result = payload
@@ -832,7 +882,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     func exportSelection(format: ExportFormat, includeImages: Bool, stackID: UUID? = nil) {
         let stack = state.stacks.first { $0.id == stackID }
         let title = stack?.name ?? String(localized: "Winnel Export", bundle: L10n.bundle)
-        let items = selectedItems
+        let items = stack.map(stackItems) ?? selectedItems
         runContentOperation(kind: .exportPreparation) { [self] operation in do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
             for item in items {
                 guard contentOperationIsCurrent(operation) else { return }
@@ -868,20 +918,10 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         _ = claimClipboard()
         status = pasteboardService.clear(expectedChangeCount: count) ? String(localized: "System clipboard cleared.", bundle: L10n.bundle) : String(localized: "Clipboard changed; the newer copy was preserved.", bundle: L10n.bundle)
     }
-    func checkForUpdates(automatic: Bool = false) {
+    /// Manual "Check for Updates…". Sparkle shows the result and asks before downloading anything.
+    func checkForUpdates() {
         guard !fixtureMode else { status = String(localized: "Update checks are disabled in fixture mode.", bundle: L10n.bundle); return }
-        if automatic {
-            guard state.settings.updateChecksEnabled else { return }
-            if let last = UserDefaults.standard.object(forKey: "winnel.lastUpdateCheck") as? Date, Date().timeIntervalSince(last) < 86_400 { return }
-        }
-        UserDefaults.standard.set(Date(), forKey: "winnel.lastUpdateCheck")
-        Task { do {
-            switch try await UpdateChecker().check(currentVersion: "0.1.0") {
-            case .current: status = String(localized: "Winnel is up to date.", bundle: L10n.bundle)
-            case .notPublished: status = String(localized: "No public release is available yet.", bundle: L10n.bundle)
-            case .available(let update): status = String(localized: "Winnel \(update.version) is available. Release page: \(update.releaseURL.absoluteString)", bundle: L10n.bundle)
-            }
-        } catch { status = String(localized: "Update check failed. Core features remain available offline.", bundle: L10n.bundle) } }
+        onCheckForUpdates?()
     }
     func testShortcuts() { onTestShortcuts?(); status = String(localized: "Press your Open shortcut to test it. Start a queue to test Next.", bundle: L10n.bundle) }
     @discardableResult func applyShortcuts(palette: ShortcutSpec, next: ShortcutSpec) -> Bool {
@@ -907,12 +947,16 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         invalidateContentOperations()
         Task { do {
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
-            guard let repository else { startupComplete = false; recoveryMessage = nil; await start(); return }
+            guard let repository else { startupComplete = false; recoveryMessage = nil; await start(afterRecovery: true); return }
             let snapshot = try await repository.load(now: Date()); recoveryMessage = nil; apply(snapshot)
             guard recoveryMessage == nil else { return }
+            libraryReady = true
             // Same callbacks as a successful startup: saved shortcuts return, capture stays paused.
             onSettingsChanged?(state.settings)
-            explicitPause = true; monitor.pause(); status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+            onUpdatePreference?(state.settings.updateChecksEnabled)
+            explicitPause = true
+            if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
+            status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
         } catch { fail(error) } }
     }
     private func prepareExportModal() {
@@ -941,11 +985,14 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         guard !screenLocked, !screenLockProbe() else { return }
         lifecycleSuspended = false
         let generation = captureControlGeneration
+        guard !editsLocked else { return }
         Task { do { guard let repository else { return }; apply(try await repository.mutate { _ = $0.enforceRetention(now: Date()) }); if generation == captureControlGeneration { resumeIfPermitted() } } catch { fail(error) } }
     }
     private func tick() {
         expireQueue()
         expireTimedPause()
+        // Maintenance never tries to write a library that can't be read.
+        guard !editsLocked else { return }
         let ids = queue?.retainedIDs ?? []
         perform { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
     }
@@ -954,7 +1001,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     }
     func shutdown() async {
         captureControlGeneration += 1; shuttingDown = true; invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel()
-        do { if let repository { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
+        do { if let repository, !editsLocked { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
         if fixtureMode, let vaultDirectory { try? FileManager.default.removeItem(at: vaultDirectory) }
     }
 }

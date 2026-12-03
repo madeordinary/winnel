@@ -1,55 +1,77 @@
 import SwiftUI
 
+/// Alert-style recovery that says what happened and what is safe. Only an unreadable library
+/// locks edits; a full library keeps its management tools so space can be freed.
 struct RecoveryView: View {
     @ObservedObject var model: AppModel
     @State private var confirmReset = false
 
+    private var kind: RecoveryKind { model.recoveryKind ?? .unreadable }
+    private var title: String {
+        switch kind {
+        case .unreadable: String(localized: "Winnel can’t open your library", bundle: L10n.bundle)
+        case .storageFull: String(localized: "Your library is full", bundle: L10n.bundle)
+        case .cleanupFailed: String(localized: "Cleanup didn’t finish", bundle: L10n.bundle)
+        case .actionFailed: String(localized: "That didn’t finish", bundle: L10n.bundle)
+        }
+    }
+    private var summary: String {
+        switch kind {
+        case .unreadable: String(localized: "Your saved items haven’t been changed. Capture, settings and edits are paused until the library opens, so nothing can overwrite it.", bundle: L10n.bundle)
+        case .storageFull: String(localized: "Pins and stacks are safe. Capture is paused until there is room. Clear recent history or remove saved items you no longer need, then try again.", bundle: L10n.bundle)
+        case .cleanupFailed, .actionFailed: model.recoveryMessage ?? String(localized: "Existing content is preserved. Try again.", bundle: L10n.bundle)
+        }
+    }
+    private var symbol: String {
+        switch kind {
+        case .unreadable: "lock.trianglebadge.exclamationmark"
+        case .storageFull: "externaldrive.badge.exclamationmark"
+        case .cleanupFailed, .actionFailed: "exclamationmark.arrow.triangle.2.circlepath"
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            WinnelSectionHeader(title: String(localized: "Your library needs attention", bundle: L10n.bundle), subtitle: String(localized: "Capture and changes are paused", bundle: L10n.bundle), symbol: "lock.trianglebadge.exclamationmark")
-
-            WinnelCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(model.recoveryMessage ?? String(localized: "Storage is unavailable. Capture and changes are paused while the existing library is protected.", bundle: L10n.bundle))
-                        .font(.headline)
-                    Text(String(localized: "Winnel keeps the existing encrypted data and key intact. It will not fall back to plaintext or replace the library automatically. If Keychain access is unavailable, unlock it through macOS and retry.", bundle: L10n.bundle))
-                        .foregroundStyle(.secondary)
-                    Button(String(localized: "Retry safely", bundle: L10n.bundle)) { model.retryStorage() }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: symbol).font(.system(size: 22, weight: .medium)).foregroundStyle(.orange)
+                    .frame(width: 44, height: 44).background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title).font(.system(size: 15, weight: .bold)).accessibilityAddTraits(.isHeader)
+                    Text(summary).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-
-            VStack(alignment: .leading, spacing: 12) {
-                WinnelSectionHeader(title: String(localized: "Preserve and inspect", bundle: L10n.bundle), subtitle: String(localized: "Save the encrypted files before making further changes.", bundle: L10n.bundle))
-                Button(String(localized: "Export encrypted recovery copy…", bundle: L10n.bundle)) { model.exportRecovery() }
-                HStack {
-                    Button(String(localized: "Manage storage in Settings", bundle: L10n.bundle)) { model.onShowSettings?() }
+            if kind == .unreadable, let detail = model.recoveryMessage {
+                DisclosureGroup(String(localized: "Details", bundle: L10n.bundle)) {
+                    Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+                }.font(.system(size: 12))
+            }
+            HStack(spacing: 8) {
+                Button(String(localized: "Try Again", bundle: L10n.bundle)) { model.retryStorage() }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                if kind == .storageFull {
+                    Button(String(localized: "Manage Storage…", bundle: L10n.bundle)) { if let show = model.onShowStorageSettings { show() } else { model.onShowSettings?() } }
                     Button(String(localized: "Open Saved Stacks", bundle: L10n.bundle)) { model.onShowLibrary?() }
+                } else {
+                    Button(String(localized: "Export Encrypted Copy…", bundle: L10n.bundle)) { model.exportRecovery() }
                 }
             }
-
-            Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                Text(String(localized: "Reset data", bundle: L10n.bundle)).font(.headline)
-                Text(String(localized: "Reset is a separate destructive choice. Save a recovery copy first if you want to preserve the existing encrypted files.", bundle: L10n.bundle))
-                    .font(.callout).foregroundStyle(.secondary)
-                Button(String(localized: "Reset Winnel data…", bundle: L10n.bundle), role: .destructive) { confirmReset = true }
+            if kind == .unreadable || kind == .cleanupFailed {
+                Button(String(localized: "Erase Library and Start Over…", bundle: L10n.bundle), role: .destructive) { confirmReset = true }
+                    .buttonStyle(.borderless).font(.system(size: 12))
             }
             if !model.status.isEmpty {
-                Label(model.status, systemImage: "info.circle")
-                    .font(.callout).foregroundStyle(.secondary)
+                Label(model.status, systemImage: "info.circle").font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
-        .padding(30)
-        .frame(minWidth: 520, idealWidth: 580)
-        .background(WinnelStyle.canvas)
+        .padding(18)
+        .frame(maxWidth: 560, alignment: .leading)
         .tint(WinnelStyle.accent)
-        .alert(String(localized: "Reset the encrypted library?", bundle: L10n.bundle), isPresented: $confirmReset) {
+        .alert(String(localized: "Erase the encrypted library?", bundle: L10n.bundle), isPresented: $confirmReset) {
             Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}
-            Button(String(localized: "Reset data", bundle: L10n.bundle), role: .destructive) { model.resetStorageAfterConfirmation() }
+            Button(String(localized: "Erase Library", bundle: L10n.bundle), role: .destructive) { model.resetStorageAfterConfirmation() }
         } message: {
-            Text(String(localized: "This removes existing app-managed data, including saved stacks and pins. A recovery export remains outside Winnel. No existing Keychain credentials are changed without this explicit reset.", bundle: L10n.bundle))
+            Text(String(localized: "This removes existing app-managed data, including saved stacks and pins. Export an encrypted copy first if you might need it. No existing Keychain credentials are changed without this explicit reset.", bundle: L10n.bundle))
         }
     }
 }

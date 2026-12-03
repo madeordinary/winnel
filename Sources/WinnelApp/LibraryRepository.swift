@@ -27,6 +27,14 @@ actor LibraryRepository {
     /// validated load, a verified-empty vault or an explicit reset may authorize writes.
     private enum WriteAuthorization { case unknown, granted, revoked }
     private var writeAuthorization = WriteAuthorization.unknown
+    /// Set when a committed manifest's garbage collection failed; the next load retries it.
+    private var cleanupPending = false
+    /// A read or commit that shows the library can't be read (not a busy vault or a full one)
+    /// revokes writes until a later load validates the library again.
+    private func noteFailure(_ error: Error) {
+        guard let vaultError = error as? VaultError, ![.busy, .sizeLimit, .storageLimit, .garbageCollectionFailed].contains(vaultError) else { return }
+        writeAuthorization = .revoked
+    }
     private let vault: EncryptedVault
     private var state = LibraryState()
     private var memoryPayloads: [UUID: ClipPayload] = [:]
@@ -54,7 +62,8 @@ actor LibraryRepository {
         try Task.checkCancellation()
         await beforePayloadRead?(id)
         try Task.checkCancellation()
-        let payload = try await payloadUnlocked(id)
+        let payload: ClipPayload
+        do { payload = try await payloadUnlocked(id) } catch { noteFailure(error); throw error }
         try Task.checkCancellation()
         return payload
     }
@@ -81,7 +90,8 @@ actor LibraryRepository {
             loaded.enforceRetention(now: now, endingSession: !hasLoaded && loaded.settings.retention == .ramOnly)
             state = diskState
             let snapshot: RepositorySnapshot
-            if loaded != diskState { snapshot = try await save(loaded, additions: [:]) }
+            // A pending cleanup is retried by committing the validated manifest again.
+            if loaded != diskState || cleanupPending { snapshot = try await save(loaded, additions: [:]) }
             else {
                 state = loaded
                 let liveIDs = Set(loaded.items.map(\.id)); memoryPayloads = memoryPayloads.filter { liveIDs.contains($0.key) }
@@ -128,6 +138,8 @@ actor LibraryRepository {
         var warning = false
         do { try await vault.commit(manifest: JSONEncoder().encode(persisted), newPayloads: newPayloads, retaining: Set(persisted.items.map(\.id)), isStillAuthorized: isStillAuthorized) }
         catch VaultError.garbageCollectionFailed { warning = true }
+        catch { noteFailure(error); throw error }
+        cleanupPending = warning
         // Publish only once the manifest commit succeeded (including an explicit GC warning).
         for (id, payload) in additions where !persisted.items.contains(where: { $0.id == id }) { nextMemory[id] = payload }
         let memoryIDs = Set(candidate.items.filter { !persistentIDs.contains($0.id) }.map(\.id))
@@ -142,7 +154,7 @@ actor LibraryRepository {
         if candidate == state { return .init(state: state, usage: try await vault.usageBytes(), revision: revision) }
         try await authorizeWrite()
         // Promote RAM entries before dropping their memory payloads; switching to RAM removes disk recent immediately.
-        return try await save(candidate, additions: [:])
+        do { return try await save(candidate, additions: [:]) } catch { noteFailure(error); throw error }
     }
     func ingest(_ payload: ClipPayload, source: SourceApplication, now: Date, sessionIDs: Set<UUID>, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
@@ -199,6 +211,7 @@ actor LibraryRepository {
                 }
             }
         } catch {
+            noteFailure(error)
             if let snapshot = committedEviction { throw RepositoryTransitionError(snapshot: snapshot, cause: error) }
             throw error
         }
@@ -211,7 +224,8 @@ actor LibraryRepository {
         var ids = Set(matches.map(\.id))
         for item in state.items where item.searchText.count >= 16_384 && !ids.contains(item.id) {
             try Task.checkCancellation()
-            let payload = try await payloadUnlocked(item.id)
+            let payload: ClipPayload
+            do { payload = try await payloadUnlocked(item.id) } catch { noteFailure(error); throw error }
             try Task.checkCancellation()
             if let text = payload.plainText, text.localizedCaseInsensitiveContains(query) { matches.append(item); ids.insert(item.id) }
         }

@@ -9,7 +9,7 @@ final class PalettePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let model: AppModel
     private var statusItem: NSStatusItem?
     private var panel: PalettePanel?
@@ -17,6 +17,9 @@ final class PalettePanel: NSPanel {
     private var settings: NSWindow?
     private var onboarding: NSWindow?
     private let shortcuts = ShortcutRegistry()
+    private let feedback = FeedbackHUD()
+    /// Never created in fixture modes, which run the real bundle with synthetic data.
+    private lazy var updater = Updater(available: !model.fixtureMode)
     private var observers: [NSObjectProtocol] = []
     private var localKeys: Any?
     private var quitting = false
@@ -63,6 +66,7 @@ final class PalettePanel: NSPanel {
         }.store(in: &subscriptions)
         model.onShowLibrary = { [weak self] in self?.showLibrary() }
         model.onShowSettings = { [weak self] in self?.showSettings() }
+        model.onShowStorageSettings = { [weak self] in self?.showSettings(.storage) }
         shortcuts.onPalette = { [weak self] in self?.showPalette() }
         shortcuts.onNext = { [weak self] in self?.model.nextInQueue() }
         shortcuts.onRecordedShortcut = { NotificationCenter.default.post(name: .winnelRecordedShortcut, object: $0) }
@@ -78,7 +82,12 @@ final class PalettePanel: NSPanel {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.imagePosition = .imageLeading
         statusItem = item; refreshMenu()
-        model.onSettingsChanged = { [weak self] _ in self?.configureShortcuts(); self?.refreshMenu() }
+        model.onSettingsChanged = { [weak self] settings in
+            _ = settings; self?.configureShortcuts(); self?.refreshMenu()
+        }
+        model.onUpdatePreference = { [weak self] in self?.updater.apply(automaticChecks: $0) }
+        model.onCheckForUpdates = { [weak self] in self?.updater.checkNow() }
+        model.onFeedback = { [weak self] in self?.feedback.show($0) }
         setupLifecycle()
         observers.append(DistributedNotificationCenter.default.addObserver(forName: .init(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.shortcuts.removeDisallowedBindings(); self?.configureShortcuts() }
@@ -137,7 +146,8 @@ final class PalettePanel: NSPanel {
         let palette = ShortcutSpec(keyCode: configuration.paletteShortcutKeyCode, modifiers: configuration.paletteShortcutModifiers)
         let next = ShortcutSpec(keyCode: configuration.nextShortcutKeyCode, modifiers: configuration.nextShortcutModifiers)
         // Saved bindings restore per action; only an interactive edit validates the pair as a unit.
-        if !shortcuts.restore(palette: palette, next: next), let error = shortcuts.error { model.status = error }
+        // A shortcut message never replaces a recovery explanation.
+        if !shortcuts.restore(palette: palette, next: next), let error = shortcuts.error, model.recoveryMessage == nil { model.status = error }
         updateQueueShortcut(); updateShortcutLabels(); refreshMenu()
     }
     private func updateShortcutLabels() {
@@ -150,36 +160,75 @@ final class PalettePanel: NSPanel {
         updateShortcutLabels()
     }
     func refreshMenu() {
-        let menu = NSMenu()
-        // Explicit isEnabled values below must not be overridden by automatic validation.
-        menu.autoenablesItems = false
-        let state = model.captureState
-        if let queue = model.queue {
-            let count = queue.entries.count, position = min(queue.position + 1, count)
-            let next = model.activeNextShortcut.map { " (\($0))" } ?? ""
-            info(queue.isComplete ? (queue.mode == .copy ? String(localized: "Queue complete: \(count) items copied", bundle: L10n.bundle) : String(localized: "Queue complete: \(count) paste requests sent", bundle: L10n.bundle)) : String(localized: "Queue \(position) of \(count): \(WinnelStyle.displayText(String((queue.current?.item.textPreview ?? "").prefix(40))))", bundle: L10n.bundle), to: menu)
-            add(queue.mode == .copy ? String(localized: "Copy Next Item", bundle: L10n.bundle) + next : String(localized: "Paste Next Item", bundle: L10n.bundle) + next, action: #selector(queueNext), to: menu).isEnabled = queue.current != nil
-            add(String(localized: "Back", bundle: L10n.bundle), action: #selector(queueBack), to: menu).isEnabled = queue.position > 0
-            add(String(localized: "Cancel Queue", bundle: L10n.bundle), action: #selector(queueCancel), to: menu)
-            menu.addItem(.separator())
-        }
-        add(String(localized: "Open Winnel", bundle: L10n.bundle), action: #selector(openPalette), to: menu)
-        add(String(localized: "Saved Stacks", bundle: L10n.bundle), action: #selector(openLibrary), to: menu)
-        menu.addItem(.separator())
-        info(state.label, to: menu)
-        if model.lifecycleSuspended { add(String(localized: "Resume After Lock or Sleep", bundle: L10n.bundle), action: #selector(resumeFromSuspension), to: menu) }
-        if !model.state.settings.captureEnabled { add(String(localized: "Turn On Capture", bundle: L10n.bundle), action: #selector(toggleCapture), to: menu) }
-        else if !model.lifecycleSuspended { add(state == .active ? String(localized: "Pause Capture", bundle: L10n.bundle) : String(localized: "Resume Capture", bundle: L10n.bundle), action: #selector(toggleCapture), to: menu) }
-        add(String(localized: "Settings…", bundle: L10n.bundle), action: #selector(openSettings), to: menu)
-        menu.addItem(.separator()); add(String(localized: "Quit Winnel", bundle: L10n.bundle), action: #selector(quit), to: menu)
+        let menu = statusItem?.menu ?? NSMenu()
+        menu.delegate = self
+        buildMenu(menu)
         statusItem?.menu = menu
+        let state = model.captureState
         // The symbol is slashed whenever new copies are not being recorded.
         let symbol = state == .active ? "square.stack.3d.up" : "square.stack.3d.up.slash"
         statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: String(localized: "Winnel, \(state.label)", bundle: L10n.bundle))
         statusItem?.button?.title = model.queue.map { $0.isComplete ? " ✓" : String(localized: " \(min($0.position + 1, $0.entries.count))/\($0.entries.count)", bundle: L10n.bundle) } ?? ""
         statusItem?.button?.toolTip = String(localized: "Winnel clipboard history — \(state.label)", bundle: L10n.bundle)
     }
-    @discardableResult private func add(_ title: String, action: Selector, to menu: NSMenu) -> NSMenuItem { let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; menu.addItem(item); return item }
+    /// Rebuilt each time the menu opens so pause end times are current.
+    func menuNeedsUpdate(_ menu: NSMenu) { if menu === statusItem?.menu { buildMenu(menu) } }
+    private func buildMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        // Explicit isEnabled values below must not be overridden by automatic validation.
+        menu.autoenablesItems = false
+        let state = model.captureState
+        let today = model.state.items.filter { Calendar.current.isDateInToday($0.copiedAt) }.count
+        info(String(localized: "\(state.label) · \(L10n.itemCount(today)) today", bundle: L10n.bundle), to: menu)
+        menu.addItem(.separator())
+        if let queue = model.queue {
+            let count = queue.entries.count, position = min(queue.position + 1, count)
+            let next = model.activeNextShortcut.map { " (\($0))" } ?? ""
+            // Position only: the menu bar never shows clipboard content (it can be visible while sharing).
+            info(queue.isComplete ? (queue.mode == .copy ? String(localized: "Queue complete: \(count) items copied", bundle: L10n.bundle) : String(localized: "Queue complete: \(count) paste requests sent", bundle: L10n.bundle)) : String(localized: "Queue \(position) of \(count)", bundle: L10n.bundle), to: menu)
+            add(queue.mode == .copy ? String(localized: "Copy Next Item", bundle: L10n.bundle) + next : String(localized: "Paste Next Item", bundle: L10n.bundle) + next, action: #selector(queueNext), to: menu, symbol: "forward.fill").isEnabled = queue.current != nil
+            add(String(localized: "Back", bundle: L10n.bundle), action: #selector(queueBack), to: menu, symbol: "backward.fill").isEnabled = queue.position > 0
+            add(String(localized: "Cancel Queue", bundle: L10n.bundle), action: #selector(queueCancel), to: menu, symbol: "xmark")
+            menu.addItem(.separator())
+        }
+        add(String(localized: "Open Winnel", bundle: L10n.bundle) + (model.activePaletteShortcut.map { " (\($0))" } ?? ""), action: #selector(openPalette), to: menu, symbol: "magnifyingglass")
+        add(String(localized: "Saved Stacks…", bundle: L10n.bundle), action: #selector(openLibrary), to: menu, symbol: "square.stack")
+        menu.addItem(.separator())
+        if model.lifecycleSuspended { add(String(localized: "Resume After Lock or Sleep", bundle: L10n.bundle), action: #selector(resumeFromSuspension), to: menu, symbol: "play.fill") }
+        if !model.state.settings.captureEnabled {
+            add(String(localized: "Turn On Capture", bundle: L10n.bundle), action: #selector(toggleCapture), to: menu, symbol: "record.circle")
+        } else if !model.lifecycleSuspended {
+            if state == .active {
+                let pause = add(String(localized: "Pause Capture", bundle: L10n.bundle), action: nil, to: menu, symbol: "pause.fill")
+                let submenu = NSMenu(); submenu.autoenablesItems = false
+                let now = Date()
+                let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now)) ?? now.addingTimeInterval(86_400)
+                for (title, until) in [(String(localized: "For 15 Minutes", bundle: L10n.bundle), Optional(now.addingTimeInterval(900))),
+                                       (String(localized: "For 1 Hour", bundle: L10n.bundle), Optional(now.addingTimeInterval(3600))),
+                                       (String(localized: "Until Tomorrow", bundle: L10n.bundle), Optional(tomorrow)),
+                                       (String(localized: "Until I Resume", bundle: L10n.bundle), Optional<Date>.none)] {
+                    let label = until.map { String(localized: "\(title) (until \($0.formatted(date: .omitted, time: .shortened)))", bundle: L10n.bundle) } ?? title
+                    let item = add(label, action: #selector(pauseFromMenu(_:)), to: submenu)
+                    item.representedObject = until
+                }
+                pause.submenu = submenu
+            } else {
+                add(String(localized: "Resume Capture", bundle: L10n.bundle), action: #selector(toggleCapture), to: menu, symbol: "play.fill")
+            }
+            add(String(localized: "Turn Off Capture", bundle: L10n.bundle), action: #selector(turnOffCapture), to: menu, symbol: "power")
+        }
+        menu.addItem(.separator())
+        if updater.isAvailable { add(String(localized: "Check for Updates…", bundle: L10n.bundle), action: #selector(checkForUpdates), to: menu, symbol: "arrow.down.circle").isEnabled = updater.canCheck }
+        add(String(localized: "Settings…", bundle: L10n.bundle), action: #selector(openSettings), to: menu, symbol: "gearshape")
+        menu.addItem(.separator()); add(String(localized: "Quit Winnel", bundle: L10n.bundle), action: #selector(quit), to: menu)
+    }
+    @objc private func pauseFromMenu(_ sender: NSMenuItem) { model.pause(until: sender.representedObject as? Date) }
+    @objc private func turnOffCapture() { model.disableCapture() }
+    @discardableResult private func add(_ title: String, action: Selector?, to menu: NSMenu, symbol: String? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self
+        if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        menu.addItem(item); return item
+    }
     private func info(_ title: String, to menu: NSMenu) { let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; menu.addItem(item) }
     @objc private func queueNext() { model.nextInQueue() }
     @objc private func resumeFromSuspension() { model.endSuspensionFromUser() }
@@ -188,6 +237,7 @@ final class PalettePanel: NSPanel {
     @objc private func openPalette() { showPalette() }
     @objc private func openLibrary() { showLibrary() }
     @objc private func openSettings() { showSettings() }
+    @objc private func checkForUpdates() { model.checkForUpdates() }
     @objc private func toggleCapture() { if !model.state.settings.captureEnabled { model.enableCapture() } else if model.captureState == .active { model.pause(until: nil) } else { model.resumeCaptureFromUser() } }
     @objc private func quit() { NSApp.terminate(nil) }
     func showPalette() {
@@ -200,51 +250,128 @@ final class PalettePanel: NSPanel {
         else { model.requestPaletteFocus() }
         let createdPanel = panel == nil
         if panel == nil {
-            let storedSize = UserDefaults.standard.string(forKey: "paletteSize").map(NSSizeFromString) ?? NSSize(width: 760, height: 600)
-            let size = NSSize(width: max(620, min(storedSize.width, 1000)), height: max(420, min(storedSize.height, 900)))
-            let window = PalettePanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
-            window.contentMinSize = NSSize(width: 620, height: 420)
+            let window = PalettePanel(contentRect: NSRect(origin: .zero, size: Self.defaultPaletteSize), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: false)
+            window.contentMinSize = Self.minimumPaletteSize
             window.title = String(localized: "Winnel", bundle: L10n.bundle); window.level = .floating; window.isFloatingPanel = true
             window.hidesOnDeactivate = false; window.isReleasedWhenClosed = false; window.isRestorable = false
             window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            window.contentView = NSHostingView(rootView: PaletteView(model: model)); window.delegate = self; panel = window
+            PaletteChrome.configure(window)
+            window.contentView = PaletteChrome.container(for: NSHostingView(rootView: PaletteView(model: model)))
+            window.delegate = self; panel = window
         }
         // A newly created panel is always placed, even while a Library sheet keeps the selection.
         if let panel, !inFront, panel.attachedSheet == nil, library?.attachedSheet == nil || createdPanel {
-            let saved = UserDefaults.standard.string(forKey: "paletteSize").map(NSSizeFromString) ?? NSSize(width: 760, height: 600)
-            let content = NSRect(origin: .zero, size: NSSize(width: max(620, min(saved.width, 1000)), height: max(420, min(saved.height, 900))))
-            let size = panel.frameRect(forContentRect: content).size
-            if let frame = PalettePlacement.frame(size: size, pointer: NSEvent.mouseLocation,
-                displays: NSScreen.screens.map { .init(frame: $0.frame, visibleFrame: $0.visibleFrame) }) {
+            // Remembered frame size and (per display) position, clamped to the display it opens on.
+            // The frame size is stored directly: with a full-size content view the content layout
+            // rect excludes the hidden title bar, so converting would shrink it on every opening.
+            let saved = UserDefaults.standard.string(forKey: "paletteFrameSize").map(NSSizeFromString) ?? Self.defaultPaletteSize
+            let size = NSSize(width: max(Self.minimumPaletteSize.width, saved.width), height: max(Self.minimumPaletteSize.height, saved.height))
+            let displays = NSScreen.screens.map { PalettePlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame, id: $0.winnelDisplayID) }
+            if let frame = PalettePlacement.frame(size: size, pointer: NSEvent.mouseLocation, displays: displays, remembered: rememberedPaletteOrigins) {
                 placingPalette = true
+                panel.contentMinSize = NSSize(width: min(Self.minimumPaletteSize.width, frame.width), height: min(Self.minimumPaletteSize.height, frame.height))
                 panel.setFrame(frame, display: false)
+                panel.invalidateShadow()
                 placingPalette = false
             }
         }
-        panel?.makeKeyAndOrderFront(nil)
+        guard let panel else { return }
+        // The panel is key before anything animates: typing works from the first frame.
+        // Opening is a brief fade (none with Reduce Motion); closing is always immediate.
+        if !inFront && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.alphaValue = 0
+            panel.makeKeyAndOrderFront(nil)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.08
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        } else {
+            panel.alphaValue = 1
+            panel.makeKeyAndOrderFront(nil)
+        }
     }
-    func dismissPalette(cancelPendingCopy: Bool = true) { if cancelPendingCopy { model.cancelPendingClipboardAction() }; panel?.orderOut(nil) }
-    func showLibrary() { dismissPalette(); if library == nil { library = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 960, height: 680), view: LibraryView(model: model)) }; NSApp.activate(ignoringOtherApps: true); library?.makeKeyAndOrderFront(nil) }
-    func showSettings() { dismissPalette(); if settings == nil { settings = makeWindow(title: String(localized: "Winnel Settings", bundle: L10n.bundle), size: .init(width: 720, height: 700), view: SettingsView(model: model)) }; NSApp.activate(ignoringOtherApps: true); settings?.makeKeyAndOrderFront(nil) }
-    func showOnboarding() { if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 680, height: 580), view: OnboardingView(model: model)) }; NSApp.activate(ignoringOtherApps: true); onboarding?.makeKeyAndOrderFront(nil) }
-    private func makeWindow<V: View>(title: String, size: NSSize, view: V) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = title; window.contentView = NSHostingView(rootView: view); window.isReleasedWhenClosed = false; window.isRestorable = false; window.center(); return window
+    static let defaultPaletteSize = NSSize(width: 720, height: 480)
+    static let minimumPaletteSize = NSSize(width: 420, height: 300)
+    private var rememberedPaletteOrigins: [String: NSPoint] {
+        (UserDefaults.standard.dictionary(forKey: "paletteOrigins") as? [String: String] ?? [:]).mapValues(NSPointFromString)
     }
-    func windowDidResize(_ notification: Notification) { if !placingPalette, let window = notification.object as? NSWindow, window === panel { UserDefaults.standard.set(NSStringFromSize(window.contentLayoutRect.size), forKey: "paletteSize") } }
+    /// Focus must return to the destination at once (a fast Return then ⌘V must reach the
+    /// other app), so dismissal never waits for an animation.
+    func dismissPalette(cancelPendingCopy: Bool = true) {
+        if cancelPendingCopy { model.cancelPendingClipboardAction() }
+        panel?.orderOut(nil); panel?.alphaValue = 1
+    }
+    func showLibrary() { dismissPalette(); if library == nil { library = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true) }; NSApp.activate(ignoringOtherApps: true); library?.makeKeyAndOrderFront(nil) }
+    func showSettings(_ section: SettingsSection? = nil) {
+        dismissPalette()
+        if settings == nil { settings = makeSettingsWindow() }
+        if let section, let tabs = settings?.contentViewController as? NSTabViewController, let index = SettingsSection.allCases.firstIndex(of: section) { tabs.selectedTabViewItemIndex = index }
+        NSApp.activate(ignoringOtherApps: true); settings?.makeKeyAndOrderFront(nil)
+    }
+    /// Standard Mac settings: toolbar tabs from NSTabViewController, which works the same from
+    /// macOS 14 on (SwiftUI's TabView only gets toolbar tabs inside a Settings scene).
+    private func makeSettingsWindow() -> NSWindow {
+        let tabs = NSTabViewController()
+        tabs.tabStyle = .toolbar
+        for section in SettingsSection.allCases {
+            let controller = NSHostingController(rootView: SettingsView(model: model, initialSection: section))
+            controller.title = section.label
+            let item = NSTabViewItem(viewController: controller)
+            item.label = section.label
+            item.image = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.label)
+            tabs.addTabViewItem(item)
+        }
+        tabs.selectedTabViewItemIndex = SettingsSection.allCases.firstIndex(of: .capture) ?? 0
+        let window = NSWindow(contentViewController: tabs)
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.toolbarStyle = .preference
+        window.isReleasedWhenClosed = false; window.isRestorable = false; window.center()
+        return window
+    }
+    func showOnboarding() { if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; NSApp.activate(ignoringOtherApps: true); onboarding?.makeKeyAndOrderFront(nil) }
+    private func makeWindow<V: View>(title: String, size: NSSize, view: V, bridgesToolbar: Bool = false) -> NSWindow {
+        let mask: NSWindow.StyleMask = bridgesToolbar ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.titled, .closable, .resizable]
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: mask, backing: .buffered, defer: false)
+        window.title = title
+        if bridgesToolbar {
+            // A hosting controller bridges SwiftUI's toolbar and title into a real NSToolbar,
+            // so macOS draws the standard (Liquid Glass on 26+) toolbar, sidebar and inspector.
+            let controller = NSHostingController(rootView: view)
+            controller.sceneBridgingOptions = [.toolbars, .title]
+            window.contentViewController = controller
+            window.toolbarStyle = .unified
+            window.setContentSize(size)
+        } else {
+            window.contentView = NSHostingView(rootView: view)
+        }
+        window.isReleasedWhenClosed = false; window.isRestorable = false; window.center(); return window
+    }
+    func windowDidResize(_ notification: Notification) {
+        guard !placingPalette, let window = notification.object as? NSWindow, window === panel else { return }
+        UserDefaults.standard.set(NSStringFromSize(window.frame.size), forKey: "paletteFrameSize")
+        window.invalidateShadow()
+    }
+    /// Only a move the user makes is remembered, and only for the display it ends on.
+    func windowDidMove(_ notification: Notification) {
+        guard !placingPalette, let window = notification.object as? NSWindow, window === panel, window.isVisible, let id = window.screen?.winnelDisplayID else { return }
+        var origins = UserDefaults.standard.dictionary(forKey: "paletteOrigins") as? [String: String] ?? [:]
+        origins[id] = NSStringFromPoint(window.frame.origin)
+        UserDefaults.standard.set(origins, forKey: "paletteOrigins")
+    }
     func windowWillClose(_ notification: Notification) { if let window = notification.object as? NSWindow, window === panel { model.cancelPendingClipboardAction() } }
     private func setupLifecycle() {
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.refreshMenu() } })
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.refreshMenu() } })
         }
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.resumeAfterWake(); self?.refreshMenu() } })
         }
-        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(screenLocked: true); self?.dismissPalette() } })
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(screenLocked: true); self?.dismissPalette(); self?.feedback.hide() } })
         observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleScreenUnlocked(); self?.refreshMenu() } })
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateNow }; quitting = true; shortcuts.shutdown()
+        guard !quitting else { return .terminateNow }; quitting = true; shortcuts.shutdown(); feedback.hide()
         Task { await model.shutdown(); NSApp.reply(toApplicationShouldTerminate: true) }; return .terminateLater
     }
 }

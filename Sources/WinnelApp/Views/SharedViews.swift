@@ -28,11 +28,12 @@ enum WinnelStyle {
         let formatter = RelativeDateTimeFormatter(); formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: date, relativeTo: now)
     }
-    static let accent = Color(nsColor: NSColor(name: "WinnelAccent") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.40, green: 0.66, blue: 1.00, alpha: 1)
-            : NSColor(srgbRed: 0.12, green: 0.36, blue: 0.78, alpha: 1)
-    })
+    /// Selection and primary actions follow the accent colour the user chose in macOS (blue by
+    /// default). Winnel's own blue stays on the app icon.
+    static let accent = Color.accentColor
+    /// Content sits on solid "paper"; glass is reserved for the chrome around it.
+    static let paper = Color(nsColor: .textBackgroundColor)
+    static let paperEdge = Color(nsColor: .separatorColor).opacity(0.6)
 }
 
 struct WinnelSectionHeader: View {
@@ -59,9 +60,9 @@ struct WinnelCard<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 12) { content }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(16)
-            .background(WinnelStyle.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(WinnelStyle.border, lineWidth: 0.5))
+            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WinnelStyle.paperEdge, lineWidth: 0.5))
     }
 }
 
@@ -69,10 +70,11 @@ struct ClipTypeBadge: View {
     let kind: ClipKind
     /// Rows rely on the badge to name the type; headers that print the type keep it hidden.
     var announcesKind = false
+    var size: CGFloat = 28
     var body: some View {
-        Image(systemName: kind.symbol).font(.system(size: 18, weight: .medium))
-            .foregroundStyle(.secondary).frame(width: 32, height: 32)
-            .background(WinnelStyle.canvas, in: RoundedRectangle(cornerRadius: 8))
+        Image(systemName: kind.symbol).font(.system(size: size * 0.5, weight: .semibold))
+            .foregroundStyle(kind.tint).frame(width: size, height: size)
+            .background(kind.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
             .accessibilityLabel(kind.label).accessibilityHidden(!announcesKind)
     }
 }
@@ -96,6 +98,10 @@ extension ClipKind {
     var symbol: String {
         switch self { case .text: "text.alignleft"; case .richText: "textformat"; case .url: "link"; case .image: "photo"; case .files: "doc" }
     }
+    /// A quiet per-type tint so rows are recognisable at a glance; the label still names the type.
+    var tint: Color {
+        switch self { case .text: .secondary; case .richText: .indigo; case .url: .blue; case .image: .orange; case .files: .purple }
+    }
 }
 extension Retention {
     var label: String { switch self { case .oneHour: String(localized: "1 hour", bundle: L10n.bundle); case .oneDay: String(localized: "24 hours", bundle: L10n.bundle); case .sevenDays: String(localized: "7 days", bundle: L10n.bundle); case .ramOnly: String(localized: "Clear on quit (RAM only)", bundle: L10n.bundle) } }
@@ -108,26 +114,29 @@ struct ItemRow: View {
     let item: ClipboardItem
     var query = ""
     var isSelected = false
+    /// Position in a multi-item selection, shown so the paste order is visible before acting.
+    var order: Int? = nil
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(spacing: 10) {
             ClipTypeBadge(kind: item.kind, announcesKind: true)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview)))
-                    .font(.body.weight(.medium)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 7) {
-                    Text(sourceLabel).font(.caption).lineLimit(1)
-                    Spacer(minLength: 2)
+                    .font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 4) {
+                    Text(sourceLabel).lineLimit(1)
+                    Text(verbatim: "·").accessibilityHidden(true)
                     // Refreshes once a minute so a long-lived palette never shows a stale age.
-                    TimelineView(.everyMinute) { context in Text(WinnelStyle.age(item.copiedAt, now: context.date)).font(.caption).lineLimit(1) }
-                    if item.isPinned { Image(systemName: "pin.fill").font(.caption).accessibilityLabel(String(localized: "Pinned", bundle: L10n.bundle)) }
-                }.foregroundStyle(.secondary)
+                    TimelineView(.everyMinute) { context in Text(WinnelStyle.age(item.copiedAt, now: context.date)).lineLimit(1) }
+                }.font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(.secondary).accessibilityLabel(String(localized: "Pinned", bundle: L10n.bundle)) }
+            if let order {
+                Text(verbatim: "\(order)").font(.system(size: 11, weight: .bold)).monospacedDigit()
+                    .frame(minWidth: 20, minHeight: 20).background(.background, in: Circle()).foregroundStyle(WinnelStyle.accent)
+                    .accessibilityLabel(String(localized: "Selection order \(order)", bundle: L10n.bundle))
             }
         }
-        .padding(8)
-        // The native list highlight is the only selection style; the card steps aside for it.
-        .background(isSelected ? Color.clear : WinnelStyle.surface, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(isSelected ? Color.clear : WinnelStyle.border, lineWidth: 0.5))
-        .padding(.vertical, 1)
+        .padding(.vertical, 4).padding(.horizontal, 2)
         .accessibilityElement(children: .combine)
     }
     private var sourceLabel: String {
@@ -139,7 +148,7 @@ struct ItemRow: View {
         guard !query.isEmpty else { return result }
         var search = text.startIndex..<text.endIndex
         while let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: search) {
-            if let attributedRange = Range(range, in: result) { result[attributedRange].backgroundColor = WinnelStyle.accent.opacity(0.16); result[attributedRange].font = .body.bold() }
+            if let attributedRange = Range(range, in: result) { result[attributedRange].backgroundColor = Color.yellow.opacity(0.35); result[attributedRange].font = .system(size: 13, weight: .bold) }
             guard range.upperBound < text.endIndex else { break }; search = range.upperBound..<text.endIndex
         }
         return result
@@ -166,14 +175,17 @@ struct EmptyLibraryView: View {
 
 struct ItemMetadataView: View {
     let item: ClipboardItem
+    /// How long Winnel keeps the item, stated without promising an exact time.
+    var keptLabel: String? = nil
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
             GridRow { Text(String(localized: "Type", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(item.kind.label) }
             GridRow { Text(String(localized: "Copied", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(item.copiedAt.formatted(date: .abbreviated, time: .standard)) }
             GridRow { Text(String(localized: "Source", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(item.source.name ?? String(localized: "Unknown", bundle: L10n.bundle)) }
             if item.source.confidence == .inferred { GridRow { Text(String(localized: "Attribution", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(String(localized: "Inferred from app activity", bundle: L10n.bundle)) } }
             GridRow { Text(String(localized: "Payload", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(WinnelStyle.bytes(item.payloadByteCount)) }
-        }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+            if let keptLabel { GridRow { Text(String(localized: "Kept", bundle: L10n.bundle)).foregroundStyle(.secondary); Text(keptLabel) } }
+        }.font(.system(size: 11)).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

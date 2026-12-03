@@ -7,10 +7,15 @@ struct ExportOptionsSheet: View {
     @State private var format: ExportFormat = .markdown
     @State private var includeImages = false
     @Environment(\.dismiss) private var dismiss
+    /// A stack export always shows and writes that stack's members, never another window's selection.
+    private var items: [ClipboardItem] {
+        guard let stack = model.state.stacks.first(where: { $0.id == stackID }) else { return model.selectedItems }
+        return stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            WinnelSectionHeader(title: String(localized: "Export selected items", bundle: L10n.bundle), subtitle: String(localized: "Selected items: \(model.selectedItems.count) · Review before writing", bundle: L10n.bundle), symbol: "square.and.arrow.up")
+            WinnelSectionHeader(title: String(localized: "Export selected items", bundle: L10n.bundle), subtitle: String(localized: "Selected items: \(items.count) · Review before writing", bundle: L10n.bundle), symbol: "square.and.arrow.up")
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -31,7 +36,7 @@ struct ExportOptionsSheet: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text(String(localized: "Selected content", bundle: L10n.bundle)).font(.headline)
-                        List(model.selectedItems) { item in ItemRow(item: item) }
+                        List(items) { item in ItemRow(item: item) }
                             .frame(height: 150)
                             .scrollContentBackground(.hidden)
                             .background(WinnelStyle.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -60,7 +65,7 @@ struct ExportOptionsSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.selectedItems.isEmpty)
+                .disabled(items.isEmpty)
             }
         }
         .padding(24)

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WinnelStorage
 import WinnelCore
 
 /// App-owned rendering diagnostics, not OS screenshots or interactive/AX verification.
@@ -18,6 +19,7 @@ import WinnelCore
         model.captureState = .disabled
         model.status = "Synthetic diagnostics: capture is off. No personal clipboard or stored library is loaded."
         model.usageBytes = model.state.managedPayloadBytes
+        model.markLibraryReadyForDiagnostics()
         let item = model.state.recentItems.first(where: { $0.kind == .text })!
         model.selectedIDs = [item.id]; model.selectionOrder = [item.id]
         let samplePreview = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("A deliberately synthetic clipboard example.\nNo private data is used.".utf8))])
@@ -54,6 +56,10 @@ import WinnelCore
         libraryQueueModel.queue = .init(entries: queued.map { .init(item: $0, payload: ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data($0.textPreview.utf8))])) }, now: Date())
         libraryQueueModel.queue?.recordDispatch(success: true, now: Date())
         libraryQueueModel.activeNextShortcut = ShortcutSpec.next.displayName
+        // A full library keeps its management tools; an unreadable one locks edits.
+        let fullModel = AppModel(fixtureMode: true)
+        fullModel.state = model.state
+        fullModel.simulateFailure(VaultError.storageLimit)
         var captures: [String] = []
         let previousAppearance = NSApp.appearance
         defer { NSApp.appearance = previousAppearance }
@@ -69,7 +75,7 @@ import WinnelCore
                 ("combination", .init(width: 560, height: 480), AnyView(CombinationSheet(model: model))),
                 ("queue", .init(width: 760, height: 660), AnyView(PaletteView(model: queueModel))),
                 ("settings", .init(width: 780, height: 1100), AnyView(SettingsView(model: model))),
-                ("onboarding", .init(width: 760, height: 720), AnyView(OnboardingView(model: model))),
+                ("onboarding", .init(width: 580, height: 680), AnyView(OnboardingView(model: model))),
                 ("recovery", .init(width: 720, height: 600), AnyView(RecoveryView(model: model)))
             ]
             for (viewName, size, view) in views {
@@ -96,8 +102,10 @@ import WinnelCore
             ("settings-privacy", .init(width: 680, height: 600), AnyView(SettingsView(model: model, initialSection: .privacy))),
             ("settings-general", .init(width: 680, height: 600), AnyView(SettingsView(model: model, initialSection: .general))),
             ("selection-order", .init(width: 500, height: 400), AnyView(SelectionOrderSheet(model: model))),
-            ("onboarding-light-full", .init(width: 760, height: 1400), AnyView(OnboardingView(model: model))),
-            ("onboarding-light-minimum", .init(width: 600, height: 600), AnyView(OnboardingView(model: model)))
+            ("onboarding-capture", .init(width: 580, height: 680), AnyView(OnboardingView(model: model, initialStep: 1))),
+            ("onboarding-shortcut", .init(width: 580, height: 680), AnyView(OnboardingView(model: model, initialStep: 2))),
+            ("onboarding-light-minimum", .init(width: 540, height: 600), AnyView(OnboardingView(model: model))),
+            ("recovery-full", .init(width: 600, height: 320), AnyView(RecoveryView(model: fullModel)))
         ]
         for (name, size, view) in variants {
             let filename = name + ".png"

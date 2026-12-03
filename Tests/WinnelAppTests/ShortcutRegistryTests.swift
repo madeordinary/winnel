@@ -115,4 +115,21 @@ final class ShortcutRegistryTests: XCTestCase {
             XCTAssertFalse(ShortcutSpec(keyCode: code, modifiers: UInt32(cmdKey | shiftKey)).isAllowed(character: nil), "key \(code)")
         }
     }
+    @MainActor func testNextNeverTakesTheWorkingOpenBinding() {
+        let backend = FakeHotKeys(), registry = ShortcutRegistry(backend: backend)
+        XCTAssertTrue(registry.restore(palette: .palette, next: .next))
+        let custom = ShortcutSpec(keyCode: 40, modifiers: UInt32(cmdKey | controlKey))
+        backend.reject = [custom]
+        // Saved custom Open is taken; saved Next equals the default Open that still works.
+        XCTAssertFalse(registry.restore(palette: custom, next: .palette))
+        XCTAssertEqual(registry.activePalette, .palette)
+        XCTAssertFalse(registry.setNextEnabled(true))
+        XCTAssertEqual(registry.activePalette, .palette)
+        XCTAssertNil(registry.activeNext)
+    }
+    @MainActor func testPaletteCommandsAreReservedFromGlobalShortcuts() {
+        for (code, character) in [(UInt32(1), "s"), (35, "p"), (14, "e"), (40, "k"), (18, "1")] {
+            XCTAssertFalse(ShortcutSpec(keyCode: code, modifiers: UInt32(cmdKey)).isAllowed(character: character), character)
+        }
+    }
 }

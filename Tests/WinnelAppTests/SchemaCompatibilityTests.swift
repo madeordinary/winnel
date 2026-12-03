@@ -161,4 +161,29 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(restored, payload)
         XCTAssertEqual(try ciphertext(url), before)
     }
+
+    func testReadFailureAfterSuccessfulLoadRevokesWritesUntilReload() async throws {
+        let url = try directory(), keys = RecoverableSchemaKeys()
+        var (expected, payload) = fixture()
+        let manifest = try initialV1Manifest(expected)
+        expected.settings.capturePaused = nil
+        try await seed(url, provider: keys, state: expected, payload: payload, manifest: manifest)
+        let repo = try LibraryRepository(directory: url, provider: keys)
+        _ = try await repo.load(now: Date())
+        let before = try ciphertext(url)
+        await keys.setAvailable(false)
+        do { _ = try await repo.payload(expected.items[0].id); XCTFail("A read without the key must fail") }
+        catch { XCTAssertEqual(error as? VaultError, .keyUnavailable) }
+        let revoked = await repo.isWritable
+        XCTAssertFalse(revoked)
+        // Key access returns, but nothing may be written until a load validates the library again.
+        await keys.setAvailable(true)
+        do { _ = try await repo.mutate { $0.settings.updateChecksEnabled = true }; XCTFail("Writes must stay refused") }
+        catch { XCTAssertTrue(error is RepositoryWriteRefused) }
+        XCTAssertEqual(try ciphertext(url), before)
+        _ = try await repo.load(now: Date())
+        let granted = await repo.isWritable
+        XCTAssertTrue(granted)
+        _ = try await repo.mutate { $0.settings.updateChecksEnabled = true }
+    }
 }

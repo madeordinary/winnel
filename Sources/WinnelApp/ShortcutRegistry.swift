@@ -52,8 +52,9 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
               ![36, 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126].contains(keyCode) else { return false }
         let editingModifiers = [UInt32(cmdKey), UInt32(cmdKey | shiftKey)]
         if editingModifiers.contains(modifiers) {
-            if [0, 6, 7, 8, 9, 12, 13, 46, 4, 43].contains(keyCode) { return false }
-            if let character, ["a", "z", "x", "c", "v", "q", "w", "m", "h", ","].contains(character.lowercased()) { return false }
+            // Editing commands, plus the palette's own (⌘S, ⌘P, ⌘E, ⌘K, ⌘1–3).
+            if [0, 6, 7, 8, 9, 12, 13, 46, 4, 43, 1, 35, 14, 40, 18, 19, 20].contains(keyCode) { return false }
+            if let character, ["a", "z", "x", "c", "v", "q", "w", "m", "h", ",", "s", "p", "e", "k", "1", "2", "3"].contains(character.lowercased()) { return false }
         }
         if [UInt32(controlKey), UInt32(controlKey | shiftKey)].contains(modifiers) {
             // AppKit text movement/editing and cancellation in terminal-style editors.
@@ -181,7 +182,9 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
         let current = registrations.first { $0.value.action == action }
         if current?.value.spec == spec { return true }
         if let other = registrations.first(where: { $0.value.spec == spec }) {
-            // The other action holds this combination (a swap): hand the registration over.
+            // Only Open may take over a combination, and only from Next (a swap). Next never takes
+            // the working Open binding, which could otherwise leave neither action bound.
+            guard action == .palette else { return false }
             registrations[other.key] = .init(spec: spec, action: action)
             if let current { backend.unregister(id: current.key); registrations.removeValue(forKey: current.key) }
             return true
