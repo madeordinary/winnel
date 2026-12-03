@@ -105,6 +105,7 @@
 "Clipboard write failed." = "Clipboard write failed.";
 "Clipboard write failed. Queue did not advance." = "Clipboard write failed. Queue did not advance.";
 "Close" = "Close";
+"Close Winnel" = "Close Winnel";
 "Collect related text, links and images in order, then paste them one after another." = "Collect related text, links and images in order, then paste them one after another.";
 "Color swatch for %@" = "Color swatch for %@";
 "Combination exceeds the 64 MiB preview limit." = "Combination exceeds the 64 MiB preview limit.";
@@ -206,6 +207,7 @@
 "File references only. Winnel does not copy the file contents." = "File references only. Winnel does not copy the file contents.";
 "Files" = "Files";
 "Find anything you copied" = "Find anything you copied";
+"Finish Setting Up Winnel…" = "Finish Setting Up Winnel…";
 "First practice copy\nhttps://example.com\nThird practice copy" = "First practice copy\nhttps://example.com\nThird practice copy";
 "Fixture mode uses a named test clipboard and temporary storage." = "Fixture mode uses a named test clipboard and temporary storage.";
 "Fixture mode: named synthetic clipboard and temporary storage." = "Fixture mode: named synthetic clipboard and temporary storage.";

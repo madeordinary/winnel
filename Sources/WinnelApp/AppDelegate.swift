@@ -67,7 +67,7 @@ final class PalettePanel: NSPanel {
         model.onShowLibrary = { [weak self] in self?.showLibrary() }
         model.onShowSettings = { [weak self] in self?.showSettings() }
         model.onShowStorageSettings = { [weak self] in self?.showSettings(.storage) }
-        shortcuts.onPalette = { [weak self] in self?.showPalette() }
+        shortcuts.onPalette = { [weak self] in self?.togglePalette() }
         shortcuts.onNext = { [weak self] in self?.model.nextInQueue() }
         shortcuts.onRecordedShortcut = { NotificationCenter.default.post(name: .winnelRecordedShortcut, object: $0) }
         model.onShortcutRecording = { [weak self] in self?.shortcuts.recording = $0 }
@@ -181,6 +181,11 @@ final class PalettePanel: NSPanel {
         let today = model.state.items.filter { Calendar.current.isDateInToday($0.copiedAt) }.count
         info(String(localized: "\(state.label) · \(L10n.itemCount(today)) today", bundle: L10n.bundle), to: menu)
         menu.addItem(.separator())
+        // Setup stays reachable here, so a welcome window that was closed or hidden is never lost.
+        if model.needsSetup {
+            add(String(localized: "Finish Setting Up Winnel…", bundle: L10n.bundle), action: #selector(openSetup), to: menu, symbol: "checklist")
+            menu.addItem(.separator())
+        }
         if let queue = model.queue {
             let count = queue.entries.count, position = min(queue.position + 1, count)
             let next = model.activeNextShortcut.map { " (\($0))" } ?? ""
@@ -235,11 +240,16 @@ final class PalettePanel: NSPanel {
     @objc private func queueBack() { model.backInQueue() }
     @objc private func queueCancel() { model.cancelQueue() }
     @objc private func openPalette() { showPalette() }
+    @objc private func openSetup() { showOnboarding() }
     @objc private func openLibrary() { showLibrary() }
     @objc private func openSettings() { showSettings() }
     @objc private func checkForUpdates() { model.checkForUpdates() }
     @objc private func toggleCapture() { if !model.state.settings.captureEnabled { model.enableCapture() } else if model.captureState == .active { model.pause(until: nil) } else { model.resumeCaptureFromUser() } }
     @objc private func quit() { NSApp.terminate(nil) }
+    /// The Open shortcut closes a palette the user is looking at, like Spotlight.
+    private func togglePalette() {
+        if let panel, panel.isVisible, panel.isKeyWindow, panel.attachedSheet == nil { dismissPalette() } else { showPalette() }
+    }
     func showPalette() {
         guard NSApp.modalWindow == nil else { return }
         model.capturePaletteTarget()
@@ -299,15 +309,53 @@ final class PalettePanel: NSPanel {
     /// Focus must return to the destination at once (a fast Return then ⌘V must reach the
     /// other app), so dismissal never waits for an animation.
     func dismissPalette(cancelPendingCopy: Bool = true) {
+        paletteSession += 1
         if cancelPendingCopy { model.cancelPendingClipboardAction() }
         panel?.orderOut(nil); panel?.alphaValue = 1
     }
-    func showLibrary() { dismissPalette(); if library == nil { library = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true) }; NSApp.activate(ignoringOtherApps: true); library?.makeKeyAndOrderFront(nil) }
+    /// Counts dismissals, so a click-away check scheduled before one is ignored afterwards.
+    private var paletteSession = 0
+    /// Clicking anywhere outside Winnel closes the palette, like Spotlight. Its own popover, sheets
+    /// and alerts take focus without closing it. The new key window settles only on the next turn,
+    /// and a dismissal in between (such as Copy closing the palette) makes the check stale.
+    func windowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === panel else { return }
+        let session = paletteSession
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.panel, session == self.paletteSession, panel.isVisible, !panel.isKeyWindow,
+                      panel.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+                // Focus on another Winnel window that isn't one of the main windows belongs to the palette.
+                if let key = NSApp.keyWindow, key !== self.library, key !== self.settings, key !== self.onboarding { return }
+                self.dismissPalette()
+            }
+        }
+    }
+    func showLibrary() { dismissPalette(); if library == nil { library = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true) }; present(library) }
     func showSettings(_ section: SettingsSection? = nil) {
         dismissPalette()
         if settings == nil { settings = makeSettingsWindow() }
         if let section, let tabs = settings?.contentViewController as? NSTabViewController, let index = SettingsSection.allCases.firstIndex(of: section) { tabs.selectedTabViewItemIndex = index }
-        NSApp.activate(ignoringOtherApps: true); settings?.makeKeyAndOrderFront(nil)
+        present(settings)
+    }
+    /// Winnel has no Dock icon, and macOS may decline to make it the active app (right after launch,
+    /// or after another app's prompt). The window is ordered to the front regardless, so it is
+    /// always visible; a click on it gives it focus.
+    private func present(_ window: NSWindow?) {
+        guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
+    /// Opening Winnel again, from Applications, Spotlight or Launchpad, brings back what needs the
+    /// user: storage recovery, unfinished setup, an open window, or else the palette.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if model.recoveryMessage != nil { showPalette() }
+        else if model.needsSetup { showOnboarding() }
+        else if let window = [library, settings].compactMap({ $0 }).first(where: { $0.isVisible || $0.isMiniaturized }) { present(window) }
+        else if model.libraryReady { showPalette() }
+        return false
     }
     /// Standard Mac settings: toolbar tabs from NSTabViewController, which works the same from
     /// macOS 14 on (SwiftUI's TabView only gets toolbar tabs inside a Settings scene).
@@ -327,9 +375,10 @@ final class PalettePanel: NSPanel {
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.toolbarStyle = .preference
         window.isReleasedWhenClosed = false; window.isRestorable = false; window.center()
+        window.collectionBehavior = [.moveToActiveSpace]
         return window
     }
-    func showOnboarding() { if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; NSApp.activate(ignoringOtherApps: true); onboarding?.makeKeyAndOrderFront(nil) }
+    func showOnboarding() { dismissPalette(); if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; present(onboarding) }
     private func makeWindow<V: View>(title: String, size: NSSize, view: V, bridgesToolbar: Bool = false) -> NSWindow {
         let mask: NSWindow.StyleMask = bridgesToolbar ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.titled, .closable, .resizable]
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: mask, backing: .buffered, defer: false)
@@ -345,6 +394,8 @@ final class PalettePanel: NSPanel {
         } else {
             window.contentView = NSHostingView(rootView: view)
         }
+        // Opened from the menu bar, a window comes to the Space the user is on.
+        window.collectionBehavior = [.moveToActiveSpace]
         window.isReleasedWhenClosed = false; window.isRestorable = false; window.center(); return window
     }
     func windowDidResize(_ notification: Notification) {

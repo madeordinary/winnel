@@ -51,6 +51,25 @@ final class AppModelTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(model.captureState, .disabled)
         await model.shutdown()
     }
+    /// The menu offers setup only once the library has loaded, until onboarding finishes, and
+    /// never over storage recovery (whose default state also reads as "not onboarded").
+    @MainActor func testSetupStaysReachableUntilOnboardingFinishes() async throws {
+        let model = AppModel(fixtureMode: true)
+        XCTAssertFalse(model.needsSetup)
+        await model.start()
+        XCTAssertTrue(model.needsSetup)
+        model.finishOnboarding(capture: false, directPaste: false, launchAtLogin: false, updates: false)
+        try await settle { model.state.settings.onboardingComplete }
+        XCTAssertFalse(model.needsSetup)
+        await model.shutdown()
+
+        let recovering = AppModel(fixtureMode: true, fixtureRecovery: true)
+        await recovering.start()
+        XCTAssertNotNil(recovering.recoveryMessage)
+        XCTAssertFalse(recovering.state.settings.onboardingComplete)
+        XCTAssertFalse(recovering.needsSetup)
+        await recovering.shutdown()
+    }
     @MainActor func testOnboardingOptInCapturesOnlyNewPracticeCopiesBeforeCompletion() async throws {
         let board = NSPasteboard(name: .init("org.madeordinary.winnel.onboarding-test." + UUID().uuidString))
         defer { board.releaseGlobally() }

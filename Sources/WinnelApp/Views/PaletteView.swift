@@ -253,6 +253,10 @@ struct PaletteView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
+            // A visible way out for pointer and VoiceOver users. Unlike Escape, it leaves a queue running.
+            footerButton(String(localized: "Close", bundle: L10n.bundle), key: "esc", accessibility: String(localized: "Close Winnel", bundle: L10n.bundle)) {
+                model.cancelPendingClipboardAction(); model.onDismissPalette?()
+            }
             Text(footerText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).help(footerText)
                 .accessibilityLabel(String(localized: "Status: \(footerText)", bundle: L10n.bundle))
             Spacer(minLength: 8)

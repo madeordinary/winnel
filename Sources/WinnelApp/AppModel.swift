@@ -36,6 +36,9 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     /// Settings and library edits (and their side effects such as login items) are refused
     /// until the library is validated, and while it cannot be read.
     var editsLocked: Bool { recoveryKind == .unreadable || !libraryReady }
+    /// Setup can be reopened from the menu until it finishes. Before the library loads, and during
+    /// recovery, the default state also reads as "not onboarded", so neither counts.
+    var needsSetup: Bool { libraryReady && recoveryMessage == nil && !state.settings.onboardingComplete }
     @Published var captureState: CaptureState = .disabled
     @Published private(set) var clipboardAccessStatus: ClipboardAccessStatus = .allowed
     @Published var usageBytes = 0
