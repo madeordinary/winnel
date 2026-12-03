@@ -366,12 +366,11 @@ final class PalettePanel: NSPanel {
         return false
     }
     private func handleReopen() {
+        // A sheet or dialog in progress in the palette comes first and stays in front.
+        if let panel, panel.isVisible, panel.attachedSheet != nil || NSApp.modalWindow != nil { showPalette(); return }
         if model.recoveryMessage != nil { showPalette() }
         else if model.needsSetup { showOnboarding() }
-        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) {
-            // A sheet in progress in the palette stays in front; otherwise the open window comes forward.
-            if let panel, panel.isVisible, panel.attachedSheet != nil { showPalette() } else { dismissPaletteUnlessBusy(); present(window) }
-        }
+        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) { dismissPaletteUnlessBusy(); present(window) }
         else { showPalette() }
     }
     private var reopenWhenReady = false
@@ -396,7 +395,7 @@ final class PalettePanel: NSPanel {
         window.collectionBehavior.insert(.moveToActiveSpace)
         return window
     }
-    func showOnboarding() { dismissPalette(); if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; present(onboarding) }
+    func showOnboarding() { dismissPaletteUnlessBusy(); if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; present(onboarding) }
     private func makeWindow<V: View>(title: String, size: NSSize, view: V, bridgesToolbar: Bool = false) -> NSWindow {
         let mask: NSWindow.StyleMask = bridgesToolbar ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.titled, .closable, .resizable]
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: mask, backing: .buffered, defer: false)
