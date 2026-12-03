@@ -63,6 +63,16 @@ final class AppModelTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(model.needsSetup)
         await model.shutdown()
 
+        // A readable library in recovery (storage full) with setup unfinished: only the recovery guard applies.
+        let full = AppModel(fixtureMode: true)
+        await full.start()
+        full.simulateFailure(VaultError.storageLimit)
+        XCTAssertNotNil(full.recoveryMessage)
+        XCTAssertTrue(full.libraryReady)
+        XCTAssertFalse(full.state.settings.onboardingComplete)
+        XCTAssertFalse(full.needsSetup)
+        await full.shutdown()
+
         let recovering = AppModel(fixtureMode: true, fixtureRecovery: true)
         await recovering.start()
         XCTAssertNotNil(recovering.recoveryMessage)

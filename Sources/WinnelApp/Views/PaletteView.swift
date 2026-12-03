@@ -21,6 +21,8 @@ struct PaletteView: View {
             Divider().opacity(0.7)
             if model.editsLocked && model.recoveryMessage != nil {
                 ScrollView { RecoveryView(model: model).frame(maxWidth: .infinity, alignment: .leading) }
+                Divider().opacity(0.7)
+                HStack { closeButton; Spacer() }.padding(.leading, 18).padding(.trailing, 12).frame(minHeight: 46)
             } else {
                 // A readable library in recovery (full, or cleanup unfinished) keeps its list so
                 // pins and recent items can still be removed to free space.
@@ -253,10 +255,7 @@ struct PaletteView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            // A visible way out for pointer and VoiceOver users. Unlike Escape, it leaves a queue running.
-            footerButton(String(localized: "Close", bundle: L10n.bundle), key: "esc", accessibility: String(localized: "Close Winnel", bundle: L10n.bundle)) {
-                model.cancelPendingClipboardAction(); model.onDismissPalette?()
-            }
+            closeButton
             Text(footerText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2).help(footerText)
                 .accessibilityLabel(String(localized: "Status: \(footerText)", bundle: L10n.bundle))
             Spacer(minLength: 8)
@@ -279,6 +278,13 @@ struct PaletteView: View {
         .padding(.leading, 18).padding(.trailing, 12).frame(minHeight: 46)
     }
 
+    /// A visible way out for pointer and VoiceOver users. Unlike Escape it leaves a queue running,
+    /// so it shows no Escape hint.
+    private var closeButton: some View {
+        Button { model.cancelPendingClipboardAction(); model.onDismissPalette?() } label: {
+            Text(String(localized: "Close", bundle: L10n.bundle)).font(.system(size: 12, weight: .medium)).padding(.horizontal, 2)
+        }.controlSize(.regular).accessibilityLabel(String(localized: "Close Winnel", bundle: L10n.bundle))
+    }
     private func footerButton(_ title: String, key: String, accessibility: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 6) {

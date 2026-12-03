@@ -31,7 +31,9 @@ final class PalettePanel: NSPanel {
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = makeMainMenu()
         model.onDismissPalette = { [weak self] in self?.dismissPalette(cancelPendingCopy: false) }
-        model.onDismissOnboarding = { [weak self] in self?.onboarding?.orderOut(nil); self?.showPalette() }
+        // The palette opens before setup hides, so Winnel is never left without a window (which could
+        // hand activation to another app and close the palette again).
+        model.onDismissOnboarding = { [weak self] in self?.showPalette(); self?.onboarding?.orderOut(nil) }
         model.onTestShortcuts = { [weak self] in self?.showPalette() }
         // @Published emits before the new value is stored; refresh on the next main-queue turn.
         model.$captureState.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
@@ -117,6 +119,8 @@ final class PalettePanel: NSPanel {
             await model.start()
             if model.recoveryMessage != nil { showPalette() }
             else if !model.state.settings.onboardingComplete { showOnboarding() }
+            else if reopenWhenReady { showPalette() }
+            reopenWhenReady = false
             configureShortcuts(); refreshMenu()
         }
     }
@@ -243,12 +247,12 @@ final class PalettePanel: NSPanel {
     @objc private func openSetup() { showOnboarding() }
     @objc private func openLibrary() { showLibrary() }
     @objc private func openSettings() { showSettings() }
-    @objc private func checkForUpdates() { model.checkForUpdates() }
+    @objc private func checkForUpdates() { dismissPalette(); model.checkForUpdates() }
     @objc private func toggleCapture() { if !model.state.settings.captureEnabled { model.enableCapture() } else if model.captureState == .active { model.pause(until: nil) } else { model.resumeCaptureFromUser() } }
     @objc private func quit() { NSApp.terminate(nil) }
     /// The Open shortcut closes a palette the user is looking at, like Spotlight.
     private func togglePalette() {
-        if let panel, panel.isVisible, panel.isKeyWindow, panel.attachedSheet == nil { dismissPalette() } else { showPalette() }
+        if let panel, panel.isVisible, panel.isOnActiveSpace, panel.isKeyWindow, panel.attachedSheet == nil { dismissPalette() } else { showPalette() }
     }
     func showPalette() {
         guard NSApp.modalWindow == nil else { return }
@@ -300,6 +304,7 @@ final class PalettePanel: NSPanel {
             panel.alphaValue = 1
             panel.makeKeyAndOrderFront(nil)
         }
+        watchForClickAway()
     }
     static let defaultPaletteSize = NSSize(width: 720, height: 480)
     static let minimumPaletteSize = NSSize(width: 420, height: 300)
@@ -309,27 +314,22 @@ final class PalettePanel: NSPanel {
     /// Focus must return to the destination at once (a fast Return then ⌘V must reach the
     /// other app), so dismissal never waits for an animation.
     func dismissPalette(cancelPendingCopy: Bool = true) {
-        paletteSession += 1
+        stopWatchingForClickAway()
         if cancelPendingCopy { model.cancelPendingClipboardAction() }
         panel?.orderOut(nil); panel?.alphaValue = 1
     }
-    /// Counts dismissals, so a click-away check scheduled before one is ignored afterwards.
-    private var paletteSession = 0
-    /// Clicking anywhere outside Winnel closes the palette, like Spotlight. Its own popover, sheets
-    /// and alerts take focus without closing it. The new key window settles only on the next turn,
-    /// and a dismissal in between (such as Copy closing the palette) makes the check stale.
-    func windowDidResignKey(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === panel else { return }
-        let session = paletteSession
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let panel = self.panel, session == self.paletteSession, panel.isVisible, !panel.isKeyWindow,
-                      panel.attachedSheet == nil, NSApp.modalWindow == nil else { return }
-                // Focus on another Winnel window that isn't one of the main windows belongs to the palette.
-                if let key = NSApp.keyWindow, key !== self.library, key !== self.settings, key !== self.onboarding { return }
-                self.dismissPalette()
-            }
+    /// While the palette is open, a click in another app closes it, like Spotlight. A global monitor
+    /// sees only events sent to other apps, so clicks in the palette, its popover, sheets, alerts and
+    /// menus, or any other Winnel window, never close it. Mouse events need no permission.
+    private var clickAwayMonitor: Any?
+    private func watchForClickAway() {
+        guard clickAwayMonitor == nil else { return }
+        clickAwayMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissPalette() }
         }
+    }
+    private func stopWatchingForClickAway() {
+        if let monitor = clickAwayMonitor { NSEvent.removeMonitor(monitor); clickAwayMonitor = nil }
     }
     func showLibrary() { dismissPalette(); if library == nil { library = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true) }; present(library) }
     func showSettings(_ section: SettingsSection? = nil) {
@@ -352,11 +352,13 @@ final class PalettePanel: NSPanel {
     /// user: storage recovery, unfinished setup, an open window, or else the palette.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if model.recoveryMessage != nil { showPalette() }
+        else if !model.libraryReady { reopenWhenReady = true } // Startup applies it once the library loads.
         else if model.needsSetup { showOnboarding() }
-        else if let window = [library, settings].compactMap({ $0 }).first(where: { $0.isVisible || $0.isMiniaturized }) { present(window) }
-        else if model.libraryReady { showPalette() }
+        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) { present(window) }
+        else { showPalette() }
         return false
     }
+    private var reopenWhenReady = false
     /// Standard Mac settings: toolbar tabs from NSTabViewController, which works the same from
     /// macOS 14 on (SwiftUI's TabView only gets toolbar tabs inside a Settings scene).
     private func makeSettingsWindow() -> NSWindow {
@@ -375,7 +377,7 @@ final class PalettePanel: NSPanel {
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.toolbarStyle = .preference
         window.isReleasedWhenClosed = false; window.isRestorable = false; window.center()
-        window.collectionBehavior = [.moveToActiveSpace]
+        window.collectionBehavior.insert(.moveToActiveSpace)
         return window
     }
     func showOnboarding() { dismissPalette(); if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; present(onboarding) }
@@ -395,7 +397,7 @@ final class PalettePanel: NSPanel {
             window.contentView = NSHostingView(rootView: view)
         }
         // Opened from the menu bar, a window comes to the Space the user is on.
-        window.collectionBehavior = [.moveToActiveSpace]
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.isReleasedWhenClosed = false; window.isRestorable = false; window.center(); return window
     }
     func windowDidResize(_ notification: Notification) {
@@ -410,8 +412,23 @@ final class PalettePanel: NSPanel {
         origins[id] = NSStringFromPoint(window.frame.origin)
         UserDefaults.standard.set(origins, forKey: "paletteOrigins")
     }
-    func windowWillClose(_ notification: Notification) { if let window = notification.object as? NSWindow, window === panel { model.cancelPendingClipboardAction() } }
+    func windowWillClose(_ notification: Notification) { if let window = notification.object as? NSWindow, window === panel { stopWatchingForClickAway(); model.cancelPendingClipboardAction() } }
     private func setupLifecycle() {
+        // Clicking into Saved Stacks, Settings or setup, or one of their sheets, closes the floating palette.
+        observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+            // Delivered on the main queue; the window is only read there.
+            nonisolated(unsafe) let object = note.object
+            MainActor.assumeIsolated {
+                guard let self, self.panel?.isVisible == true, let window = object as? NSWindow else { return }
+                let root = window.sheetParent ?? window
+                if root === self.library || root === self.settings || root === self.onboarding { self.dismissPalette() }
+            }
+        })
+        // Switching to another app, for example with Command-Tab, closes the palette too.
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let other = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            MainActor.assumeIsolated { if other, self?.panel?.isVisible == true { self?.dismissPalette() } }
+        })
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.refreshMenu() } })
         }
