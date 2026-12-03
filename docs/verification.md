@@ -290,6 +290,16 @@ Recorded 2026-12-02 on macOS 27.0.1 (Apple silicon) with Xcode 27.0. Two indepen
 - **Renders:** `scripts/diagnostics.sh` renders the redesigned palette, Library, Settings tabs, first-run steps and recovery states in light and dark. Offscreen renders show an inactive window, so selection and default buttons appear grey, and they cannot show the panel's glass, the bridged toolbar or Settings' toolbar tabs.
 - **Not established:** native keyboard and VoiceOver use of the new surfaces, glass and focus behavior of the nonactivating panel on macOS 26–27 and its fallback on 14–25, the Copied pop-up and menu, and an end-to-end Sparkle update between two signed releases.
 
+## Signed release 0.1.0
+
+Recorded 2026-12-02 on macOS 27.0.1 (Apple silicon) with Xcode 27.0, from a clean tree at source `5f9eac60e24d7383b058777f8104567c230f08a3`, using `scripts/release.sh`.
+
+- **Signing and notarization:** Sparkle's helpers, the framework and the app were signed inside-out with the Made Ordinary LLC Developer ID and the hardened runtime. Apple accepted the notarization submission; the ticket was stapled and validated, and Gatekeeper reported `source=Notarized Developer ID`.
+- **Update feed:** `make-appcast.py` confirmed that the Keychain update key, the app's `SUPublicEDKey` and `scripts/sparkle-public-key.txt` match, then signed and verified the archive and the feed with Sparkle's EdDSA tools.
+- **Published** as the latest GitHub release `v0.1.0` (not a pre-release) with `Winnel-0.1.0.zip`, `SHA256SUMS` and `appcast.xml`. ZIP SHA-256: `d95ee21a47559fe9830bb232312a236be238eb8cab279770528809c4e71ef39c`.
+- **Download check:** the three published files were downloaded and matched the local files byte for byte, and the checksum passed. The downloaded app, extracted and given a quarantine attribute, was accepted by Gatekeeper as a notarized Developer ID app and its stapled ticket validated. The feed URL redirects through `github.com/…/releases/download/v0.1.0/appcast.xml` to `release-assets.githubusercontent.com`, as [network and privacy](network-and-privacy.md) describes.
+- **Not established:** installation on a clean Mac or on macOS 14–26, and an end-to-end Sparkle update, which needs a second signed release.
+
 ## Remaining verification
 
 Use synthetic fixtures and record source revision, OS/toolchain/device, exact steps, expected versus actual output and failures. Avoid extrapolating historical observations to later binaries.
@@ -301,6 +311,6 @@ Use synthetic fixtures and record source revision, OS/toolchain/device, exact st
 - Queue: shortcut configuration/conflicts, mode changes, Escape and real lifecycle cancellation, and the menu-bar queue indicator.
 - Recovery: actual Keychain denial/lock, corruption, disk-full and revoked permission causes.
 - Accessibility/appearance: all keyboard and VoiceOver flows, sizing, light/dark, scaling, contrast and reduced motion.
-- Performance/release: cold launch/palette/reference M1/macOS 14/external display, two-week beta, naming checks, signing/notarization and binary release.
+- Performance/release: cold launch/palette/reference M1/macOS 14/external display, two-week beta, naming checks, a clean-Mac install of the signed release and an end-to-end Sparkle update between two signed releases.
 
 See [compatibility](compatibility.md), [requirements](requirement-evidence.md) and [release checklist](release.md) for acceptance bounds.
