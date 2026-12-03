@@ -8,8 +8,11 @@ import Sparkle
 /// when the user asks to check or has opted in to automatic checks. Sparkle downloads and
 /// installs only after the user confirms in its dialog; automatic downloads and system
 /// profiling stay off. The feed and every update must carry Winnel's EdDSA signature.
-@MainActor final class Updater: NSObject, SPUUpdaterDelegate {
+@MainActor final class Updater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
     private var controller: SPUStandardUpdaterController?
+    /// Runs just before Sparkle shows an update or an alert, so the floating palette can close first,
+    /// including for scheduled checks that don't start from Winnel's menu.
+    var onWillShowWindow: (() -> Void)?
     private var automaticChecks = false
     let isAvailable: Bool
 
@@ -35,12 +38,18 @@ import Sparkle
 
     private func startedController() -> SPUStandardUpdaterController {
         if let controller { return controller }
-        let created = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
+        let created = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
         // Reconcile Sparkle's persisted preferences before its scheduler starts.
         configure(created.updater)
         created.startUpdater()
         controller = created
         return created
+    }
+
+    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) { willShowWindow() }
+    nonisolated func standardUserDriverWillShowModalAlert() { willShowWindow() }
+    private nonisolated func willShowWindow() {
+        DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.onWillShowWindow?() } }
     }
 
     private func configure(_ updater: SPUUpdater) {

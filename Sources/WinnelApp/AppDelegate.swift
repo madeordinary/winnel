@@ -62,8 +62,8 @@ final class PalettePanel: NSPanel {
             Task { @MainActor [weak self] in
                 await Task.yield()
                 guard let self, self.model.recoveryMessage != nil else { return }
-                self.onboarding?.orderOut(nil)
                 self.showPalette()
+                self.onboarding?.orderOut(nil)
             }
         }.store(in: &subscriptions)
         model.onShowLibrary = { [weak self] in self?.showLibrary() }
@@ -89,6 +89,7 @@ final class PalettePanel: NSPanel {
         }
         model.onUpdatePreference = { [weak self] in self?.updater.apply(automaticChecks: $0) }
         model.onCheckForUpdates = { [weak self] in self?.updater.checkNow() }
+        updater.onWillShowWindow = { [weak self] in self?.dismissPalette() }
         model.onFeedback = { [weak self] in self?.feedback.show($0) }
         setupLifecycle()
         observers.append(DistributedNotificationCenter.default.addObserver(forName: .init(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
@@ -119,7 +120,7 @@ final class PalettePanel: NSPanel {
             await model.start()
             if model.recoveryMessage != nil { showPalette() }
             else if !model.state.settings.onboardingComplete { showOnboarding() }
-            else if reopenWhenReady { showPalette() }
+            else if reopenWhenReady { handleReopen() }
             reopenWhenReady = false
             configureShortcuts(); refreshMenu()
         }
@@ -325,8 +326,14 @@ final class PalettePanel: NSPanel {
     private func watchForClickAway() {
         guard clickAwayMonitor == nil else { return }
         clickAwayMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismissPalette() }
+            MainActor.assumeIsolated { self?.dismissPaletteUnlessBusy() }
         }
+    }
+    /// A sheet or alert in progress (naming a stack, an export, a confirmation) keeps the palette
+    /// open, as with Escape; the next outside click after it closes dismisses the palette.
+    private func dismissPaletteUnlessBusy() {
+        guard let panel, panel.isVisible, panel.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+        dismissPalette()
     }
     private func stopWatchingForClickAway() {
         if let monitor = clickAwayMonitor { NSEvent.removeMonitor(monitor); clickAwayMonitor = nil }
@@ -344,19 +351,22 @@ final class PalettePanel: NSPanel {
     private func present(_ window: NSWindow?) {
         guard let window else { return }
         if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
     }
     /// Opening Winnel again, from Applications, Spotlight or Launchpad, brings back what needs the
     /// user: storage recovery, unfinished setup, an open window, or else the palette.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if model.recoveryMessage != nil { showPalette() }
-        else if !model.libraryReady { reopenWhenReady = true } // Startup applies it once the library loads.
-        else if model.needsSetup { showOnboarding() }
-        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) { present(window) }
-        else { showPalette() }
+        if model.recoveryMessage == nil, !model.libraryReady { reopenWhenReady = true } // Startup applies it once the library loads.
+        else { handleReopen() }
         return false
+    }
+    private func handleReopen() {
+        if model.recoveryMessage != nil { showPalette() }
+        else if model.needsSetup { showOnboarding() }
+        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) { dismissPalette(); present(window) }
+        else { showPalette() }
     }
     private var reopenWhenReady = false
     /// Standard Mac settings: toolbar tabs from NSTabViewController, which works the same from
@@ -419,15 +429,10 @@ final class PalettePanel: NSPanel {
             // Delivered on the main queue; the window is only read there.
             nonisolated(unsafe) let object = note.object
             MainActor.assumeIsolated {
-                guard let self, self.panel?.isVisible == true, let window = object as? NSWindow else { return }
+                guard let self, let window = object as? NSWindow else { return }
                 let root = window.sheetParent ?? window
-                if root === self.library || root === self.settings || root === self.onboarding { self.dismissPalette() }
+                if root === self.library || root === self.settings || root === self.onboarding { self.dismissPaletteUnlessBusy() }
             }
-        })
-        // Switching to another app, for example with Command-Tab, closes the palette too.
-        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let other = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier != ProcessInfo.processInfo.processIdentifier
-            MainActor.assumeIsolated { if other, self?.panel?.isVisible == true { self?.dismissPalette() } }
         })
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.refreshMenu() } })
