@@ -22,7 +22,7 @@ Winnel never changes how ⌘V works. A short "Copied" pop-up under the menu bar 
 
 ## Download
 
-Download the latest **Winnel-x.y.z.zip** from [Releases](https://github.com/madeordinary/winnel/releases/latest), unzip it and move Winnel to Applications. It is signed with Made Ordinary's Developer ID and notarized by Apple. It needs an Apple silicon Mac; the deployment target is macOS 14, and so far it has been run on macOS 27 only.
+Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/madeordinary/winnel/releases/latest), open it and drag Winnel into Applications. It is signed with Made Ordinary's Developer ID and notarized by Apple. It needs an Apple silicon Mac; the deployment target is macOS 14, and so far it has been run on macOS 27 only.
 
 **Updates** use [Sparkle](https://sparkle-project.org). Choose Check for Updates… in the menu bar, or turn on automatic checks in Settings › General. Updates are signed twice (Winnel's update key and Apple's notarization), and nothing is downloaded or installed until you confirm.
 

@@ -28,14 +28,16 @@ From a clean working tree, the script:
 
 1. builds an optimized app and copies it to `build/release/v<version>`;
 2. signs Sparkle's helpers, the framework and the app inside-out with the Developer ID identity and the hardened runtime;
-3. submits a ZIP for notarization with an App Store Connect API key passed by path, waits for the result, staples the ticket and checks Gatekeeper;
-4. creates `Winnel-<version>.zip` and `SHA256SUMS`;
-5. runs `scripts/make-appcast.py`, which checks that the Keychain update key matches the app's `SUPublicEDKey`, signs the archive and the feed with Sparkle's EdDSA tools, and verifies both.
+3. submits a ZIP of the app for notarization with an App Store Connect API key passed by path, waits for the result, staples the ticket and checks Gatekeeper;
+4. runs `scripts/release-dmg.sh`, which lays out `Winnel-<version>.dmg` (the stapled app, an Applications link and a Read Me over a background from `scripts/make-dmg-background.swift`, arranged by `scripts/make-dmg.sh`), signs the image, notarizes and staples it, checks that the app inside is byte-identical and accepted, and writes `SHA256SUMS`;
+5. runs `scripts/make-appcast.py`, which checks that the Keychain update key matches the app's `SUPublicEDKey`, signs the disk image and the feed with Sparkle's EdDSA tools, and verifies both.
 
-The script does not publish anything. Publishing attaches `Winnel-<version>.zip`, `SHA256SUMS` and `appcast.xml` to a GitHub release tagged `v<version>`; Sparkle's feed URL resolves to the latest release's `appcast.xml`.
+The disk image is both the download and Sparkle's update archive. Laying out its window drives Finder, so it needs a logged-in session, and macOS asks once whether the terminal may control Finder. Sparkle's `sign_update` also asks once for access to the update key in the Keychain; left unanswered, it fails. `release-dmg.sh <release folder>` can be run alone to repackage an app that is already stapled.
+
+The script does not publish anything. Publishing attaches `Winnel-<version>.dmg`, `SHA256SUMS` and `appcast.xml` to a GitHub release tagged `v<version>`. Sparkle's feed URL resolves to the latest release's `appcast.xml`, so the release must be the latest one, not a draft or pre-release.
 
 ## Gates that stay open
 
 - Native acceptance (keyboard, VoiceOver, real clipboard consent, lock/sleep, supported-app paste) and reference-device performance; see [verification](verification.md).
-- A clean-Mac install of the downloaded, stapled archive, and an end-to-end Sparkle update between two signed releases.
+- A clean-Mac install of the downloaded, stapled disk image, and an end-to-end Sparkle update between two signed releases.
 - The two-week beta and naming checks described in the PRD.

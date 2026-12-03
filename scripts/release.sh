@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build a Winnel release: Developer ID signature with the hardened runtime, notarization with the
-# App Store Connect API key (passed by path only), stapling, a ZIP archive and the signed Sparkle
-# feed. Publishing to GitHub is a separate, explicit step.
+# App Store Connect API key (passed by path only) and stapling, then release-dmg.sh makes the signed,
+# notarized disk image and the signed Sparkle feed. Publishing to GitHub is a separate, explicit step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/version.env
@@ -42,8 +42,4 @@ xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 /usr/sbin/spctl --assess --type execute --verbose=2 "$app"
 
-archive="$out/Winnel-$WINNEL_VERSION.zip"
-/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
-(cd "$out" && /usr/bin/shasum -a 256 "Winnel-$WINNEL_VERSION.zip" > SHA256SUMS)
-python3 -I scripts/make-appcast.py "$out"
-printf 'Release candidate ready in %s (not published).\n' "$out"
+bash scripts/release-dmg.sh "$out"

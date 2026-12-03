@@ -1,4 +1,4 @@
-"""Create and verify Winnel's signed Sparkle feed for a notarized, stapled release archive."""
+"""Create and verify Winnel's signed Sparkle feed for the notarized, stapled release disk image."""
 import os
 import plistlib
 import subprocess
@@ -13,7 +13,7 @@ def main():
     release = Path(sys.argv[1]).resolve()
     info = plistlib.loads((release / "Winnel.app" / "Contents" / "Info.plist").read_bytes())
     version, build = info["CFBundleShortVersionString"], info["CFBundleVersion"]
-    archive = release / f"Winnel-{version}.zip"
+    archive = release / f"Winnel-{version}.dmg"
     matches = sorted((root / ".build" / "artifacts").glob("*/Sparkle/bin"))
     if len(matches) != 1:
         raise SystemExit("Expected one resolved Sparkle artifact under .build/artifacts.")
@@ -24,6 +24,7 @@ def main():
     if not (public_key == info["SUPublicEDKey"] == reviewed_key):
         raise SystemExit("The Keychain update key, the app's SUPublicEDKey and scripts/sparkle-public-key.txt must all match.")
     subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, check=True)
+    subprocess.run(["xcrun", "stapler", "validate", archive], check=True)
     signer = [tools / "sign_update", *account]
     signature = subprocess.check_output([*signer, "-p", archive], text=True).strip()
     subprocess.run([*signer, "--verify", archive, signature], check=True)
@@ -39,7 +40,7 @@ def main():
     ET.SubElement(item, f"{{{ns}}}shortVersionString").text = version
     ET.SubElement(item, f"{{{ns}}}minimumSystemVersion").text = info["LSMinimumSystemVersion"]
     ET.SubElement(item, "enclosure", {
-        "url": f"https://github.com/madeordinary/winnel/releases/download/v{version}/Winnel-{version}.zip",
+        "url": f"https://github.com/madeordinary/winnel/releases/download/v{version}/Winnel-{version}.dmg",
         "length": str(archive.stat().st_size), "type": "application/octet-stream",
         f"{{{ns}}}edSignature": signature,
     })
