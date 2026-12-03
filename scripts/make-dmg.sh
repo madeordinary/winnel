@@ -3,7 +3,7 @@
 # a window with the real icons over a background showing where to drag and how to open Winnel.
 # Finder saves the layout, so this needs a logged-in session, and macOS asks once per host app
 # for permission to control Finder. Building the image happens only here, so replacing hdiutil
-# with `diskutil image` later starts in this file (release.sh only verifies the result).
+# with `diskutil image` later starts in this file (release-dmg.sh only verifies the result).
 set -euo pipefail
 usage="usage: make-dmg.sh <stage folder> <volume name> <output.dmg>"
 stage="${1:?$usage}"; volume="${2:?$usage}"; output="${3:?$usage}"

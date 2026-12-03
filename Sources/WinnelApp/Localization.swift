@@ -1,15 +1,22 @@
 import Foundation
 
-/// Packaged apps use only their sealed Resources directory. SwiftPM's generated accessor
-/// may fall back to an absolute build path; use it only for tests and command-line builds.
+/// Packaged apps use only their sealed Resources directory. Tests and command-line builds find the
+/// resource bundle SwiftPM places beside the built products. SwiftPM's generated `Bundle.module` is
+/// never referenced: it falls back to an absolute build path, which would be compiled into the binary.
 enum L10n {
+    private final class BundleFinder {}
+    private static let resourceBundleName = "Winnel_WinnelApp.bundle"
     static func itemCount(_ count: Int) -> String { String(localized: "\(count) items", bundle: bundle) }
     static let bundle: Bundle = {
         if Bundle.main.bundleURL.pathExtension == "app" {
-            if let url = Bundle.main.resourceURL?.appendingPathComponent("Winnel_WinnelApp.bundle"), let bundle = Bundle(url: url) { return bundle }
+            if let url = Bundle.main.resourceURL?.appendingPathComponent(resourceBundleName), let bundle = Bundle(url: url) { return bundle }
             return Bundle.main // English source literals remain usable if packaging is damaged.
         }
-        return .module
+        let code = Bundle(for: BundleFinder.self).bundleURL
+        for directory in [Bundle.main.bundleURL, code, code.deletingLastPathComponent()] {
+            if let bundle = Bundle(url: directory.appendingPathComponent(resourceBundleName)) { return bundle }
+        }
+        return Bundle.main
     }()
     static func verifyPackagedResources() -> Bool {
         guard let resources = Bundle.main.resourceURL,

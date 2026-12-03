@@ -11,9 +11,12 @@ configuration="${CONFIGURATION:-debug}"
 source scripts/version.env
 # The reviewed EdDSA public key; its private half stays in the release operator's Keychain.
 sparkle_public_key="$(tr -d '[:space:]' < scripts/sparkle-public-key.txt)"
-xcrun swift build --build-system native --sdk "$winnel_sdk_path" --disable-sandbox -c "$configuration" --product Winnel
-xcrun swift build --build-system native --sdk "$winnel_sdk_path" --disable-sandbox -c "$configuration" --product WinnelFixture
-bin_path=$(xcrun swift build --build-system native --sdk "$winnel_sdk_path" --disable-sandbox -c "$configuration" --show-bin-path)
+# Release binaries carry no debug info: its symbol map would record absolute source and build paths.
+build_flags=(--build-system native --sdk "$winnel_sdk_path" --disable-sandbox -c "$configuration")
+if [ "$configuration" = release ]; then build_flags+=(-debug-info-format none); fi
+xcrun swift build "${build_flags[@]}" --product Winnel
+xcrun swift build "${build_flags[@]}" --product WinnelFixture
+bin_path=$(xcrun swift build "${build_flags[@]}" --show-bin-path)
 mkdir -p build
 xcrun swift scripts/make-icon.swift "$PWD/build/Winnel.iconset"
 /usr/bin/iconutil -c icns "$PWD/build/Winnel.iconset" -o "$PWD/build/Winnel.icns"

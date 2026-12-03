@@ -26,13 +26,12 @@ The signing identity and the App Store Connect API key are the operator's and ar
 
 From a clean working tree, the script:
 
-1. builds an optimized app and copies it to `build/release/v<version>`;
+1. builds an optimized app, copies it to `build/release/v<version>` and refuses to continue if any file in it records a local path (release builds carry no debug info, and resources are found without SwiftPM's generated accessor, which embeds the build path);
 2. signs Sparkle's helpers, the framework and the app inside-out with the Developer ID identity and the hardened runtime;
 3. submits a ZIP of the app for notarization with an App Store Connect API key passed by path, waits for the result, staples the ticket and checks Gatekeeper;
-4. runs `scripts/release-dmg.sh`, which lays out `Winnel-<version>.dmg` (the stapled app, an Applications link and a Read Me over a background from `scripts/make-dmg-background.swift`, arranged by `scripts/make-dmg.sh`), signs the image, notarizes and staples it, checks that the app inside is byte-identical and accepted, and writes `SHA256SUMS`;
-5. runs `scripts/make-appcast.py`, which checks that the Keychain update key matches the app's `SUPublicEDKey`, signs the disk image and the feed with Sparkle's EdDSA tools, and verifies both.
+4. runs `scripts/release-dmg.sh`, which checks the app's identity, version, update key and signing team, lays out `Winnel-<version>.dmg` (the stapled app, an Applications link and a Read Me over a background from `scripts/make-dmg-background.swift`, arranged by `scripts/make-dmg.sh`), signs the image, notarizes and staples it, checks that the app inside is byte-identical and accepted, writes `SHA256SUMS`, and then runs `scripts/make-appcast.py`, which checks that the Keychain update key matches the app's `SUPublicEDKey`, signs the disk image and the feed with Sparkle's EdDSA tools, and verifies both.
 
-The disk image is both the download and Sparkle's update archive. Laying out its window drives Finder, so it needs a logged-in session, and macOS asks once whether the terminal may control Finder. Sparkle's `sign_update` also asks once for access to the update key in the Keychain; left unanswered, it fails. `release-dmg.sh <release folder>` can be run alone to repackage an app that is already stapled.
+The disk image is both the download and Sparkle's update archive. Laying out its window drives Finder, so it needs a logged-in session, and macOS asks once whether the terminal may control Finder. Sparkle's `sign_update` also asks once for access to the update key in the Keychain; left unanswered, it fails. `release-dmg.sh <release folder>` can be run alone, including the feed step, to repackage an app that is already stapled; it needs this checkout's Sparkle tools (run `scripts/build.sh` once) and replaces the folder's outputs only after every check passes. One release operation per version runs at a time.
 
 The script does not publish anything. Publishing attaches `Winnel-<version>.dmg`, `SHA256SUMS` and `appcast.xml` to a GitHub release tagged `v<version>`. Sparkle's feed URL resolves to the latest release's `appcast.xml`, so the release must be the latest one, not a draft or pre-release.
 

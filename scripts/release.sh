@@ -17,12 +17,18 @@ fail() { echo "$*" >&2; exit 1; }
 [ -f "$key_path" ] || fail "Notary API key not found at $key_path."
 tag="v$WINNEL_VERSION"
 out="$PWD/build/release/$tag"
+mkdir -p build/release
+lock="$PWD/build/release/.$tag.lock"
+mkdir "$lock" 2>/dev/null || fail "Another release operation holds $lock."
+trap 'rmdir "$lock"' EXIT
+export WINNEL_RELEASE_LOCK="$lock"
 rm -rf "$out"; mkdir -p "$out"
 git rev-parse HEAD > "$out/source-revision.txt"
 
 CONFIGURATION=release bash scripts/build.sh
 app="$out/Winnel.app"
 /usr/bin/ditto build/Winnel.app "$app"
+if LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$app" >&2; then fail "Files in $app record a local path."; fi
 framework="$app/Contents/Frameworks/Sparkle.framework"
 sign() { /usr/bin/codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
 # Inside-out: Sparkle's helpers, the framework, then the app.
