@@ -6,7 +6,7 @@
 set -euo pipefail
 fail() { echo "$*" >&2; exit 1; }
 # Resolve operator paths before changing to the repository root.
-out="$(cd "${1:?usage: release-dmg.sh <release folder>}" && pwd)"
+out="$(cd "${1:?usage: release-dmg.sh <release folder>}" && pwd -P)"
 key_path="${WINNEL_NOTARY_KEY:?Set WINNEL_NOTARY_KEY to the App Store Connect API key path}"
 [ -f "$key_path" ] || fail "Notary API key not found at $key_path."
 key_path="$(cd "$(dirname "$key_path")" && pwd)/$(basename "$key_path")"
@@ -22,9 +22,9 @@ plist="$app/Contents/Info.plist"
 image_id="org.madeordinary.winnel.diskimage"
 name="Winnel-$WINNEL_VERSION.dmg"
 
-# One release operation per version at a time; release.sh holds the lock while it runs this.
-mkdir -p build/release
-lock="$PWD/build/release/.v$WINNEL_VERSION.lock"
+# One release operation per output folder at a time, whichever checkout runs it; release.sh holds
+# the same lock while it runs this.
+lock="$out.lock"
 owns_lock=""
 if [ "${WINNEL_RELEASE_LOCK:-}" != "$lock" ]; then
   mkdir "$lock" 2>/dev/null || fail "Another release operation holds $lock."
@@ -44,7 +44,7 @@ cleanup() {
   if [ -n "$mount" ] && ! detach "$mount"; then
     echo "Couldn't eject $mount; leaving $scratch in place." >&2
   elif [ -n "$scratch" ]; then
-    rm -rf "$scratch"
+    rm -rf "$scratch" || echo "Couldn't remove $scratch." >&2
   fi
   if [ -n "$owns_lock" ]; then rmdir "$lock"; fi
 }
@@ -60,12 +60,14 @@ trap cleanup EXIT
 sparkle_tools=(.build/artifacts/*/Sparkle/bin)
 [ "${#sparkle_tools[@]}" = 1 ] && [ -x "${sparkle_tools[0]}/sign_update" ] && [ -x "${sparkle_tools[0]}/generate_keys" ] \
   || fail "Sparkle's tools are missing; run scripts/build.sh in this checkout first."
-if LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$app" >&2; then fail "Files in $app record a local path."; fi
+# grep exits 1 only when it read everything and found nothing; a match or a read error stops here.
+scan=0; LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$app" >&2 || scan=$?
+[ "$scan" = 1 ] || fail "Files in $app record a local path, or could not be read."
 # Only the stapled, Gatekeeper-accepted release app goes into the image.
 xcrun stapler validate "$app"
 /usr/sbin/spctl --assess --type execute --verbose=2 "$app"
 team() { /usr/bin/codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p'; }
-cdhash() { /usr/bin/codesign -dv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+cdhash() { /usr/bin/codesign --display --verbose=4 "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 
 scratch="$(mktemp -d "$out/.dmg.XXXXXX")"
 stage="$scratch/stage"
@@ -96,7 +98,10 @@ bash scripts/make-dmg.sh "$stage" Winnel "$dmg"
 xcrun notarytool submit "$dmg" --key "$key_path" --key-id "$key_id" --issuer "$issuer" \
   --wait --output-format json > "$scratch/notary-submission.json"
 status="$(/usr/bin/plutil -extract status raw "$scratch/notary-submission.json")"
-[ "$status" = "Accepted" ] || fail "Notarization finished with status $status; see $scratch/notary-submission.json."
+if [ "$status" != "Accepted" ]; then
+  cp "$scratch/notary-submission.json" "$out/dmg-notary-submission.json"
+  fail "Notarization finished with status $status; see $out/dmg-notary-submission.json."
+fi
 xcrun stapler staple "$dmg"
 xcrun stapler validate "$dmg"
 /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
@@ -104,8 +109,10 @@ xcrun stapler validate "$dmg"
 hdiutil verify -quiet "$dmg"
 hdiutil attach -nobrowse -readonly -mountpoint "$scratch/mount" "$dmg" >/dev/null
 mount="$scratch/mount"
-# Same code directory hash and a strict deep check: the image holds exactly the stapled app.
-[ "$(cdhash "$mount/Winnel.app")" = "$(cdhash "$app")" ] || fail "The app in the disk image differs from $app."
+# The same nonempty code directory hash and a strict deep check: the image holds the stapled
+# app's signed code.
+image_hash="$(cdhash "$mount/Winnel.app")"; app_hash="$(cdhash "$app")"
+[ -n "$image_hash" ] && [ "$image_hash" = "$app_hash" ] || fail "The app in the disk image differs from $app."
 /usr/bin/codesign --verify --deep --strict "$mount/Winnel.app"
 test -s "$mount/.DS_Store" && test -s "$mount/.background/background.tiff" || fail "Incomplete disk image layout."
 xcrun stapler validate "$mount/Winnel.app"
@@ -113,12 +120,14 @@ xcrun stapler validate "$mount/Winnel.app"
 detach "$mount"
 mount=""
 
-# Replace the outputs only now; a failed run leaves the previous ones in place. The feed is
-# replaced atomically, and a superseded ZIP is removed once the feed names the disk image.
+# Make and verify the checksum and the signed feed beside the image, then replace the previous
+# outputs together; a failed run, such as a declined Keychain prompt, leaves them untouched.
+final="$scratch/final"
+mkdir "$final"
+mv "$dmg" "$final/$name"
+(cd "$final" && /usr/bin/shasum -a 256 "$name" > SHA256SUMS)
+python3 -I scripts/make-appcast.py "$out" "$final"
+rm -f "$out"/Winnel-*.zip "$out"/Winnel-*.dmg
 mv "$scratch/notary-submission.json" "$out/dmg-notary-submission.json"
-mv "$dmg" "$out/$name"
-(cd "$out" && /usr/bin/shasum -a 256 "$name" > "$scratch/SHA256SUMS")
-mv "$scratch/SHA256SUMS" "$out/SHA256SUMS"
-python3 -I scripts/make-appcast.py "$out"
-rm -f "$out"/Winnel-*.zip
+mv "$final/$name" "$final/SHA256SUMS" "$final/appcast.xml" "$out/"
 printf 'Release candidate ready in %s (not published).\n' "$out"

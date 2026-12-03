@@ -1,4 +1,8 @@
-"""Create and verify Winnel's signed Sparkle feed for the notarized, stapled release disk image."""
+"""Create and verify Winnel's signed Sparkle feed for the notarized, stapled release disk image.
+
+Usage: make-appcast.py <release folder> [<outputs folder>]. The app is read from the release folder;
+the disk image and SHA256SUMS are read from, and appcast.xml written to, the outputs folder
+(default: the release folder)."""
 import os
 import plistlib
 import subprocess
@@ -11,9 +15,10 @@ from pathlib import Path
 def main():
     root = Path(__file__).resolve().parents[1]
     release = Path(sys.argv[1]).resolve()
+    outputs = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else release
     info = plistlib.loads((release / "Winnel.app" / "Contents" / "Info.plist").read_bytes())
     version, build = info["CFBundleShortVersionString"], info["CFBundleVersion"]
-    archive = release / f"Winnel-{version}.dmg"
+    archive = outputs / f"Winnel-{version}.dmg"
     matches = sorted((root / ".build" / "artifacts").glob("*/Sparkle/bin"))
     if len(matches) != 1:
         raise SystemExit("Expected one resolved Sparkle artifact under .build/artifacts.")
@@ -23,7 +28,7 @@ def main():
     public_key = subprocess.check_output([tools / "generate_keys", *account, "-p"], text=True).strip()
     if not (public_key == info["SUPublicEDKey"] == reviewed_key):
         raise SystemExit("The Keychain update key, the app's SUPublicEDKey and scripts/sparkle-public-key.txt must all match.")
-    subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, check=True)
+    subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=outputs, check=True)
     subprocess.run(["xcrun", "stapler", "validate", archive], check=True)
     signer = [tools / "sign_update", *account]
     signature = subprocess.check_output([*signer, "-p", archive], text=True).strip()
@@ -44,14 +49,14 @@ def main():
         "length": str(archive.stat().st_size), "type": "application/octet-stream",
         f"{{{ns}}}edSignature": signature,
     })
-    with tempfile.TemporaryDirectory(dir=release) as scratch:
+    with tempfile.TemporaryDirectory(dir=outputs) as scratch:
         feed = Path(scratch) / "appcast.xml"
         ET.indent(rss)
         ET.ElementTree(rss).write(feed, encoding="utf-8", xml_declaration=True)
         # SURequireSignedFeed: the feed itself carries an EdDSA signature too.
         subprocess.run([*signer, feed], check=True)
         subprocess.run([*signer, "--verify", feed], check=True)
-        os.replace(feed, release / "appcast.xml")
+        os.replace(feed, outputs / "appcast.xml")
 
 
 if __name__ == "__main__":

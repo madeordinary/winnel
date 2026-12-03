@@ -14,7 +14,11 @@ if [ -e "/Volumes/$volume" ]; then echo "Eject the disk named \"$volume\" first;
 work="$(mktemp -d /tmp/winnel-dmg.XXXXXX)"
 mountpoint=""
 cleanup() {
-    if [ -n "$mountpoint" ] && [ -d "$mountpoint" ]; then hdiutil detach -quiet "$mountpoint" 2>/dev/null || hdiutil detach -quiet -force "$mountpoint" 2>/dev/null || true; fi
+    if [ -n "$mountpoint" ] && [ -d "$mountpoint" ] \
+        && ! { hdiutil detach -quiet "$mountpoint" 2>/dev/null || hdiutil detach -quiet -force "$mountpoint" 2>/dev/null; }; then
+        echo "Couldn't eject $mountpoint; its image stays at $work/layout.dmg." >&2
+        return
+    fi
     rm -rf "$work"
 }
 trap cleanup EXIT

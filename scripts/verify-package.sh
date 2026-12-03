@@ -22,7 +22,9 @@ for key in SURequireSignedFeed SUVerifyUpdateBeforeExtraction; do test "$(/usr/l
 for key in SUEnableAutomaticChecks SUAllowsAutomaticUpdates SUEnableSystemProfiling; do test "$(/usr/libexec/PlistBuddy -c "Print $key" "$plist")" = false; done
 if /usr/bin/otool -l "$winnel_app/Contents/MacOS/Winnel" | grep -A2 LC_RPATH | grep -q "$PWD/.build"; then echo "Build-tree rpath found" >&2; exit 1; fi
 # Shipped files must not record local paths such as a user name, checkout or temporary folder.
-if LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$winnel_app" >&2; then echo "Local path found in the package" >&2; exit 1; fi
+# grep exits 1 only when it read everything and found nothing; a match or a read error fails.
+scan=0; LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$winnel_app" >&2 || scan=$?
+if [ "$scan" != 1 ]; then echo "Local path found in the package, or it could not be read" >&2; exit 1; fi
 cmp build/Winnel.app/Contents/MacOS/Winnel "$winnel_app/Contents/MacOS/Winnel"
 cmp LICENSE "$winnel_app/Contents/Resources/LICENSE.txt"
 for file in Localizable.strings Localizable.stringsdict; do

@@ -11,7 +11,7 @@ bash scripts/update-localizations.sh --check
 
 The Swift compiler emits the keys and typed interpolation placeholders. The script generates the English `Localizable.strings` table from those outputs; it does not extract runtime user content. Keep complete sentences as keys and interpolate values rather than making user content a key or format string. Add plural rules for count-dependent grammar. Future translations belong in their own language directories; English generation does not overwrite them.
 
-`L10n.bundle` loads the resource bundle from a packaged app's `Contents/Resources`. Only tests and command-line SwiftPM builds use `Bundle.module`. This avoids SwiftPM's generated absolute build-directory fallback in a distributed app. The build script copies the resources before ad-hoc signing and sets the development language to English.
+`L10n.bundle` loads the resource bundle from a packaged app's `Contents/Resources`. Tests and command-line SwiftPM builds find `Winnel_WinnelApp.bundle` beside the built products. Winnel never references SwiftPM's generated `Bundle.module`, because its accessor compiles the absolute build directory into the binary. The build script copies the resources before ad-hoc signing and sets the development language to English.
 
 After packaging, `bash scripts/verify-package.sh` extracts the ZIP into temporary storage, verifies its signature and bytes, compares the localization resources, and runs the resource check while denying access to the build tree. A key whose English value differs from its name detects silent fallback. Unit tests cover resource lookup, 0/1/2 item counts, numeric placeholders and percent signs in interpolated content.
 
