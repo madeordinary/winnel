@@ -46,10 +46,15 @@ import Sparkle
         return created
     }
 
-    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) { willShowWindow() }
+    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+        if handleShowingUpdate { willShowWindow() }
+    }
     nonisolated func standardUserDriverWillShowModalAlert() { willShowWindow() }
+    /// Sparkle calls these on the main thread and may enter a modal alert right after returning, so
+    /// the palette closes synchronously before that.
     private nonisolated func willShowWindow() {
-        DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.onWillShowWindow?() } }
+        if Thread.isMainThread { MainActor.assumeIsolated { onWillShowWindow?() } }
+        else { DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.onWillShowWindow?() } } }
     }
 
     private func configure(_ updater: SPUUpdater) {

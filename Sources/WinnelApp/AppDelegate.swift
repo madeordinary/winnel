@@ -18,8 +18,13 @@ final class PalettePanel: NSPanel {
     private var onboarding: NSWindow?
     private let shortcuts = ShortcutRegistry()
     private let feedback = FeedbackHUD()
-    /// Never created in fixture modes, which run the real bundle with synthetic data.
-    private lazy var updater = Updater(available: !model.fixtureMode)
+    /// Unavailable in fixture modes, which run the real bundle with synthetic data: there the Sparkle
+    /// controller is never created.
+    private lazy var updater: Updater = {
+        let updater = Updater(available: !model.fixtureMode)
+        updater.onWillShowWindow = { [weak self] in self?.dismissPaletteUnlessBusy() }
+        return updater
+    }()
     private var observers: [NSObjectProtocol] = []
     private var localKeys: Any?
     private var quitting = false
@@ -31,8 +36,7 @@ final class PalettePanel: NSPanel {
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = makeMainMenu()
         model.onDismissPalette = { [weak self] in self?.dismissPalette(cancelPendingCopy: false) }
-        // The palette opens before setup hides, so Winnel is never left without a window (which could
-        // hand activation to another app and close the palette again).
+        // The palette opens before setup hides, so Winnel is never left without a visible window.
         model.onDismissOnboarding = { [weak self] in self?.showPalette(); self?.onboarding?.orderOut(nil) }
         model.onTestShortcuts = { [weak self] in self?.showPalette() }
         // @Published emits before the new value is stored; refresh on the next main-queue turn.
@@ -89,7 +93,6 @@ final class PalettePanel: NSPanel {
         }
         model.onUpdatePreference = { [weak self] in self?.updater.apply(automaticChecks: $0) }
         model.onCheckForUpdates = { [weak self] in self?.updater.checkNow() }
-        updater.onWillShowWindow = { [weak self] in self?.dismissPalette() }
         model.onFeedback = { [weak self] in self?.feedback.show($0) }
         setupLifecycle()
         observers.append(DistributedNotificationCenter.default.addObserver(forName: .init(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
@@ -248,7 +251,7 @@ final class PalettePanel: NSPanel {
     @objc private func openSetup() { showOnboarding() }
     @objc private func openLibrary() { showLibrary() }
     @objc private func openSettings() { showSettings() }
-    @objc private func checkForUpdates() { dismissPalette(); model.checkForUpdates() }
+    @objc private func checkForUpdates() { dismissPaletteUnlessBusy(); model.checkForUpdates() }
     @objc private func toggleCapture() { if !model.state.settings.captureEnabled { model.enableCapture() } else if model.captureState == .active { model.pause(until: nil) } else { model.resumeCaptureFromUser() } }
     @objc private func quit() { NSApp.terminate(nil) }
     /// The Open shortcut closes a palette the user is looking at, like Spotlight.
@@ -365,7 +368,10 @@ final class PalettePanel: NSPanel {
     private func handleReopen() {
         if model.recoveryMessage != nil { showPalette() }
         else if model.needsSetup { showOnboarding() }
-        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) { dismissPalette(); present(window) }
+        else if let window = [library, settings].compactMap({ $0 }).first(where: \.isVisible) ?? [library, settings].compactMap({ $0 }).first(where: \.isMiniaturized) {
+            // A sheet in progress in the palette stays in front; otherwise the open window comes forward.
+            if let panel, panel.isVisible, panel.attachedSheet != nil { showPalette() } else { dismissPaletteUnlessBusy(); present(window) }
+        }
         else { showPalette() }
     }
     private var reopenWhenReady = false
@@ -424,14 +430,16 @@ final class PalettePanel: NSPanel {
     }
     func windowWillClose(_ notification: Notification) { if let window = notification.object as? NSWindow, window === panel { stopWatchingForClickAway(); model.cancelPendingClipboardAction() } }
     private func setupLifecycle() {
-        // Clicking into Saved Stacks, Settings or setup, or one of their sheets, closes the floating palette.
+        // Focus moving to another titled Winnel window (Saved Stacks, Settings, setup, Sparkle's update
+        // window) or one of their sheets closes the floating palette. The palette's own sheets and
+        // untitled popover don't count.
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
             // Delivered on the main queue; the window is only read there.
             nonisolated(unsafe) let object = note.object
             MainActor.assumeIsolated {
                 guard let self, let window = object as? NSWindow else { return }
                 let root = window.sheetParent ?? window
-                if root === self.library || root === self.settings || root === self.onboarding { self.dismissPaletteUnlessBusy() }
+                if root !== self.panel, root.styleMask.contains(.titled) { self.dismissPaletteUnlessBusy() }
             }
         })
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
