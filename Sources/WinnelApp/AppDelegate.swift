@@ -382,6 +382,9 @@ final class PalettePanel: NSPanel {
         for section in SettingsSection.allCases {
             let controller = NSHostingController(rootView: SettingsView(model: model, initialSection: section))
             controller.title = section.label
+            // Without this the tab controller sizes the window to a default 500 × 500 and the
+            // 620 × 560 form is cut off on every side.
+            controller.sizingOptions = [.preferredContentSize]
             let item = NSTabViewItem(viewController: controller)
             item.label = section.label
             item.image = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.label)
