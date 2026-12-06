@@ -52,9 +52,9 @@ struct ShortcutSpec: Codable, Equatable, Hashable {
               ![36, 48, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126].contains(keyCode) else { return false }
         let editingModifiers = [UInt32(cmdKey), UInt32(cmdKey | shiftKey)]
         if editingModifiers.contains(modifiers) {
-            // Editing commands, plus the palette's own (⌘S, ⌘P, ⌘E, ⌘K, ⌘1–3).
-            if [0, 6, 7, 8, 9, 12, 13, 46, 4, 43, 1, 35, 14, 40, 18, 19, 20].contains(keyCode) { return false }
-            if let character, ["a", "z", "x", "c", "v", "q", "w", "m", "h", ",", "s", "p", "e", "k", "1", "2", "3"].contains(character.lowercased()) { return false }
+            // Editing commands, plus the palette's own (⌘S, ⌘P, ⌘E, ⌘K, ⌘Y, ⌘[, ⌘], ⌘1–9).
+            if [0, 6, 7, 8, 9, 12, 13, 46, 4, 43, 1, 35, 14, 40, 16, 33, 30, 18, 19, 20, 21, 23, 22, 26, 28, 25].contains(keyCode) { return false }
+            if let character, ["a", "z", "x", "c", "v", "q", "w", "m", "h", ",", "s", "p", "e", "k", "y", "[", "]", "1", "2", "3", "4", "5", "6", "7", "8", "9"].contains(character.lowercased()) { return false }
         }
         if [UInt32(controlKey), UInt32(controlKey | shiftKey)].contains(modifiers) {
             // AppKit text movement/editing and cancellation in terminal-style editors.

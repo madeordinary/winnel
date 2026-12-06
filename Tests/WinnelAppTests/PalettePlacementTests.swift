@@ -44,4 +44,21 @@ final class PalettePlacementTests: XCTestCase {
         let other = try XCTUnwrap(PalettePlacement.frame(size: size, pointer: .init(x: 1500, y: 10), displays: [main, side], remembered: ["main": .init(x: 40, y: 60)]))
         XCTAssertEqual(other.midX, side.visibleFrame.midX)
     }
+
+    func testNearPointerPlacementClampsToDisplayAndIgnoresRememberedHighCenterOrigin() throws {
+        let main = PalettePlacement.Display(frame: .init(x: 0, y: 0, width: 1440, height: 900), visibleFrame: .init(x: 0, y: 0, width: 1440, height: 875), id: "main")
+        let size = NSSize(width: 780, height: 540)
+        let frame = try XCTUnwrap(PalettePlacement.frame(size: size, pointer: .init(x: 1400, y: 860), displays: [main], remembered: ["main": .init(x: 10, y: 10)], mode: .nearPointer))
+        XCTAssertTrue(main.visibleFrame.contains(frame))
+        XCTAssertEqual(frame.maxX, main.visibleFrame.maxX)
+        XCTAssertNotEqual(frame.origin, NSPoint(x: 10, y: 10))
+    }
+
+    func testQuickCopyIndexMapsCommandOneThroughNineAndYieldsToComposition() {
+        XCTAssertEqual(PaletteKeyboard.quickCopyIndex(keyCode: 18, modifiers: .command, hasMarkedText: false), 0)
+        XCTAssertEqual(PaletteKeyboard.quickCopyIndex(keyCode: 25, modifiers: .command, hasMarkedText: false), 8)
+        XCTAssertNil(PaletteKeyboard.quickCopyIndex(keyCode: 18, modifiers: .command, hasMarkedText: true))
+        XCTAssertNil(PaletteKeyboard.quickCopyIndex(keyCode: 18, modifiers: [.command, .shift], hasMarkedText: false))
+        XCTAssertNil(PaletteKeyboard.quickCopyIndex(keyCode: 18, modifiers: [], hasMarkedText: false))
+    }
 }

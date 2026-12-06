@@ -1,7 +1,30 @@
 import Foundation
 import CryptoKit
 
-public enum ClipKind: String, Codable, CaseIterable, Sendable { case text, richText, url, image, files }
+public enum ClipKind: String, Codable, CaseIterable, Sendable {
+    case text, richText, url, image, files
+
+    /// Maps an allowlisted pasteboard representation type to its content kind.
+    public static func fromRepresentationType(_ rawType: String) -> ClipKind? {
+        switch rawType {
+        case "public.file-url": return .files
+        case "public.url": return .url
+        case "public.png", "public.tiff", "public.jpeg": return .image
+        case "public.rtf": return .richText
+        case "public.utf8-plain-text", "public.text": return .text
+        default: return nil
+        }
+    }
+
+    /// Canonical kind precedence shared between capture admission and repository ingestion.
+    public static func classify(representationTypes: [String], hasFileReferences: Bool) -> ClipKind {
+        if hasFileReferences || representationTypes.contains("public.file-url") { return .files }
+        if representationTypes.contains("public.url") { return .url }
+        if representationTypes.contains(where: { ["public.png", "public.tiff", "public.jpeg"].contains($0) }) { return .image }
+        if representationTypes.contains("public.rtf") { return .richText }
+        return .text
+    }
+}
 public enum SourceConfidence: String, Codable, Sendable { case established, inferred, unknown }
 public struct SourceApplication: Codable, Equatable, Sendable {
     public var bundleIdentifier: String?
@@ -46,6 +69,39 @@ public struct ClipPayload: Codable, Equatable, Sendable {
             }
         }
         return nil
+    }
+    /// Strictly decodes only the explicit `public.url` representation; never falls back to
+    /// companion plain text so malformed URL representations cannot open an unintended target.
+    public var explicitURLString: String? {
+        guard let value = representations.first(where: { $0.type == "public.url" }) else { return nil }
+        return String(data: value.data, encoding: .utf8)
+    }
+    /// Display helper preferring `public.url` and falling back to `plainText` for inspection only.
+    public var urlString: String? {
+        explicitURLString ?? plainText
+    }
+    /// Bounded UTF-8 URL excerpt preferring `public.url` without decoding unbounded raw bytes in UI views.
+    public func boundedURLText(maximumUTF8Bytes: Int = 2_048) -> (text: String, isTruncated: Bool)? {
+        for type in ["public.url", "public.utf8-plain-text", "public.text"] {
+            guard let data = representations.first(where: { $0.type == type })?.data else { continue }
+            if data.count <= maximumUTF8Bytes {
+                if let text = String(data: data, encoding: .utf8) { return (text, false) }
+            } else {
+                for removed in 0...min(3, maximumUTF8Bytes) {
+                    if let text = String(data: data.prefix(maximumUTF8Bytes - removed), encoding: .utf8) { return (text, true) }
+                }
+            }
+        }
+        return nil
+    }
+    /// True if any stored representation or file reference belongs to the given skipped-kind set.
+    public func containsAnyKind(_ kinds: Set<ClipKind>) -> Bool {
+        guard !kinds.isEmpty else { return false }
+        if kinds.contains(.files), !fileReferences.isEmpty { return true }
+        return representations.contains { rep in
+            guard let kind = ClipKind.fromRepresentationType(rep.type) else { return false }
+            return kinds.contains(kind)
+        }
     }
     public var byteCount: Int { representations.reduce(0) { $0 + $1.data.count + $1.type.utf8.count } + fileReferences.reduce(0) { $0 + $1.urlString.utf8.count + $1.displayName.utf8.count } }
     public var fingerprint: String {
@@ -108,5 +164,12 @@ public struct Settings: Codable, Equatable, Sendable {
     public var recentLimit = 200
     public var captureByteLimit = 20 * 1024 * 1024
     public var storageByteLimit = 2 * 1024 * 1024 * 1024
+    // Optional fields preserve decoding of existing v1 manifests without rewriting ciphertext.
+    public var skippedCaptureKinds: Set<ClipKind>? = nil
+    public var showFloatingQueueCard: Bool? = nil
+    public var openPaletteAtPointer: Bool? = nil
+    public var effectiveSkippedCaptureKinds: Set<ClipKind> { skippedCaptureKinds ?? [] }
+    public var effectiveShowFloatingQueueCard: Bool { showFloatingQueueCard ?? true }
+    public var effectiveOpenPaletteAtPointer: Bool { openPaletteAtPointer ?? false }
     public init() {}
 }

@@ -80,4 +80,51 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(Set(state.items.map(\.id)), [pinned.id, newest.id])
         XCTAssertEqual(state.trimUnsavedRAM(budget: 50), [])
     }
+
+    func testTimedClearRecentClearsRecencyPreservesSavedAndIgnoresNewOrRecopiedItems() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let old = ClipboardItem(copiedAt: now.addingTimeInterval(-3600), kind: .text, textPreview: "old", payloadByteCount: 10, fingerprint: "old")
+        let matchingUnsaved = ClipboardItem(copiedAt: now.addingTimeInterval(-300), kind: .text, textPreview: "recent unsaved", payloadByteCount: 10, fingerprint: "u")
+        let matchingPinned = ClipboardItem(copiedAt: now.addingTimeInterval(-200), kind: .text, textPreview: "recent pinned", payloadByteCount: 10, fingerprint: "p", isPinned: true)
+        let recopied = ClipboardItem(copiedAt: now.addingTimeInterval(-120), kind: .text, textPreview: "recopied", payloadByteCount: 10, fingerprint: "dup")
+        let newerUnapproved = ClipboardItem(copiedAt: now.addingTimeInterval(-10), kind: .text, textPreview: "arrived during dialog", payloadByteCount: 10, fingerprint: "new")
+        var state = LibraryState(items: [old, matchingUnsaved, matchingPinned, recopied, newerUnapproved], lastUserCopyID: recopied.id)
+
+        // Freeze (id, copiedAt) as confirmation dialog opens.
+        let approved: [UUID: Date] = [
+            matchingUnsaved.id: matchingUnsaved.copiedAt,
+            matchingPinned.id: matchingPinned.copiedAt,
+            recopied.id: recopied.copiedAt
+        ]
+        // Simulate a consecutive identical re-copy of `recopied` arriving while confirmation is open (same UUID, newer copiedAt).
+        let recopyEvent = ClipboardItem(copiedAt: now.addingTimeInterval(-5), kind: .text, textPreview: "recopied", payloadByteCount: 10, fingerprint: "dup")
+        let ingest = try state.ingest(recopyEvent, now: now)
+        XCTAssertEqual(ingest.itemID, recopied.id)
+
+        let removed = state.clearRecent(matching: approved)
+        XCTAssertEqual(removed, [matchingUnsaved.id])
+        XCTAssertEqual(Set(state.items.map(\.id)), [old.id, matchingPinned.id, recopied.id, newerUnapproved.id])
+        XCTAssertEqual(Set(state.recentItems.map(\.id)), [old.id, recopied.id, newerUnapproved.id], "Matching pinned leaves Recent; consecutive re-copy stays recent and intact")
+        XCTAssertTrue(state.items.first(where: { $0.id == matchingPinned.id })?.isPinned == true)
+    }
+
+    func testMoveStackItemResolvesAgainstAuthoritativeMembershipOrderAndRejectsNonmembersHarmlessly() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let a = ClipboardItem(copiedAt: now, kind: .text, textPreview: "A", payloadByteCount: 10, fingerprint: "a")
+        let b = ClipboardItem(copiedAt: now, kind: .text, textPreview: "B", payloadByteCount: 10, fingerprint: "b")
+        let c = ClipboardItem(copiedAt: now, kind: .text, textPreview: "C", payloadByteCount: 10, fingerprint: "c")
+        let outsider = ClipboardItem(copiedAt: now, kind: .text, textPreview: "Outsider", payloadByteCount: 10, fingerprint: "x")
+        var state = LibraryState(items: [a, b, c, outsider])
+        let stackID = try state.createStack(name: "Order", itemIDs: [a.id, b.id, c.id])
+        XCTAssertTrue(state.moveStackItem(stackID, itemID: c.id, toTargetID: a.id))
+        XCTAssertEqual(state.stacks[0].memberships.map(\.itemID), [c.id, a.id, b.id])
+        XCTAssertTrue(state.moveStackItem(stackID, itemID: c.id, toTargetID: b.id))
+        XCTAssertEqual(state.stacks[0].memberships.map(\.itemID), [a.id, b.id, c.id])
+        XCTAssertFalse(state.moveStackItem(stackID, itemID: outsider.id, toTargetID: a.id), "Nonmember drag must return false harmlessly")
+        XCTAssertEqual(state.stacks[0].memberships.map(\.itemID), [a.id, b.id, c.id])
+        XCTAssertTrue(state.moveStackItem(stackID, itemID: b.id, by: -1))
+        XCTAssertEqual(state.stacks[0].memberships.map(\.itemID), [b.id, a.id, c.id])
+        XCTAssertFalse(state.moveStackItem(stackID, itemID: b.id, by: -1))
+        XCTAssertFalse(state.moveStackItem(stackID, itemID: outsider.id, by: 1))
+    }
 }

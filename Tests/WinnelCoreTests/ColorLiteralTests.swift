@@ -28,4 +28,26 @@ final class ColorLiteralTests: XCTestCase {
             XCTAssertNil(ColorLiteral(hexLiteral: text), "Must not recognize \(text.debugDescription)")
         }
     }
+
+    func testFormatsHexRgbHslCmykAndCompositedContrast() throws {
+        let lilac = try XCTUnwrap(ColorLiteral(hexLiteral: "#c19afa"))
+        XCTAssertEqual(lilac.hexString, "#C19AFA")
+        XCTAssertEqual(lilac.rgbString, "rgb(193, 154, 250)")
+        XCTAssertEqual(lilac.hslString, "hsl(264, 91%, 79%)")
+        XCTAssertEqual(lilac.cmykString, "cmyk(23%, 38%, 0%, 2%)")
+        XCTAssertTrue(lilac.prefersDarkForeground())
+
+        let gray = try XCTUnwrap(ColorLiteral(hexLiteral: "#AAAAAA"))
+        XCTAssertTrue(gray.prefersDarkForeground(), "WCAG contrast against #AAAAAA must pick dark text")
+
+        let navy = try XCTUnwrap(ColorLiteral(hexLiteral: "#2A28AB"))
+        XCTAssertFalse(navy.prefersDarkForeground())
+
+        // Semi-transparent white over a dark card stays dark after compositing, so white text wins.
+        let faintWhite = try XCTUnwrap(ColorLiteral(hexLiteral: "#FFFFFF20"))
+        XCTAssertTrue(faintWhite.hasExplicitAlpha)
+        XCTAssertEqual(faintWhite.hexString, "#FFFFFF20")
+        XCTAssertFalse(faintWhite.prefersDarkForeground(overRed: 0.118, green: 0.118, blue: 0.133))
+        XCTAssertTrue(faintWhite.prefersDarkForeground(overRed: 1.0, green: 1.0, blue: 1.0))
+    }
 }

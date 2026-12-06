@@ -18,6 +18,7 @@ final class PalettePanel: NSPanel {
     private var onboarding: NSWindow?
     private let shortcuts = ShortcutRegistry()
     private let feedback = FeedbackHUD()
+    private lazy var queueHUD = QueueHUD(model: model)
     /// Unavailable in fixture modes, which run the real bundle with synthetic data: there the Sparkle
     /// controller is never created.
     private lazy var updater: Updater = {
@@ -41,8 +42,8 @@ final class PalettePanel: NSPanel {
         model.onTestShortcuts = { [weak self] in self?.showPalette() }
         // @Published emits before the new value is stored; refresh on the next main-queue turn.
         model.$captureState.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
-        model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
-        model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
+        model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
+        model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
         // Next registers only on ready/not-ready transitions, so a taken Next shortcut doesn't
         // overwrite the status of every queue step with the same registration error.
         Publishers.CombineLatest(model.$queue.map { $0?.current != nil }, model.$lifecycleSuspended)
@@ -89,7 +90,7 @@ final class PalettePanel: NSPanel {
         item.button?.imagePosition = .imageLeading
         statusItem = item; refreshMenu()
         model.onSettingsChanged = { [weak self] settings in
-            _ = settings; self?.configureShortcuts(); self?.refreshMenu()
+            _ = settings; self?.configureShortcuts(); self?.refreshMenu(); self?.refreshQueueHUD()
         }
         model.onUpdatePreference = { [weak self] in self?.updater.apply(automaticChecks: $0) }
         model.onCheckForUpdates = { [weak self] in self?.updater.checkNow() }
@@ -100,16 +101,26 @@ final class PalettePanel: NSPanel {
         })
         localKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let keyCode = event.keyCode
+            let modifiers = event.modifierFlags
             let handled = MainActor.assumeIsolated {
                 guard let self else { return false }
+                let hasMarkedText = (self.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
                 if self.panel?.isKeyWindow == true, self.panel?.attachedSheet == nil,
-                   PaletteKeyboard.copiesPlainText(keyCode: keyCode, modifiers: event.modifierFlags,
-                       hasMarkedText: (self.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true) {
-                    self.model.copySelected(asPlainText: true)
-                    return true
+                   !self.model.palettePopoverActive, !self.shortcuts.recording, !self.model.editsLocked {
+                    if PaletteKeyboard.copiesPlainText(keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
+                        self.model.copyVisibleSelected(asPlainText: true)
+                        return true
+                    }
+                    if let index = PaletteKeyboard.quickCopyIndex(keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
+                        self.model.quickInvokeVisibleItem(at: index)
+                        return true
+                    }
                 }
                 guard keyCode == 53 else { return false }
                 if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+                // When the Actions popover is open, let Escape dismiss only the popover without
+                // canceling an active queue or closing the palette.
+                if self.panel?.isKeyWindow == true, self.model.palettePopoverActive { return false }
                 // Escape cancels the queue only from a surface that shows it; sheets and
                 // Settings keep their own Escape behavior.
                 let key = NSApp.keyWindow
@@ -285,7 +296,8 @@ final class PalettePanel: NSPanel {
             let saved = UserDefaults.standard.string(forKey: "paletteFrameSize").map(NSSizeFromString) ?? Self.defaultPaletteSize
             let size = NSSize(width: max(Self.minimumPaletteSize.width, saved.width), height: max(Self.minimumPaletteSize.height, saved.height))
             let displays = NSScreen.screens.map { PalettePlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame, id: $0.winnelDisplayID) }
-            if let frame = PalettePlacement.frame(size: size, pointer: NSEvent.mouseLocation, displays: displays, remembered: rememberedPaletteOrigins) {
+            let mode: PalettePlacement.Mode = model.state.settings.effectiveOpenPaletteAtPointer ? .nearPointer : .highCenter
+            if let frame = PalettePlacement.frame(size: size, pointer: NSEvent.mouseLocation, displays: displays, remembered: rememberedPaletteOrigins, mode: mode) {
                 placingPalette = true
                 panel.contentMinSize = NSSize(width: min(Self.minimumPaletteSize.width, frame.width), height: min(Self.minimumPaletteSize.height, frame.height))
                 panel.setFrame(frame, display: false)
@@ -310,8 +322,12 @@ final class PalettePanel: NSPanel {
         }
         watchForClickAway()
     }
-    static let defaultPaletteSize = NSSize(width: 720, height: 480)
-    static let minimumPaletteSize = NSSize(width: 420, height: 300)
+    static let defaultPaletteSize = NSSize(width: 780, height: 540)
+    static let minimumPaletteSize = NSSize(width: 440, height: 320)
+    private func refreshQueueHUD() {
+        let shouldShow = !quitting && !model.isLifecycleSuspended && model.queue != nil && model.state.settings.effectiveShowFloatingQueueCard
+        queueHUD.update(visible: shouldShow)
+    }
     private var rememberedPaletteOrigins: [String: NSPoint] {
         (UserDefaults.standard.dictionary(forKey: "paletteOrigins") as? [String: String] ?? [:]).mapValues(NSPointFromString)
     }
@@ -320,6 +336,8 @@ final class PalettePanel: NSPanel {
     func dismissPalette(cancelPendingCopy: Bool = true) {
         stopWatchingForClickAway()
         if cancelPendingCopy { model.cancelPendingClipboardAction() }
+        model.palettePopoverActive = false
+        model.palettePreviewVisible = false
         panel?.orderOut(nil); panel?.alphaValue = 1
     }
     /// While the palette is open, a click in another app closes it, like Spotlight. A global monitor
@@ -445,16 +463,16 @@ final class PalettePanel: NSPanel {
             }
         })
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.refreshMenu() } })
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.queueHUD.hide(); self?.refreshMenu() } })
         }
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.resumeAfterWake(); self?.refreshMenu() } })
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.resumeAfterWake(); self?.refreshMenu(); self?.refreshQueueHUD() } })
         }
-        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(screenLocked: true); self?.dismissPalette(); self?.feedback.hide() } })
-        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleScreenUnlocked(); self?.refreshMenu() } })
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(screenLocked: true); self?.dismissPalette(); self?.feedback.hide(); self?.queueHUD.hide() } })
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleScreenUnlocked(); self?.refreshMenu(); self?.refreshQueueHUD() } })
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateNow }; quitting = true; shortcuts.shutdown(); feedback.hide()
+        guard !quitting else { return .terminateNow }; quitting = true; shortcuts.shutdown(); feedback.hide(); queueHUD.hide()
         Task { await model.shutdown(); NSApp.reply(toApplicationShouldTerminate: true) }; return .terminateLater
     }
 }

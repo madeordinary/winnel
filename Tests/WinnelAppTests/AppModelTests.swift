@@ -1,7 +1,9 @@
 import XCTest
 import AppKit
+import CryptoKit
 import ImageIO
 import Carbon
+import Security
 @testable import WinnelApp
 import WinnelStorage
 import WinnelCore
@@ -384,9 +386,11 @@ extension AppModelTests {
     @MainActor func testCombinedPasteCancelsWhenClipboardChangesDuringDismissal() async throws {
         let (model, _, _) = try await controlledModel()
         let board = model.pasteboardService.pasteboard
-        model.combinationPreview = "exact synthetic preview"
+        let token = model.prepareCombination(format: .newline)
+        await model.waitForContentOperations()
+        XCTAssertFalse(model.combinationPreview.isEmpty)
         model.onDismissPalette = { board.clearContents(); board.setString("newer synthetic copy", forType: .string) }
-        model.pasteCombination()
+        model.pasteCombination(token: token)
         await model.waitForContentOperations()
         XCTAssertEqual(board.string(forType: .string), "newer synthetic copy")
         XCTAssertTrue(model.status.hasPrefix("Clipboard changed. Paste canceled"))
@@ -1209,5 +1213,723 @@ extension AppModelTests {
         let production = Updater(available: true)
         production.apply(automaticChecks: false)
         XCTAssertFalse(production.hasStarted)
+    }
+
+    @MainActor func testRecoveryDiagnosticsAttributeExactKeychainStatusAndClearOnRetry() async throws {
+        let (model, _, _) = try await controlledModel()
+        model.simulateFailure(KeychainVaultError(operation: "read", status: errSecInteractionNotAllowed))
+        XCTAssertEqual(model.recoveryKind, .unreadable)
+        XCTAssertTrue(model.editsLocked)
+        XCTAssertEqual(model.recoveryDiagnostic, "vault.keychain.read (OSStatus -25308) (interaction disallowed)")
+
+        // A missing-key VaultError never carries a stale Keychain status from a prior error.
+        model.simulateFailure(VaultError.keyUnavailable)
+        XCTAssertEqual(model.recoveryDiagnostic, "vault.keyUnavailable")
+
+        model.retryStorage()
+        try await settle { model.recoveryMessage == nil }
+        XCTAssertNil(model.recoveryDiagnostic)
+        XCTAssertFalse(model.editsLocked)
+        await model.shutdown()
+    }
+
+    private func syntheticPNGData(red: CGFloat = 0.1, green: CGFloat = 0.5, blue: CGFloat = 0.9) throws -> Data {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32 * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        let image = try XCTUnwrap(context.makeImage())
+        let output = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(output, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return output as Data
+    }
+
+    @MainActor func testCardThumbnailCacheHandlesEvictionWithoutRevokingWritesAndClearsOnLock() async throws {
+        let gate = OperationBarrier()
+        let png = try syntheticPNGData()
+        let imgPayload = ClipPayload(representations: [.init(type: "public.png", data: png)])
+        let (model, repo, imageItem) = try await controlledModel(payloadGate: gate, payload: imgPayload)
+
+        // Normal lazy card thumbnail load populates bounded RAM cache.
+        model.requestCardThumbnail(imageItem.id)
+        await model.waitForContentOperations()
+        XCTAssertNotNil(model.cardThumbnails[imageItem.id])
+
+        // Lock clears RAM thumbnail cache immediately.
+        model.handleLifecycleSuspension(screenLocked: true)
+        XCTAssertTrue(model.cardThumbnails.isEmpty)
+        model.handleScreenUnlocked()
+        try await settle { !model.isLifecycleSuspended }
+
+        // Delete item while a thumbnail read is blocked: must not reinsert or revoke repository writes.
+        await gate.arm()
+        model.requestCardThumbnail(imageItem.id)
+        await gate.waitUntilEntered()
+        model.deleteEverywhere(imageItem.id)
+        await gate.release()
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.cardThumbnails.isEmpty)
+        XCTAssertNil(model.recoveryMessage)
+        let writable = await repo.isWritable
+        XCTAssertTrue(writable)
+        await model.shutdown()
+    }
+
+    @MainActor func testTransformedCopyColorCopyAndSafeOpenLinkUseCompleteAuthoritativePayload() async throws {
+        let rich = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("  hello winnel  ".utf8)),
+            .init(type: "public.rtf", data: Data("{\\rtf1 hello winnel}".utf8))
+        ])
+        let (model, repo, textItem) = try await controlledModel(payload: rich)
+        defer { model.pasteboardService.pasteboard.releaseGlobally() }
+
+        model.copyItem(textItem.id, transform: .uppercase)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), "  HELLO WINNEL  ")
+        // Original payload stays untouched in encrypted storage.
+        let stored = try await repo.payload(textItem.id)
+        XCTAssertEqual(stored.plainText, "  hello winnel  ")
+
+        // Color format copy writes formatted RGB from authoritative payload.
+        let colorPayload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("#0080FF".utf8))])
+        let colorSnap = try await repo.ingest(colorPayload, source: .init(), now: Date(), sessionIDs: [])
+        model.state = colorSnap.state
+        let colorItem = try XCTUnwrap(colorSnap.state.items.first { $0.textPreview == "#0080FF" })
+        model.copyColorFormat(colorItem.id, format: .rgb)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), "rgb(0, 128, 255)")
+
+        // Open Link uses explicit public.url rather than companion plain-text title.
+        let linkPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("Companion Title Not URL".utf8)),
+            .init(type: "public.url", data: Data("https://example.invalid/complete-url".utf8))
+        ])
+        let linkSnap = try await repo.ingest(linkPayload, source: .init(), now: Date(), sessionIDs: [])
+        model.state = linkSnap.state
+        let linkItem = try XCTUnwrap(linkSnap.state.items.first { $0.kind == .url })
+        var opened: [URL] = []
+        model.openURLHandler = { opened.append($0); return true }
+        model.openLinkItem(linkItem.id)
+        await model.waitForContentOperations()
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://example.invalid/complete-url"])
+        await model.shutdown()
+    }
+
+    @MainActor func testStackScopeFallbackDeletedStackCombineSafetySourceAppFilterAndTimedClear() async throws {
+        let (model, repo, first) = try await controlledModel()
+        let secondSnap = try await repo.ingest(
+            ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("second clip".utf8))]),
+            source: .init(bundleIdentifier: "com.example.browser", name: "Browser", confidence: .inferred),
+            now: Date(), sessionIDs: []
+        )
+        model.state = secondSnap.state
+        let second = try XCTUnwrap(secondSnap.state.items.first { $0.id != first.id })
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "Research", itemIDs: [second.id, first.id]) }
+        model.state = stackSnap.state
+        let stackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+
+        // Stack scope preserves membership order; sourceAppFilter narrows cleanly.
+        model.libraryScope = .stack(stackID)
+        XCTAssertEqual(model.visibleItems.map(\.id), [second.id, first.id])
+        model.sourceAppFilter = "com.example.browser"
+        XCTAssertEqual(model.visibleItems.map(\.id), [second.id])
+        model.sourceAppFilter = nil
+
+        // Deleting a stack falls back from .stack(id) to .recent and refuses stale stackID combine.
+        model.deleteStack(stackID)
+        try await settle { model.state.stacks.isEmpty }
+        XCTAssertEqual(model.libraryScope, .recent)
+        model.selectedIDs = [first.id]; model.selectionOrder = [first.id]
+        model.prepareCombination(format: .newline, stackID: stackID)
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.combinationPreview.isEmpty, "Deleted stack must not silently combine shared selection")
+
+        // Timed clear window freezes (id, copiedAt) so both new copies and consecutive identical re-copies survive.
+        let window = model.makeClearRecentWindow(since: Date().addingTimeInterval(-600), title: "Clear")
+        XCTAssertGreaterThan(model.itemsRemovedByClearRecent(window), 0)
+        // Re-copy the exact same text as `first` (after making `first` the lastUserCopyID) to trigger UUID reuse + newer copiedAt.
+        let recopySnap = try await repo.mutate { state in
+            state.lastUserCopyID = first.id
+            let duplicate = ClipboardItem(copiedAt: Date().addingTimeInterval(5), kind: first.kind, textPreview: first.textPreview, searchText: first.searchText, payloadByteCount: first.payloadByteCount, fingerprint: first.fingerprint)
+            _ = try state.ingest(duplicate, now: Date().addingTimeInterval(5))
+        }
+        model.state = recopySnap.state
+        let arrivedLater = try await repo.ingest(
+            ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("arrived during confirm".utf8))]),
+            source: .init(), now: Date().addingTimeInterval(6), sessionIDs: []
+        )
+        model.state = arrivedLater.state
+        let newer = try XCTUnwrap(arrivedLater.state.items.first { $0.textPreview == "arrived during confirm" })
+        model.clearRecent(window)
+        try await settle { !model.state.items.contains(where: { $0.id == second.id }) }
+        XCTAssertTrue(model.state.items.contains(where: { $0.id == first.id && $0.isRecent }), "Consecutive identical re-copy must survive frozen clear confirmation")
+        XCTAssertTrue(model.state.items.contains(where: { $0.id == newer.id }))
+        await model.shutdown()
+    }
+
+    @MainActor func testOverlappingSettingsWritesPreserveIndependentSkippedKindsAndExclusions() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, _) = try await controlledModel(mutationGate: gate)
+
+        await gate.arm()
+        // Write 1: disable images (blocks at repository mutation gate).
+        model.updateSettings { settings in
+            var skipped = settings.effectiveSkippedCaptureKinds
+            skipped.insert(.image)
+            settings.skippedCaptureKinds = skipped
+        }
+        await gate.waitUntilEntered()
+
+        // Write 2: disable links while Write 1 is blocked.
+        model.updateSettings { settings in
+            var skipped = settings.effectiveSkippedCaptureKinds
+            skipped.insert(.url)
+            settings.skippedCaptureKinds = skipped
+        }
+        // Release Write 1; while Write 2 is still in flight, issue Write 3 disabling files + adding exclusion.
+        await gate.release()
+        model.updateSettings { settings in
+            var skipped = settings.effectiveSkippedCaptureKinds
+            skipped.insert(.files)
+            settings.skippedCaptureKinds = skipped
+            settings.excludedBundleIdentifiers.insert("com.example.one")
+        }
+        model.updateSettings { settings in
+            settings.excludedBundleIdentifiers.insert("com.example.two")
+        }
+        await model.waitForSettingsWrite()
+        let committed = try await repo.mutate { _ in }
+        XCTAssertEqual(committed.state.settings.effectiveSkippedCaptureKinds, [.image, .url, .files])
+        XCTAssertEqual(model.state.settings.effectiveSkippedCaptureKinds, [.image, .url, .files])
+        XCTAssertTrue(committed.state.settings.excludedBundleIdentifiers.contains("com.example.one"))
+        XCTAssertTrue(committed.state.settings.excludedBundleIdentifiers.contains("com.example.two"))
+        await model.shutdown()
+    }
+
+    @MainActor func testRetentionClearsStalePreviewAndLibraryInspectorDoesNotDrivePaletteEagerReads() async throws {
+        let (model, repo, first) = try await controlledModel()
+        let second = try await addTextItem("second item for arrow check", to: model, repo: repo, copiedAt: Date().addingTimeInterval(5))
+
+        // Load preview for `first`, then expire `first` via retention inside repository mutation
+        // (without deleteEverywhere's invalidateContentOperations) so `apply(_:)` itself must clear RAM preview.
+        model.palettePreviewVisible = true
+        model.selectedIDs = [first.id]; model.selectionOrder = [first.id]
+        model.loadPreview(first.id)
+        await model.waitForContentOperations()
+        XCTAssertNotNil(model.previewPayload)
+        XCTAssertEqual(model.previewTargetID, first.id)
+
+        _ = try await repo.mutate { state in
+            if let idx = state.items.firstIndex(where: { $0.id == first.id }) {
+                state.items[idx].copiedAt = Date().addingTimeInterval(-3 * 3600)
+            }
+        }
+        model.updateSettings { $0.retention = .oneHour }
+        await model.waitForSettingsWrite()
+        try await settle { !model.state.items.contains(where: { $0.id == first.id }) }
+        XCTAssertNil(model.previewPayload, "Retention expiry via apply() must clear full previewPayload from RAM")
+        XCTAssertNil(model.previewThumbnailData)
+        XCTAssertNil(model.previewTargetID)
+
+        // With Palette preview closed and Library inspecting `second`, Palette arrow move to `third` must NOT eagerly read `third`.
+        let third = try await addTextItem("third item never eagerly read", to: model, repo: repo, copiedAt: Date().addingTimeInterval(10))
+        model.palettePreviewVisible = false
+        model.selectedIDs = [second.id]; model.selectionOrder = [second.id]
+        model.libraryInspectedItemID = second.id
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.previewTargetID, second.id)
+
+        model.moveVisibleSelection(by: -1) // moves from `second` to `third`
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.selectedIDs, [third.id])
+        XCTAssertNil(model.libraryInspectedItemID, "Diverging palette selection clears Library inspected item")
+        XCTAssertNil(model.previewPayload, "Closed palette preview must not eagerly load payloads when arrows move")
+
+        // Unpinning a still-recent item while viewing Pinned + reconciling hides it and cancels pending copy.
+        model.togglePin(third.id)
+        try await settle { model.state.items.first(where: { $0.id == third.id })?.isPinned == true }
+        model.libraryScope = .pinned
+        model.selectedIDs = [third.id]; model.selectionOrder = [third.id]
+        model.togglePin(third.id)
+        try await settle { model.state.items.first(where: { $0.id == third.id })?.isPinned == false }
+        model.reconcilePaletteSelectionToVisible()
+        XCTAssertTrue(model.selectedIDs.isEmpty)
+        XCTAssertNil(model.previewPayload)
+        await model.shutdown()
+    }
+
+    @MainActor func testStaleCardActionsAfterRetentionDoNotRevokeWritesAndMalformedURLRefusesOpen() async throws {
+        let mutationGate = OperationBarrier()
+        let colorPayload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("#336699".utf8))])
+        let (model, repo, colorItem) = try await controlledModel(mutationGate: mutationGate, payload: colorPayload)
+        defer { model.pasteboardService.pasteboard.releaseGlobally() }
+
+        let beforeCount = model.pasteboardService.changeCount
+        // Retention/deletion wins the repository FIFO ahead of a queued stale Color Copy read.
+        await mutationGate.arm()
+        let deletion = Task { try await repo.mutate { $0.deleteEverywhere(colorItem.id) } }
+        await mutationGate.waitUntilEntered()
+        model.copyColorFormat(colorItem.id, format: .hex)
+        let deadline = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let queued = await repo.queuedTransactionCount
+        XCTAssertGreaterThan(queued, 0, "Color copy read must queue behind the in-flight deletion in FIFO")
+        await mutationGate.release()
+        _ = try await deletion.value
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.changeCount, beforeCount)
+        XCTAssertNil(model.recoveryMessage)
+        let writableAfterColor = await repo.isWritable
+        XCTAssertTrue(writableAfterColor, "Stale color copy after retention must not put healthy vault into recovery")
+
+        // Malformed public.url with URL-shaped companion plain text must NOT invoke openURLHandler.
+        let malformedLink = ClipPayload(representations: [
+            .init(type: "public.url", data: Data([0xFF, 0xFE])),
+            .init(type: "public.utf8-plain-text", data: Data("https://example.invalid/should-not-open".utf8))
+        ])
+        let snap = try await repo.ingest(malformedLink, source: .init(), now: Date(), sessionIDs: [])
+        model.state = snap.state
+        let linkItem = try XCTUnwrap(snap.state.items.first { $0.kind == .url })
+        var opened: [URL] = []
+        model.openURLHandler = { opened.append($0); return true }
+        model.openLinkItem(linkItem.id)
+        await model.waitForContentOperations()
+        XCTAssertTrue(opened.isEmpty, "Open Link must require a decodable public.url representation")
+        await model.shutdown()
+    }
+
+    @MainActor func testStackDeletedMidCombineRevokesPreviewAndKeychainFailureEntersRecovery() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, first) = try await controlledModel(payloadGate: gate)
+        let second = try await addTextItem("second stack clip", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "Notes", itemIDs: [first.id, second.id]) }
+        model.state = stackSnap.state
+        let stackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+
+        // Delete stack while Combine is suspended on payload read; members stay alive as recent items.
+        await gate.arm()
+        model.prepareCombination(format: .newline, stackID: stackID)
+        await gate.waitUntilEntered()
+        model.deleteStack(stackID)
+        await gate.release()
+        try await settle { model.state.stacks.isEmpty }
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.combinationPreview.isEmpty, "Deleting a stack mid-Combine must revoke preview publication")
+        XCTAssertEqual(model.state.items.count, 2, "Recent members remained alive while stack disappeared")
+        await model.shutdown()
+
+        // Keychain failure during Combine must route through fail(error) with exact diagnostic code.
+        final class ToggleKeyProvider: VaultKeyProvider, @unchecked Sendable {
+            private let inner = FixtureVaultKeys()
+            private let lock = NSLock()
+            private var failReads = false
+            func setFailReads(_ flag: Bool) { lock.lock(); failReads = flag; lock.unlock() }
+            func key(createIfMissing: Bool) async throws -> Data? {
+                let fail = lock.withLock { failReads }
+                if fail { throw KeychainVaultError(operation: "read", status: errSecInteractionNotAllowed) }
+                return await inner.key(createIfMissing: createIfMissing)
+            }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-combine-keychain-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let keys = ToggleKeyProvider()
+        let vaultRepo = try LibraryRepository(directory: dir, provider: keys)
+        let p = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("encrypted combine clip".utf8))])
+        let s = try await vaultRepo.ingest(p, source: .init(), now: Date(), sessionIDs: [])
+        let item = try XCTUnwrap(s.state.items.first)
+        let failingModel = AppModel(fixtureMode: true, repository: vaultRepo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.combine-kc." + UUID().uuidString)))
+        defer { failingModel.pasteboardService.pasteboard.releaseGlobally() }
+        failingModel.state = s.state
+        failingModel.selectedIDs = [item.id]; failingModel.selectionOrder = [item.id]
+        keys.setFailReads(true)
+        failingModel.prepareCombination(format: .newline)
+        await failingModel.waitForContentOperations()
+        XCTAssertEqual(failingModel.recoveryKind, .unreadable)
+        XCTAssertEqual(failingModel.recoveryDiagnostic, "vault.keychain.read (OSStatus -25308) (interaction disallowed)")
+        XCTAssertTrue(failingModel.editsLocked)
+        await failingModel.shutdown()
+    }
+
+    @MainActor func testNonmemberStackDropIsHarmlessAndCardThumbnailLRUEvictionAndLibrarySearchWork() async throws {
+        let (model, repo, first) = try await controlledModel()
+        let second = try await addTextItem("stack member B", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        let outsider = try await addTextItem("not in stack", to: model, repo: repo, copiedAt: Date().addingTimeInterval(3))
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "Clips", itemIDs: [first.id, second.id]) }
+        model.state = stackSnap.state
+        let stackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+
+        // Nonmember drop must not trigger recovery or pause capture.
+        model.moveStackItem(stackID: stackID, itemID: outsider.id, toTargetID: first.id)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(model.recoveryMessage)
+        XCTAssertEqual(model.state.stacks.first?.memberships.map(\.itemID), [first.id, second.id])
+
+        // Relative FIFO reorder works cleanly.
+        model.moveStackItem(stackID: stackID, itemID: second.id, by: -1)
+        try await settle { model.state.stacks.first?.memberships.map(\.itemID) == [second.id, first.id] }
+
+        // Local drag nonce rejects foreign tokens.
+        XCTAssertTrue(WinnelItemDragID(itemID: first.id).isValidLocalDrag)
+        XCTAssertFalse(WinnelItemDragID(itemID: first.id, token: UUID()).isValidLocalDrag)
+
+        // Authoritative Library search finds terms beyond the 16,384-character searchText prefix.
+        let longText = String(repeating: "library prefix ", count: 2_000) + " librarytailneedle"
+        let longSnap = try await repo.ingest(ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(longText.utf8))]), source: .init(), now: Date().addingTimeInterval(4), sessionIDs: [])
+        model.state = longSnap.state
+        let longItem = try XCTUnwrap(longSnap.state.items.first { !$0.searchText.contains("librarytailneedle") && $0.textPreview.hasPrefix("library prefix") })
+        model.librarySearchQuery = "librarytailneedle"
+        try await settle { model.librarySearchMatchIDs.contains(longItem.id) }
+
+        // Card thumbnail cache enforces maxCardThumbnails (24) with LRU recency refresh.
+        var imageIDs: [UUID] = []
+        for idx in 0..<(AppModel.maxCardThumbnails + 2) {
+            let png = try syntheticPNGData(red: CGFloat(idx % 10) / 10.0, green: CGFloat((idx / 10) % 10) / 10.0, blue: CGFloat((idx * 7) % 255) / 255.0)
+            let snap = try await repo.ingest(ClipPayload(representations: [.init(type: "public.png", data: png)]), source: .init(), now: Date().addingTimeInterval(Double(10 + idx)), sessionIDs: [])
+            model.state = snap.state
+            let added = try XCTUnwrap(snap.state.items.first { $0.kind == .image && !imageIDs.contains($0.id) })
+            imageIDs.append(added.id)
+        }
+        for id in imageIDs.prefix(AppModel.maxCardThumbnails) {
+            model.requestCardThumbnail(id)
+        }
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.cardThumbnails.count, AppModel.maxCardThumbnails)
+        // Touch the very first image to refresh its LRU recency before loading two more images.
+        let refreshedID = imageIDs[0]
+        let victimID = imageIDs[1]
+        model.requestCardThumbnail(refreshedID)
+        model.requestCardThumbnail(imageIDs[AppModel.maxCardThumbnails])
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.cardThumbnails.count, AppModel.maxCardThumbnails)
+        XCTAssertNotNil(model.cardThumbnails[refreshedID], "Recently hit thumbnail must survive LRU eviction")
+        XCTAssertNil(model.cardThumbnails[victimID], "Least recently used thumbnail must be evicted")
+        await model.shutdown()
+    }
+
+    @MainActor func testRetentionBetweenMultiItemReadsRevokesQueueAndCombine() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, first) = try await controlledModel(payloadGate: gate)
+        let second = try await addTextItem("second recent item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        // Age `first` past 1 hour so switching retention to .oneHour expires `first` while keeping `second`.
+        let aged = try await repo.mutate { state in
+            if let idx = state.items.firstIndex(where: { $0.id == first.id }) {
+                state.items[idx].copiedAt = Date().addingTimeInterval(-3 * 3600)
+            }
+        }
+        model.state = aged.state
+        model.selectedIDs = [first.id, second.id]
+        model.selectionOrder = [first.id, second.id]
+
+        // Read `first` (blocked at payloadGate), queue retention behind it in FIFO before `second` is read.
+        await gate.arm()
+        model.prepareCombination(format: .newline)
+        await gate.waitUntilEntered()
+        model.updateSettings { $0.retention = .oneHour }
+        let deadline = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let queued = await repo.queuedTransactionCount
+        XCTAssertGreaterThan(queued, 0, "Retention update must queue between first and second reads")
+        await gate.release()
+        await model.waitForSettingsWrite()
+        try await settle { !model.state.items.contains(where: { $0.id == first.id }) }
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.combinationPreview.isEmpty, "Expired item already read must never publish in Combination")
+
+        // Repeat the same two-item interleaving for startQueue.
+        let third = try await addTextItem("third recent item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(5))
+        let agedSecond = try await repo.mutate { state in
+            if let idx = state.items.firstIndex(where: { $0.id == second.id }) {
+                state.items[idx].copiedAt = Date().addingTimeInterval(-3 * 3600)
+            }
+        }
+        model.state = agedSecond.state
+        model.selectedIDs = [second.id, third.id]
+        model.selectionOrder = [second.id, third.id]
+        await gate.arm()
+        model.startQueue(mode: .copy)
+        await gate.waitUntilEntered()
+        model.updateSettings { $0.retention = .oneHour }
+        let deadline2 = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline2 { try await Task.sleep(for: .milliseconds(10)) }
+        await gate.release()
+        await model.waitForSettingsWrite()
+        try await settle { !model.state.items.contains(where: { $0.id == second.id }) }
+        await model.waitForContentOperations()
+        XCTAssertNil(model.queue, "Expired item already read must never publish in Queue")
+        // Delayed-snapshot FIFO test: retention deletes `fourth` directly in repository between read 1
+        // and read 2 BEFORE AppModel.apply(_:) ever runs on MainActor; payloadIfLive(requiringLive:) must still reject!
+        let fourth = try await addTextItem("fourth recent item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(8))
+        let fifth = try await addTextItem("fifth recent item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(9))
+        model.selectedIDs = [fourth.id, fifth.id]
+        model.selectionOrder = [fourth.id, fifth.id]
+        await gate.arm()
+        model.startQueue(mode: .copy)
+        await gate.waitUntilEntered()
+        // Delete `fourth` directly on `repo` WITHOUT applying snapshot to `model.state`.
+        let directDeletion = Task { try await repo.mutate { $0.deleteEverywhere(fourth.id) } }
+        let deadline3 = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline3 { try await Task.sleep(for: .milliseconds(10)) }
+        let queued3 = await repo.queuedTransactionCount
+        XCTAssertGreaterThan(queued3, 0, "Direct item deletion must queue behind read 1 before releasing barrier")
+        await gate.release()
+        _ = try await directDeletion.value
+        await model.waitForContentOperations()
+        XCTAssertNil(model.queue, "Repository FIFO required-ID validation must reject Queue even before apply() updates AppModel.state")
+        // Delayed-snapshot FIFO test: deleting a stack directly in repository between read 1 and read 2
+        // while keeping both members live AND withholding AppModel.apply(_:) must still abort Library Start Queue & Combine!
+        let sixth = try await addTextItem("sixth stack item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(10))
+        let seventh = try await addTextItem("seventh stack item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(11))
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "QueueStack", itemIDs: [sixth.id, seventh.id]) }
+        model.state = stackSnap.state
+        let qStackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+        await gate.arm()
+        model.startQueue(mode: .copy, stackID: qStackID)
+        await gate.waitUntilEntered()
+        // Delete stack directly on repo (members remain live as recent items!) WITHOUT applying snapshot to model.
+        let deleteStackDirect = Task { try await repo.mutate { _ = $0.deleteStack(qStackID, now: Date()) } }
+        let deadline4 = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline4 { try await Task.sleep(for: .milliseconds(10)) }
+        let queued4 = await repo.queuedTransactionCount
+        XCTAssertGreaterThan(queued4, 0, "Direct stack deletion must be queued behind read 1 before releasing barrier")
+        await gate.release()
+        _ = try await deleteStackDirect.value
+        await model.waitForContentOperations()
+        XCTAssertNil(model.queue, "Deleting stack between reads while keeping members live and withholding snapshot must reject Library Start Queue")
+
+        // Same delayed-snapshot FIFO test for Combine: delete first item directly on repo between reads without apply().
+        model.selectedIDs = [sixth.id, seventh.id]
+        model.selectionOrder = [sixth.id, seventh.id]
+        await gate.arm()
+        model.prepareCombination(format: .newline)
+        await gate.waitUntilEntered()
+        let deleteCombineDirect = Task { try await repo.mutate { $0.deleteEverywhere(sixth.id) } }
+        let deadline5 = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline5 { try await Task.sleep(for: .milliseconds(10)) }
+        let queued5 = await repo.queuedTransactionCount
+        XCTAssertGreaterThan(queued5, 0, "Direct item deletion must be queued behind read 1 before releasing barrier")
+        await gate.release()
+        _ = try await deleteCombineDirect.value
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.combinationPreview.isEmpty, "Delayed-snapshot item deletion between Combine reads must reject publication inside FIFO")
+        XCTAssertNil(model.recoveryMessage)
+        await model.shutdown()
+    }
+
+    @MainActor func testStaleCreateStackDoesNotPauseCaptureWhileEmptyStackStillSaves() async throws {
+        let mutationGate = OperationBarrier()
+        let (model, repo, item) = try await controlledModel(mutationGate: mutationGate)
+        model.enableCapture()
+        try await settle { model.captureState == .active }
+
+        model.selectedIDs = [item.id]; model.selectionOrder = [item.id]
+        await mutationGate.arm()
+        let deletion = Task { try await repo.mutate { $0.deleteEverywhere(item.id) } }
+        await mutationGate.waitUntilEntered()
+        model.createStack(name: "Stale Selection Stack")
+        let deadline = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        await mutationGate.release()
+        _ = try await deletion.value
+        try await settle { model.status == "An item in this selection is no longer available." }
+        XCTAssertTrue(model.state.stacks.isEmpty)
+        XCTAssertNil(model.recoveryMessage)
+        XCTAssertEqual(model.captureState, .active)
+
+        // Intentional empty stack creation from Library still succeeds normally.
+        model.selectedIDs = []; model.selectionOrder = []
+        model.createStack(name: "Empty Intentional Stack")
+        try await settle { model.state.stacks.contains(where: { $0.name == "Empty Intentional Stack" }) }
+        XCTAssertEqual(model.status, "Stack saved.")
+        await model.shutdown()
+    }
+
+    @MainActor func testCombineTokenPreventsCrossSheetHijackAndDeferredPasteAfterDeletion() async throws {
+        let (model, repo, first) = try await controlledModel()
+        defer { model.pasteboardService.pasteboard.releaseGlobally() }
+        let second = try await addTextItem("palette other clip", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "Library Stack", itemIDs: [first.id]) }
+        model.state = stackSnap.state
+        let stackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+
+        // Library sheet prepares tokenA for the stack; Palette then prepares tokenB for `second`.
+        let tokenA = model.prepareCombination(format: .newline, stackID: stackID)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.combinationToken, tokenA)
+
+        model.selectedIDs = [second.id]; model.selectionOrder = [second.id]
+        let tokenB = model.prepareCombination(format: .newline)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.combinationToken, tokenB)
+
+        // Stale Library sheet tokenA must be refused for Copy and Export.
+        let countBefore = model.pasteboardService.changeCount
+        var chooserCalled = false
+        model.exportChooserOverride = { chooserCalled = true; return nil }
+        model.copyCombination(token: tokenA)
+        model.exportCombination(token: tokenA)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.changeCount, countBefore)
+        XCTAssertFalse(chooserCalled)
+
+        // Superseded sheet A cannot hijack Sheet B through the Format picker.
+        let rejectedFormat = model.updateCombinationFormat(.bullets, token: tokenA)
+        XCTAssertNil(rejectedFormat)
+        XCTAssertEqual(model.combinationToken, tokenB)
+        XCTAssertEqual(model.combinationFormat, .newline)
+        XCTAssertEqual(model.combinationPreview, "palette other clip")
+
+        // Active sheet B changing format reuses its original ordered source IDs even after shared selection changes.
+        model.selectedIDs = [first.id]; model.selectionOrder = [first.id]
+        let tokenB2 = try XCTUnwrap(model.updateCombinationFormat(.bullets, token: tokenB))
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.combinationToken, tokenB2)
+        XCTAssertEqual(model.combinationPreview, "- palette other clip")
+
+        // Current tokenB2 succeeds.
+        model.copyCombination(token: tokenB2)
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), "- palette other clip")
+
+        // Switching to an incompatible format (Markdown Links on plain text without URL) empties preview
+        // while preserving the active token so the user can switch back to Newline in the same sheet.
+        let tokenMarkdown = try XCTUnwrap(model.updateCombinationFormat(.markdownLinks, token: tokenB2))
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.combinationPreview.isEmpty)
+        XCTAssertEqual(model.combinationToken, tokenMarkdown, "Recoverable format mismatch must preserve active sheet token")
+        // Copy/Export stay refused while preview is empty; superseded tokenA stays rejected.
+        let countAfterBullets = model.pasteboardService.changeCount
+        model.copyCombination(token: tokenMarkdown)
+        XCTAssertEqual(model.pasteboardService.changeCount, countAfterBullets)
+        XCTAssertNil(model.updateCombinationFormat(.newline, token: tokenA))
+        // Returning to Newline in the same sheet succeeds with the original ordered source IDs.
+        let tokenBack = try XCTUnwrap(model.updateCombinationFormat(.newline, token: tokenMarkdown))
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.combinationToken, tokenBack)
+        XCTAssertEqual(model.combinationPreview, "palette other clip")
+
+        // Deferred pasteCombination must abort after Task.yield() if its stack is deleted during dismissal.
+        let tokenC = model.prepareCombination(format: .newline, stackID: stackID)
+        await model.waitForContentOperations()
+        model.status = "before paste"
+        model.onDismissPalette = { model.deleteStack(stackID) }
+        model.pasteCombination(token: tokenC)
+        await model.waitForContentOperations()
+        try await settle { model.state.stacks.isEmpty }
+        XCTAssertNotEqual(model.status, "Exact preview copied. Press Command-V in your destination.", "Deferred paste must not complete after source stack deletion")
+        await model.shutdown()
+    }
+
+    @MainActor func testStalePinAfterRetentionDoesNotPauseCapture() async throws {
+        let mutationGate = OperationBarrier()
+        let (model, repo, item) = try await controlledModel(mutationGate: mutationGate)
+        model.enableCapture()
+        try await settle { model.captureState == .active }
+
+        await mutationGate.arm()
+        let deletion = Task { try await repo.mutate { $0.deleteEverywhere(item.id) } }
+        await mutationGate.waitUntilEntered()
+        model.togglePin(item.id)
+        let deadline = Date().addingTimeInterval(5)
+        while await repo.queuedTransactionCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        await mutationGate.release()
+        _ = try await deletion.value
+        try await settle { model.state.items.isEmpty }
+        XCTAssertNil(model.recoveryMessage)
+        XCTAssertEqual(model.captureState, .active)
+        let writable = await repo.isWritable
+        XCTAssertTrue(writable)
+        await model.shutdown()
+    }
+
+    @MainActor func testPreparedCombineClearsOnStackDeletionAndPaletteReconcilePreservesLibraryStackCombine() async throws {
+        let (model, repo, first) = try await controlledModel()
+        defer { model.pasteboardService.pasteboard.releaseGlobally() }
+        let second = try await addTextItem("unpinned stack member", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "Brief", itemIDs: [first.id, second.id]) }
+        model.state = stackSnap.state
+        let stackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+
+        // Prepare Library stack Combine (unpinned members).
+        let stackToken = model.prepareCombination(format: .newline, stackID: stackID)
+        await model.waitForContentOperations()
+        XCTAssertFalse(model.combinationPreview.isEmpty)
+
+        // Switching Palette to Pinned and reconciling Palette selection must NOT clobber Library's stack Combine.
+        model.libraryScope = .pinned
+        model.selectedIDs = [first.id]; model.selectionOrder = [first.id]
+        let countBefore = model.pasteboardService.changeCount
+        model.copyVisibleSelected(asPlainText: true)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.changeCount, countBefore, "Shift-Return must refuse hidden item")
+        XCTAssertTrue(model.selectedIDs.isEmpty)
+        XCTAssertFalse(model.combinationPreview.isEmpty, "Palette reconciliation must preserve Library-owned stack Combine")
+
+        // Deleting the stack AFTER Combine already published must clear cached plaintext and block Copy/Export.
+        var chooserCalled = false
+        model.exportChooserOverride = { chooserCalled = true; return nil }
+        model.deleteStack(stackID)
+        try await settle { model.state.stacks.isEmpty }
+        XCTAssertTrue(model.combinationPreview.isEmpty)
+        model.copyCombination(token: stackToken)
+        model.exportCombination(token: stackToken)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.changeCount, countBefore)
+        XCTAssertFalse(chooserCalled)
+        await model.shutdown()
+    }
+
+    @MainActor func testExportStackDeletionStopsBeforeChooserAndKeychainFailureEntersRecovery() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, first) = try await controlledModel(payloadGate: gate)
+        let second = try await addTextItem("second export clip", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        let stackSnap = try await repo.mutate { _ = try $0.createStack(name: "Exportable", itemIDs: [first.id, second.id]) }
+        model.state = stackSnap.state
+        let stackID = try XCTUnwrap(stackSnap.state.stacks.first?.id)
+
+        var chooserCalled = false
+        model.exportChooserOverride = { chooserCalled = true; return nil }
+        await gate.arm()
+        model.exportSelection(format: .markdown, includeImages: false, stackID: stackID)
+        await gate.waitUntilEntered()
+        model.deleteStack(stackID)
+        await gate.release()
+        try await settle { model.state.stacks.isEmpty }
+        await model.waitForContentOperations()
+        XCTAssertFalse(chooserCalled, "Deleting a stack mid-Export must stop before presenting the save chooser")
+        await model.shutdown()
+
+        // Keychain failure during Export must route through fail(error) with exact diagnostic code.
+        final class ExportToggleKeyProvider: VaultKeyProvider, @unchecked Sendable {
+            private let inner = FixtureVaultKeys()
+            private let lock = NSLock()
+            private var failReads = false
+            func setFailReads(_ flag: Bool) { lock.lock(); failReads = flag; lock.unlock() }
+            func key(createIfMissing: Bool) async throws -> Data? {
+                let fail = lock.withLock { failReads }
+                if fail { throw KeychainVaultError(operation: "read", status: errSecInteractionNotAllowed) }
+                return await inner.key(createIfMissing: createIfMissing)
+            }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-export-keychain-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let keys = ExportToggleKeyProvider()
+        let vaultRepo = try LibraryRepository(directory: dir, provider: keys)
+        let p = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("encrypted export clip".utf8))])
+        let s = try await vaultRepo.ingest(p, source: .init(), now: Date(), sessionIDs: [])
+        let item = try XCTUnwrap(s.state.items.first)
+        let failingModel = AppModel(fixtureMode: true, repository: vaultRepo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.export-kc." + UUID().uuidString)))
+        defer { failingModel.pasteboardService.pasteboard.releaseGlobally() }
+        var failingChooserCalled = false
+        failingModel.exportChooserOverride = { failingChooserCalled = true; return nil }
+        failingModel.state = s.state
+        failingModel.selectedIDs = [item.id]; failingModel.selectionOrder = [item.id]
+        keys.setFailReads(true)
+        failingModel.exportSelection(format: .markdown, includeImages: false)
+        await failingModel.waitForContentOperations()
+        XCTAssertFalse(failingChooserCalled)
+        XCTAssertEqual(failingModel.recoveryKind, .unreadable)
+        XCTAssertEqual(failingModel.recoveryDiagnostic, "vault.keychain.read (OSStatus -25308) (interaction disallowed)")
+        XCTAssertTrue(failingModel.editsLocked)
+        await failingModel.shutdown()
     }
 }

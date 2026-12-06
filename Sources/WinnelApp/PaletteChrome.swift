@@ -143,3 +143,91 @@ struct FeedbackPill: View {
         .accessibilityHidden(true)
     }
 }
+
+/// Supplemental floating queue strip under the menu bar. Never takes focus (`canBecomeKey = false`)
+/// and never displays clipboard content (screen-share safe); keeps clickable Back / Next / Cancel
+/// controls while in-window strips and the status menu remain the keyboard/VoiceOver surfaces.
+@MainActor final class QueueHUD {
+    private final class Panel: NSPanel {
+        override var canBecomeKey: Bool { false }
+        override var canBecomeMain: Bool { false }
+    }
+    private var panel: Panel?
+    private let hosting: NSHostingView<QueueHUDContent>
+
+    init(model: AppModel) {
+        hosting = NSHostingView(rootView: QueueHUDContent(model: model))
+    }
+
+    func update(visible: Bool) {
+        guard visible else { hide(); return }
+        let size = hosting.fittingSize
+        let panel = self.panel ?? makePanel()
+        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
+        if let bounds = screen?.visibleFrame {
+            // Sit cleanly beneath FeedbackHUD's top-right slot so the two never overlap.
+            let width = max(size.width, 260)
+            let height = max(size.height, 46)
+            panel.setFrame(NSRect(x: bounds.maxX - width - 16, y: bounds.maxY - height - 62, width: width, height: height), display: false)
+        }
+        panel.orderFrontRegardless()
+    }
+
+    func hide() { panel?.orderOut(nil) }
+
+    private func makePanel() -> Panel {
+        let panel = Panel(contentRect: NSRect(x: 0, y: 0, width: 280, height: 48), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.contentView = PaletteChrome.container(for: hosting, cornerRadius: 18)
+        self.panel = panel
+        return panel
+    }
+}
+
+private struct QueueHUDContent: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        if let queue = model.queue {
+            HStack(spacing: 10) {
+                Image(systemName: queue.isComplete ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(queue.isComplete
+                         ? String(localized: "Queue complete", bundle: L10n.bundle)
+                         : String(localized: "Queue \(min(queue.position + 1, queue.entries.count)) of \(queue.entries.count)", bundle: L10n.bundle))
+                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                    if let next = model.activeNextShortcut, !queue.isComplete {
+                        Text(String(localized: "Next: \(next)", bundle: L10n.bundle))
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    } else {
+                        Text(queue.mode == .copy ? String(localized: "Copy mode", bundle: L10n.bundle) : String(localized: "Paste mode", bundle: L10n.bundle))
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 6)
+                Button { model.backInQueue() } label: { Image(systemName: "backward.fill").font(.system(size: 11)) }
+                    .buttonStyle(.bordered).controlSize(.small).disabled(queue.position == 0)
+                    .help(String(localized: "Back", bundle: L10n.bundle))
+                    .accessibilityLabel(String(localized: "Back", bundle: L10n.bundle))
+                Button { model.nextInQueue() } label: {
+                    Text(queue.mode == .copy ? String(localized: "Next", bundle: L10n.bundle) : String(localized: "Paste", bundle: L10n.bundle))
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent).controlSize(.small).disabled(queue.current == nil)
+                Button { model.cancelQueue() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help(String(localized: "Cancel Queue", bundle: L10n.bundle))
+                    .accessibilityLabel(String(localized: "Cancel Queue", bundle: L10n.bundle))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .fixedSize()
+        }
+    }
+}

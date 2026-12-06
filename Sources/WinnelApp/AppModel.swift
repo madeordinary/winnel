@@ -1,14 +1,25 @@
 import AppKit
 import Combine
+import ImageIO
 import ServiceManagement
 import WinnelCore
 import WinnelPlatform
 import WinnelStorage
 
-enum LibraryScope: String, CaseIterable { case recent, pinned, all }
+enum LibraryScope: Hashable { case recent, pinned, all, stack(UUID) }
+/// Precomputed validated link action for the preview panel so SwiftUI body avoids parsing full URLs.
+enum PreviewLinkAction: Equatable, Sendable { case browser, mail }
 /// Why capture stopped. Only an unreadable library locks settings and library edits; a full or
 /// partly cleaned-up library stays readable so the user can free space.
 enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, actionFailed }
+
+/// Frozen `(id, copiedAt)` candidate snapshot for timed Clear Recent (15m / 1h) so simulation and
+/// execution agree even if a new copy—or consecutive re-copy of the same UUID—arrives while open.
+struct ClearRecentWindow: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let approvedItems: [UUID: Date]
+}
 
 @MainActor final class AppModel: ObservableObject {
     @Published var state = LibraryState()
@@ -21,16 +32,55 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             refreshSearch()
         }
     }
-    @Published var libraryScope: LibraryScope = .recent { didSet { reconcileVisibleSelection() } }
+    @Published var libraryScope: LibraryScope = .recent { didSet { if libraryScope != oldValue { reconcileVisibleSelection() } } }
     @Published var kindFilter: ClipKind? { didSet { if kindFilter != oldValue { reconcileVisibleSelection() } } }
+    @Published var sourceAppFilter: String? { didSet { if sourceAppFilter != oldValue { reconcileVisibleSelection() } } }
+    /// Controls on-demand preview inside the card-first palette; false avoids eager payload reads
+    /// and file-availability probes while browsing cards.
+    @Published var palettePreviewVisible = false {
+        didSet {
+            guard palettePreviewVisible != oldValue else { return }
+            if palettePreviewVisible {
+                if let first = selectedItems.first?.id, first != previewTargetID { loadPreview(first) }
+            } else if libraryInspectedItemID == nil {
+                clearPreviewState()
+            }
+        }
+    }
+    /// Tracks the specific item currently displayed in an open Library inspector, rather than a
+    /// stale boolean, so closing or emptying the inspector stops eager preview loads immediately.
+    @Published var libraryInspectedItemID: UUID? = nil {
+        didSet {
+            guard libraryInspectedItemID != oldValue else { return }
+            if let id = libraryInspectedItemID {
+                if id != previewTargetID { loadPreview(id) }
+            } else if !palettePreviewVisible {
+                clearPreviewState()
+            }
+        }
+    }
+    @Published private(set) var lastCopiedItemID: UUID?
+    @Published var palettePopoverActive = false
+    private var copiedBadgeTask: Task<Void, Never>?
     @Published var selectedIDs: Set<UUID> = [] {
-        didSet { if selectedIDs != oldValue { selectionRevision += 1; cancelPendingClipboardAction() } }
+        didSet {
+            if selectedIDs != oldValue {
+                selectionRevision += 1
+                cancelPendingClipboardAction()
+                if let inspected = libraryInspectedItemID, selectedIDs != [inspected] {
+                    libraryInspectedItemID = nil
+                }
+            }
+        }
     }
     @Published var selectionOrder: [UUID] = []
     @Published var queue: PasteQueue? { didSet { scheduleQueueExpiry() } }
     @Published var status = String(localized: "Capture is off. Enable it when you are ready.", bundle: L10n.bundle)
-    @Published var recoveryMessage: String? { didSet { if recoveryMessage == nil { recoveryKind = nil } } }
+    @Published var recoveryMessage: String? { didSet { if recoveryMessage == nil { recoveryKind = nil; recoveryDiagnostic = nil } } }
     @Published private(set) var recoveryKind: RecoveryKind?
+    /// Safe operational failure code (vault case / Keychain OSStatus) shown in Recovery Details;
+    /// never includes clipboard content, secrets or local paths.
+    @Published private(set) var recoveryDiagnostic: String?
     /// True once a load validated the library or a confirmed reset emptied it.
     @Published private(set) var libraryReady = false
     /// Settings and library edits (and their side effects such as login items) are refused
@@ -45,10 +95,40 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     @Published var combinationPreview = ""
     @Published var combinationFormat: CombinationFormat = .newline
     @Published private(set) var combinationLoading = false
+    /// Per-preparation token binding an invoking Combine sheet and its Copy/Paste/Export actions
+    /// to one exact preparation so another sheet or a deletion cannot hijack or reuse it.
+    @Published private(set) var combinationToken: UUID?
+    private enum StaleSelectionError: Error { case expired }
     @Published var previewPayload: ClipPayload?
     @Published private(set) var previewThumbnailData: Data?
     @Published private(set) var previewThumbnailFinished = false
+    @Published private(set) var previewLinkAction: PreviewLinkAction?
+    /// Bounded RAM-only LRU cache of decoded card thumbnails (never written unencrypted to disk).
+    @Published private(set) var cardThumbnails: [UUID: NSImage] = [:]
+    private var cardThumbnailBytes: [UUID: Int] = [:]
+    private var cardThumbnailOrder: [UUID] = []
+    private var cardThumbnailTotalBytes = 0
+    private var pendingThumbnailIDs: [UUID] = []
+    private var pendingThumbnailSet: Set<UUID> = []
+    private var inFlightThumbnailID: UUID?
+    private var cardThumbnailDrainActive = false
+    static let maxCardThumbnails = 24
+    static let maxCardThumbnailDecodedBytes = 12 * 1024 * 1024
+    static let maxPendingThumbnails = 24
+    /// Injectable for offline tests; defaults to NSWorkspace.shared.open on explicit user clicks.
+    var openURLHandler: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Injectable for headless offline tests to observe whether Export reached the save chooser.
+    var exportChooserOverride: (() -> URL?)? = nil
     @Published private var searchResults: [ClipboardItem] = []
+    @Published var librarySearchQuery = "" {
+        didSet {
+            guard librarySearchQuery != oldValue else { return }
+            librarySearchMatchIDs = []
+            refreshLibrarySearch()
+        }
+    }
+    @Published private(set) var librarySearchMatchIDs: Set<UUID> = []
+    private var librarySearchTask: Task<Void, Never>?
     /// Incremented each time the palette opens so its view can focus search.
     @Published private(set) var paletteOpenCount = 0
     let fixtureMode: Bool
@@ -88,7 +168,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     /// "Resume after lock or sleep" control on this flag rather than on the monitor state.
     @Published private(set) var lifecycleSuspended = false
     private var contentTasks: [UUID: Task<Void, Never>] = [:]
-    private enum ContentOperationKind: Hashable { case preview, combination, queuePreparation, queueDispatch, clipboard, exportPreparation }
+    private enum ContentOperationKind: Hashable { case preview, cardThumbnails, combination, queuePreparation, queueDispatch, clipboard, exportPreparation }
     private var contentSlots: [ContentOperationKind: (id: UUID, task: Task<Void, Never>)] = [:]
     private var clearClipboardCount: Int?
     private var appliedRevision = -1
@@ -108,6 +188,18 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     var screenLockProbe: () -> Bool = { SessionLockState.screenAppearsLocked() }
     private var settingsWriteTask: Task<Void, Never>?
     private var settingsGeneration = 0
+    /// Keeps optimistic in-flight settings edits visible until the latest settings write commits
+    /// or fails, so an earlier snapshot cannot overwrite a newer pending toggle.
+    private var pendingSettings: Settings?
+    private var pendingSettingsTouchesCapture = false
+    private var activeCombinationStackID: UUID?
+    private var activeCombinationItemIDs: Set<UUID> = []
+    private var activeCombinationOrderedItemIDs: [UUID] = []
+    private var activeExportStackID: UUID?
+    private var activeExportItemIDs: Set<UUID> = []
+    private var activeQueuePreparationStackID: UUID?
+    private var activeQueuePreparationIDs: Set<UUID> = []
+    private var exportGeneration = 0
     /// Every clipboard write claims a token when the user invokes it; an older pending write
     /// that finds a newer token never writes, dispatches, advances a queue or reports success.
     private var clipboardOwner = 0
@@ -143,16 +235,40 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         clipboardAccessStatus = pasteboardService.permissionStatus
     }
     var visibleItems: [ClipboardItem] {
-        let items: [ClipboardItem]
-        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { items = searchResults }
-        else {
+        var items: [ClipboardItem]
+        let hasQuery = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasQuery {
+            if case .stack(let stackID) = libraryScope, let stack = state.stacks.first(where: { $0.id == stackID }) {
+                let matched = Set(searchResults.map(\.id))
+                items = stack.memberships.compactMap { m in matched.contains(m.itemID) ? state.items.first(where: { $0.id == m.itemID }) : nil }
+            } else {
+                items = searchResults
+            }
+        } else {
             switch libraryScope {
             case .recent: items = state.recentItems
             case .pinned: items = state.items.filter(\.isPinned).sorted { $0.copiedAt > $1.copiedAt }
             case .all: items = state.items.sorted { $0.copiedAt > $1.copiedAt }
+            case .stack(let stackID):
+                if let stack = state.stacks.first(where: { $0.id == stackID }) {
+                    items = stackItems(stack)
+                } else {
+                    items = state.recentItems
+                }
             }
         }
-        return kindFilter.map { kind in items.filter { $0.kind == kind } } ?? items
+        if let kindFilter { items = items.filter { $0.kind == kindFilter } }
+        if let sourceAppFilter { items = items.filter { $0.source.bundleIdentifier == sourceAppFilter } }
+        return items
+    }
+    /// Distinct known source applications across the current library for the local App filter menu.
+    var availableSourceApps: [(id: String, name: String)] {
+        var byID: [String: String] = [:]
+        for item in state.items {
+            guard let id = item.source.bundleIdentifier, !id.isEmpty else { continue }
+            if byID[id] == nil { byID[id] = item.source.name ?? id }
+        }
+        return byID.map { (id: $0.key, name: $0.value) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
     var selectedItems: [ClipboardItem] {
         let ordered = selectionOrder.filter { selectedIDs.contains($0) }
@@ -221,11 +337,35 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     private func invalidateContentOperations() {
         contentGeneration += 1; queueGeneration += 1; queueDispatchPending = false
         previewGeneration += 1; combinationGeneration += 1; combinationLoading = false
+        exportGeneration += 1
+        activeQueuePreparationStackID = nil; activeQueuePreparationIDs.removeAll()
+        combinationToken = nil
+        activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll()
+        activeExportStackID = nil; activeExportItemIDs.removeAll()
         for task in contentTasks.values { task.cancel() }
         selectedIDs.removeAll(); selectionOrder.removeAll()
         queue?.cancel(); queue = nil
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; combinationPreview = ""
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; combinationPreview = ""
+        clearCardThumbnails()
+        copiedBadgeTask?.cancel(); lastCopiedItemID = nil
         searchTask?.cancel(); searchResults = []; autoSelectPending = false; previewTargetID = nil
+        librarySearchTask?.cancel(); librarySearchMatchIDs = []
+    }
+    private func clearPreviewState() {
+        previewGeneration += 1
+        contentSlots[.preview]?.task.cancel()
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
+    }
+    private func clearCardThumbnails() {
+        contentSlots[.cardThumbnails]?.task.cancel()
+        cardThumbnails.removeAll()
+        cardThumbnailBytes.removeAll()
+        cardThumbnailOrder.removeAll()
+        cardThumbnailTotalBytes = 0
+        pendingThumbnailIDs.removeAll()
+        pendingThumbnailSet.removeAll()
+        inFlightThumbnailID = nil
+        cardThumbnailDrainActive = false
     }
     private func contentOperationIsCurrent(_ generation: Int) -> Bool {
         // Reads stay available in a readable recovery (full library, unfinished cleanup) so
@@ -283,16 +423,101 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         appliedRevision = snapshot.revision
         lastCommittedSettings = snapshot.state.settings
         state = snapshot.state; usageBytes = snapshot.usage
-        selectedIDs.formIntersection(state.items.map(\.id)); selectionOrder.removeAll { !selectedIDs.contains($0) }
+        if let pendingSettings {
+            var overlaid = pendingSettings
+            if !pendingSettingsTouchesCapture {
+                overlaid.captureEnabled = snapshot.state.settings.captureEnabled
+                overlaid.capturePaused = snapshot.state.settings.capturePaused
+                overlaid.pauseUntil = snapshot.state.settings.pauseUntil
+            }
+            state.settings = overlaid
+        }
+        syncCapturePolicy()
+        let liveIDs = Set(state.items.map(\.id))
+        let liveStackIDs = Set(state.stacks.map(\.id))
+        selectedIDs.formIntersection(liveIDs); selectionOrder.removeAll { !selectedIDs.contains($0) }
+        pruneCardThumbnails(retaining: liveIDs)
+        if let inspected = libraryInspectedItemID, !liveIDs.contains(inspected) {
+            libraryInspectedItemID = nil
+        }
+        if let target = previewTargetID, (!liveIDs.contains(target) || (!selectedIDs.contains(target) && libraryInspectedItemID != target)) {
+            clearPreviewState()
+        } else if selectedIDs.isEmpty && libraryInspectedItemID == nil && (previewPayload != nil || previewThumbnailData != nil || previewTargetID != nil) {
+            clearPreviewState()
+        }
+        let queueStackGone = activeQueuePreparationStackID.map { !liveStackIDs.contains($0) } ?? false
+        let queueItemGone = !activeQueuePreparationIDs.isEmpty && !activeQueuePreparationIDs.isSubset(of: liveIDs)
+        if queueStackGone || queueItemGone {
+            queueGeneration += 1
+            activeQueuePreparationStackID = nil
+            activeQueuePreparationIDs.removeAll()
+            contentSlots[.queuePreparation]?.task.cancel()
+        }
+        let combineStackGone = activeCombinationStackID.map { !liveStackIDs.contains($0) } ?? false
+        let combineItemGone = !activeCombinationItemIDs.isEmpty && !activeCombinationItemIDs.isSubset(of: liveIDs)
+        if combineStackGone || combineItemGone {
+            clearCombinationState()
+        }
+        let exportStackGone = activeExportStackID.map { !liveStackIDs.contains($0) } ?? false
+        let exportItemGone = !activeExportItemIDs.isEmpty && !activeExportItemIDs.isSubset(of: liveIDs)
+        if exportStackGone || exportItemGone {
+            exportGeneration += 1
+            activeExportStackID = nil
+            activeExportItemIDs.removeAll()
+            contentSlots[.exportPreparation]?.task.cancel()
+        }
+        if case .stack(let stackID) = libraryScope, !liveStackIDs.contains(stackID) {
+            libraryScope = .recent
+        }
+        if let appID = sourceAppFilter, !state.items.contains(where: { $0.source.bundleIdentifier == appID }) {
+            sourceAppFilter = nil
+        }
         if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
         refreshSearch()
+        refreshLibrarySearch()
+    }
+    /// Clears selection and pending selection-dependent work if an item was hidden by a view filter.
+    func reconcilePaletteSelectionToVisible() {
+        let visible = Set(visibleItems.map(\.id))
+        if !selectedIDs.isSubset(of: visible) {
+            reconcileVisibleSelection(allowedIDs: visible)
+        }
+    }
+    func clearPreviewIfNoSelection() {
+        if selectedItems.isEmpty && libraryInspectedItemID == nil { clearPreviewState() }
+    }
+    func clearSelectionIfMatching(_ id: UUID) {
+        guard selectedIDs == [id] else { return }
+        reconcileVisibleSelection(allowedIDs: [], reset: true)
+    }
+    private func syncCapturePolicy() {
+        pasteboardService.policy.byteLimit = min(max(1, state.settings.captureByteLimit), CapturePolicy.maxByteLimit)
+        pasteboardService.policy.skippedKinds = state.settings.effectiveSkippedCaptureKinds
+    }
+    private func pruneCardThumbnails(retaining liveIDs: Set<UUID>) {
+        let stale = Set(cardThumbnails.keys).subtracting(liveIDs)
+        for id in stale {
+            cardThumbnails.removeValue(forKey: id)
+            if let bytes = cardThumbnailBytes.removeValue(forKey: id) { cardThumbnailTotalBytes = max(0, cardThumbnailTotalBytes - bytes) }
+        }
+        if !stale.isEmpty { cardThumbnailOrder.removeAll { stale.contains($0) } }
+        if !pendingThumbnailIDs.isEmpty {
+            pendingThumbnailIDs.removeAll { !liveIDs.contains($0) }
+            pendingThumbnailSet = Set(pendingThumbnailIDs)
+        }
     }
     private func fail(_ error: Error) {
         captureControlGeneration += 1
         invalidateContentOperations()
+        pendingSettings = nil
+        pendingSettingsTouchesCapture = false
+        activeCombinationStackID = nil
+        activeExportStackID = nil
         state.settings = lastCommittedSettings
+        syncCapturePolicy()
         onSettingsChanged?(state.settings)
         monitor.pause()
+        recoveryDiagnostic = Self.diagnosticText(for: error)
         if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull {
             recoveryKind = .storageFull
             recoveryMessage = String(localized: "The managed storage budget is full, including encrypted metadata and transaction space. Pins and stacks have been preserved. Open Settings to clear recent history or Saved Stacks to remove items you no longer need, then retry capture.", bundle: L10n.bundle)
@@ -307,10 +532,28 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         }
         status = String(localized: "Capture paused: action or storage failed.", bundle: L10n.bundle)
     }
-    /// Errors that mean the library can't be trusted as read: a sealed vault failure, a refused
-    /// write, or an authenticated manifest that doesn't decode.
+    /// Errors that mean the library can't be trusted as read: a sealed vault failure, a Keychain
+    /// error, a refused write, or an authenticated manifest that doesn't decode.
     nonisolated static func makesLibraryUnreadable(_ error: Error) -> Bool {
-        error is VaultError || error is RepositoryWriteRefused || error is DecodingError
+        error is VaultError || error is KeychainVaultError || error is RepositoryWriteRefused || error is DecodingError
+    }
+    /// Stable, non-secret diagnostic string for Recovery Details; never includes local paths or user data.
+    nonisolated static func diagnosticText(for error: Error) -> String {
+        if let keychain = error as? KeychainVaultError { return keychain.diagnosticCode }
+        if let vault = error as? VaultError { return vault.diagnosticCode }
+        if error is RepositoryWriteRefused { return "repository.writeRefused" }
+        if let decoding = error as? DecodingError {
+            switch decoding {
+            case .keyNotFound: return "manifest.decoding.keyNotFound"
+            case .valueNotFound: return "manifest.decoding.valueNotFound"
+            case .typeMismatch: return "manifest.decoding.typeMismatch"
+            case .dataCorrupted: return "manifest.decoding.dataCorrupted"
+            @unknown default: return "manifest.decoding.unknown"
+            }
+        }
+        if let library = error as? LibraryError { return "library.\(library)" }
+        let ns = error as NSError
+        return "error.\(ns.domain) (\(ns.code))"
     }
     private func perform(_ change: @escaping @Sendable (inout LibraryState) throws -> Void, success: String? = nil) {
         guard !shuttingDown else { return }
@@ -341,6 +584,10 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             } catch let transition as RepositoryTransitionError {
                 apply(transition.snapshot)
                 if !(transition.cause is CancellationError) { fail(transition.cause) }
+            } catch LibraryError.captureKindFiltered {
+                if generation == captureControlGeneration, captureState == .active {
+                    status = String(localized: "Last copy skipped by your capture type rules.", bundle: L10n.bundle)
+                }
             } catch is CancellationError { }
             catch { fail(error) }
         }
@@ -364,6 +611,36 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             catch { guard !Task.isCancelled else { return }; fail(error) }
         }
     }
+    private func refreshLibrarySearch() {
+        librarySearchTask?.cancel()
+        let query = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, !lifecycleSuspended, !shuttingDown, !editsLocked else {
+            librarySearchMatchIDs = []
+            return
+        }
+        guard let repository else {
+            librarySearchMatchIDs = Set(state.search(query).map(\.id))
+            return
+        }
+        librarySearchTask = Task {
+            do {
+                let result = try await repository.search(query)
+                guard !Task.isCancelled, librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+                librarySearchMatchIDs = Set(result.map(\.id))
+            } catch {
+                guard !Task.isCancelled else { return }
+                fail(error)
+            }
+        }
+    }
+    private var previewDemandActive: Bool {
+        palettePreviewVisible || libraryInspectedItemID != nil || (previewPayload != nil && previewTargetID != nil)
+    }
+    /// Preview demand specifically for Palette navigation/auto-selection; an open Library
+    /// inspector alone must never cause Palette arrows to eagerly load payloads.
+    private var palettePreviewDemandActive: Bool {
+        palettePreviewVisible || (previewPayload != nil && previewTargetID != nil && libraryInspectedItemID == nil)
+    }
     /// A changed query or a newly opened palette has already revoked the previous selection.
     /// Once the results for that query publish, select the first one unless the user chose.
     private func autoSelectFirstIfPending() {
@@ -371,19 +648,20 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         autoSelectPending = false
         guard selectedIDs.isEmpty, let first = visibleItems.first else { return }
         selectedIDs = [first.id]; selectionOrder = [first.id]
-        loadPreview(first.id)
+        if palettePreviewDemandActive { loadPreview(first.id) }
     }
     /// Starts each palette session from the newest visible item. Pending selection-dependent
     /// work from the previous session is revoked even when the query is already empty;
     /// an established queue keeps its approved snapshot.
     func prepareForPaletteOpen() {
+        palettePreviewVisible = false
         reconcileVisibleSelection(allowedIDs: [], reset: true)
         if searchQuery.isEmpty { autoSelectPending = true; refreshSearch() } else { searchQuery = "" }
         paletteOpenCount += 1
     }
     /// Brings an already open palette forward without touching its query or selection.
     func requestPaletteFocus() {
-        if let first = selectedItems.first?.id, first != previewTargetID { loadPreview(first) }
+        if palettePreviewDemandActive, let first = selectedItems.first?.id, first != previewTargetID { loadPreview(first) }
         paletteOpenCount += 1
     }
     /// Arrow keys from the search field move a single selection through the visible results.
@@ -394,26 +672,47 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         let index = current.map { min(max($0 + offset, 0), items.count - 1) } ?? (offset > 0 ? 0 : items.count - 1)
         let id = items[index].id
         guard selectedIDs != [id] else { return }
+        let keepPreview = palettePreviewDemandActive
         reconcileVisibleSelection(allowedIDs: [], reset: true)
         selectedIDs = [id]; selectionOrder = [id]
-        loadPreview(id)
+        if keepPreview { loadPreview(id) }
     }
     private func reconcileVisibleSelection(allowedIDs: Set<UUID>? = nil, reset: Bool = false) {
         let previousFirst = selectedItems.first?.id
         let previousIDs = selectedIDs
+        let hadPreviewDemand = previewDemandActive
         selectedIDs.formIntersection(allowedIDs ?? Set(visibleItems.map(\.id)))
         selectionOrder.removeAll { !selectedIDs.contains($0) }
         if reset || selectedIDs != previousIDs {
-            combinationGeneration += 1; combinationPreview = ""; combinationLoading = false
-            for kind: ContentOperationKind in [.combination, .queuePreparation, .clipboard, .exportPreparation] {
-                contentSlots[kind]?.task.cancel()
+            // Library-owned stack Combine/Export operate on explicit stack membership, not Palette selection.
+            if activeCombinationStackID == nil { clearCombinationState() }
+            if activeExportStackID == nil {
+                exportGeneration += 1
+                activeExportItemIDs.removeAll()
+                contentSlots[.exportPreparation]?.task.cancel()
             }
+            if activeQueuePreparationStackID == nil {
+                queueGeneration += 1
+                activeQueuePreparationIDs.removeAll()
+                contentSlots[.queuePreparation]?.task.cancel()
+            }
+            contentSlots[.clipboard]?.task.cancel()
         }
         guard reset || previousFirst != selectedItems.first?.id else { return }
         previewGeneration += 1
         contentSlots[.preview]?.task.cancel()
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewTargetID = nil
-        if let next = selectedItems.first?.id { loadPreview(next) }
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
+        if hadPreviewDemand, let next = selectedItems.first?.id { loadPreview(next) }
+    }
+    private func clearCombinationState() {
+        combinationGeneration += 1
+        combinationToken = nil
+        activeCombinationStackID = nil
+        activeCombinationItemIDs.removeAll()
+        activeCombinationOrderedItemIDs.removeAll()
+        combinationPreview = ""
+        combinationLoading = false
+        contentSlots[.combination]?.task.cancel()
     }
     func enableCapture() {
         guard recoveryMessage == nil else { status = String(localized: "Resolve storage recovery before enabling capture.", bundle: L10n.bundle); return }
@@ -473,10 +772,12 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             let policy = pasteboardService.policy
             status = String(localized: "Last copy wasn't saved: the image is unreadable, has several frames, or is larger than \(policy.dimensionLimit) pixels per side or \(policy.pixelLimit / 1_000_000) megapixels.", bundle: L10n.bundle)
         case .unsupported: status = String(localized: "Last copy wasn't saved: Winnel keeps one text, link or PNG, TIFF or JPEG image per copy, or file references.", bundle: L10n.bundle)
+        case .filteredKind: status = String(localized: "Last copy skipped by your capture type rules.", bundle: L10n.bundle)
         default: break
         }
     }
     private func resumeIfPermitted() {
+        syncCapturePolicy()
         monitor.exclusions = state.settings.excludedBundleIdentifiers
         guard !lifecycleSuspended else { monitor.suspend(); return }
         guard state.settings.captureEnabled, recoveryMessage == nil, !shuttingDown else { monitor.stop(); return }
@@ -515,7 +816,12 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         var settings = requested
         settings.launchAtLogin = loginChoice(requested.launchAtLogin, previous: state.settings.launchAtLogin)
         let committedSettings = settings
+        if settings.captureEnabled != baseline.captureEnabled || settings.capturePaused != baseline.capturePaused || settings.pauseUntil != baseline.pauseUntil {
+            pendingSettingsTouchesCapture = true
+        }
+        pendingSettings = settings
         state.settings = settings
+        syncCapturePolicy()
         captureControlGeneration += 1; let generation = captureControlGeneration
         if lifecycleSuspended { monitor.suspend() } else { monitor.pause() }
         settingsWriteTask = Task {
@@ -526,6 +832,10 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                     state.settings = Self.mergeSettings(requested: committedSettings, baseline: baseline, current: state.settings)
                     if previous != .ramOnly && state.settings.retention == .ramOnly { _ = state.clearRecent() }
                     _ = state.enforceRetention(now: Date())
+                }
+                if settingsWrite == settingsGeneration {
+                    pendingSettings = nil
+                    pendingSettingsTouchesCapture = false
                 }
                 apply(snapshot)
                 // A newer write supersedes this one: only the latest may publish its effects.
@@ -546,7 +856,12 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         if requested.capturePaused != baseline.capturePaused { result.capturePaused = requested.capturePaused }
         if requested.pauseUntil != baseline.pauseUntil { result.pauseUntil = requested.pauseUntil }
         if requested.retention != baseline.retention { result.retention = requested.retention }
-        if requested.excludedBundleIdentifiers != baseline.excludedBundleIdentifiers { result.excludedBundleIdentifiers = requested.excludedBundleIdentifiers }
+        if requested.excludedBundleIdentifiers != baseline.excludedBundleIdentifiers {
+            let added = requested.excludedBundleIdentifiers.subtracting(baseline.excludedBundleIdentifiers)
+            let removed = baseline.excludedBundleIdentifiers.subtracting(requested.excludedBundleIdentifiers)
+            result.excludedBundleIdentifiers.formUnion(added)
+            result.excludedBundleIdentifiers.subtract(removed)
+        }
         if requested.defaultAction != baseline.defaultAction { result.defaultAction = requested.defaultAction }
         if requested.directPasteEnabled != baseline.directPasteEnabled { result.directPasteEnabled = requested.directPasteEnabled }
         if requested.launchAtLogin != baseline.launchAtLogin { result.launchAtLogin = requested.launchAtLogin }
@@ -558,6 +873,14 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         if requested.recentLimit != baseline.recentLimit { result.recentLimit = requested.recentLimit }
         if requested.captureByteLimit != baseline.captureByteLimit { result.captureByteLimit = requested.captureByteLimit }
         if requested.storageByteLimit != baseline.storageByteLimit { result.storageByteLimit = requested.storageByteLimit }
+        if requested.effectiveSkippedCaptureKinds != baseline.effectiveSkippedCaptureKinds {
+            let added = requested.effectiveSkippedCaptureKinds.subtracting(baseline.effectiveSkippedCaptureKinds)
+            let removed = baseline.effectiveSkippedCaptureKinds.subtracting(requested.effectiveSkippedCaptureKinds)
+            let merged = result.effectiveSkippedCaptureKinds.union(added).subtracting(removed)
+            result.skippedCaptureKinds = merged.isEmpty ? nil : merged
+        }
+        if requested.showFloatingQueueCard != baseline.showFloatingQueueCard { result.showFloatingQueueCard = requested.showFloatingQueueCard }
+        if requested.openPaletteAtPointer != baseline.openPaletteAtPointer { result.openPaletteAtPointer = requested.openPaletteAtPointer }
         return result
     }
     func finishOnboarding(capture: Bool, directPaste: Bool, launchAtLogin: Bool, updates: Bool) {
@@ -591,19 +914,21 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     }
     func capturePaletteTarget() { paletteTarget = targetService.captureTarget() }
     func loadPreview(_ id: UUID) {
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewGeneration += 1
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewGeneration += 1
         previewTargetID = nil
         let generation = previewGeneration
-        let isImage = state.items.first { $0.id == id }?.kind == .image
+        let itemKind = state.items.first { $0.id == id }?.kind
+        let isImage = itemKind == .image
+        let isURL = itemKind == .url
         let scheduledBefore = contentSlots[.preview]?.id
         runContentOperation(kind: .preview) { operation in
             // A load that ends without publishing releases the target so reselecting retries.
             defer { if self.previewGeneration == generation, self.previewPayload == nil, self.previewTargetID == id { self.previewTargetID = nil } }
             do {
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation else { return }
-                guard let payload = try await self.repository?.payload(id) else { return }
+                guard let payload = try await self.repository?.payloadIfLive(id) else { return }
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation else { return }
-                let (preview, thumbnail) = try await self.detachedContent {
+                let (preview, thumbnail, linkAction) = try await self.detachedContent { () -> (ClipPayload, Data?, PreviewLinkAction?) in
                     let preview = Self.resolvingFileMetadata(payload)
                     try Task.checkCancellation()
                     let bytes = isImage ? payload.representations.first { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) }?.data : nil
@@ -611,10 +936,17 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                     // waits for this worker to finish before loading another payload.
                     let thumbnail = bytes.flatMap { CapturePolicy().thumbnail($0) }
                     try Task.checkCancellation()
-                    return (preview, thumbnail)
+                    let linkAction: PreviewLinkAction?
+                    if isURL, let explicit = payload.explicitURLString,
+                       let info = LocalLinkInfo(rawString: explicit), info.validatedURL != nil {
+                        linkAction = info.isMailto ? .mail : .browser
+                    } else {
+                        linkAction = nil
+                    }
+                    return (preview, thumbnail, linkAction)
                 }
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation, self.selectedItems.first?.id == id else { return }
-                self.previewThumbnailData = thumbnail; self.previewThumbnailFinished = true; self.previewPayload = preview
+                self.previewThumbnailData = thumbnail; self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewPayload = preview
             }
             catch { if self.contentOperationIsCurrent(operation) { self.fail(error) } }
         }
@@ -623,36 +955,220 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     /// Diagnostics render synthetic previews without a repository; the target marks them as loaded.
     func injectFixturePreview(_ payload: ClipPayload, for id: UUID) {
         precondition(fixtureMode, "Injected previews are for synthetic diagnostics only")
+        if let explicit = payload.explicitURLString, let info = LocalLinkInfo(rawString: explicit), info.validatedURL != nil {
+            previewLinkAction = info.isMailto ? .mail : .browser
+        } else {
+            previewLinkAction = nil
+        }
         previewPayload = payload; previewTargetID = id
     }
+    /// Diagnostics render synthetic image cards without a repository.
+    func injectFixtureThumbnail(_ image: NSImage, for id: UUID) {
+        precondition(fixtureMode, "Injected thumbnails are for synthetic diagnostics only")
+        cardThumbnails[id] = image
+    }
+    /// Diagnostics render synthetic combination sheets without a repository.
+    func injectFixtureCombination(_ preview: String) -> UUID {
+        precondition(fixtureMode, "Injected combination previews are for synthetic diagnostics only")
+        let token = UUID()
+        combinationToken = token
+        combinationPreview = preview
+        return token
+    }
+    /// Requests a bounded RAM-only thumbnail for a visible image card. Deduplicated, FIFO-capped,
+    /// checked against live manifest membership inside the repository and again before publication.
+    func requestCardThumbnail(_ id: UUID) {
+        if cardThumbnails[id] != nil {
+            cardThumbnailOrder.removeAll { $0 == id }
+            cardThumbnailOrder.append(id)
+            return
+        }
+        guard !pendingThumbnailSet.contains(id), inFlightThumbnailID != id,
+              contentOperationIsCurrent(contentGeneration),
+              state.items.first(where: { $0.id == id })?.kind == .image else { return }
+        if pendingThumbnailIDs.count >= Self.maxPendingThumbnails {
+            let dropped = pendingThumbnailIDs.removeFirst()
+            pendingThumbnailSet.remove(dropped)
+        }
+        pendingThumbnailIDs.append(id)
+        pendingThumbnailSet.insert(id)
+        guard !cardThumbnailDrainActive else { return }
+        drainCardThumbnails()
+    }
+    private func drainCardThumbnails() {
+        cardThumbnailDrainActive = true
+        runContentOperation(kind: .cardThumbnails) { [self] operation in
+            defer {
+                cardThumbnailDrainActive = false
+                if !pendingThumbnailIDs.isEmpty, contentOperationIsCurrent(operation) {
+                    drainCardThumbnails()
+                }
+            }
+            while !pendingThumbnailIDs.isEmpty && contentOperationIsCurrent(operation) {
+                let id = pendingThumbnailIDs.removeFirst()
+                pendingThumbnailSet.remove(id)
+                guard cardThumbnails[id] == nil, state.items.contains(where: { $0.id == id }) else { continue }
+                inFlightThumbnailID = id
+                defer { if inFlightThumbnailID == id { inFlightThumbnailID = nil } }
+                do {
+                    guard let payload = try await repository?.payloadIfLive(id) else { continue }
+                    guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }) else { continue }
+                    let decoded: (Data, Int)? = try await detachedContent {
+                        guard let bytes = payload.representations.first(where: { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) })?.data,
+                              let png = CapturePolicy().thumbnail(bytes, maximumDimension: 256) else { return nil }
+                        try Task.checkCancellation()
+                        var decodedBytes = png.count * 4
+                        if let src = CGImageSourceCreateWithData(png as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                           let w = props[kCGImagePropertyPixelWidth] as? Int,
+                           let h = props[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 {
+                            decodedBytes = w * h * 4
+                        }
+                        return (png, decodedBytes)
+                    }
+                    guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }),
+                          let (png, decodedBytes) = decoded, let image = NSImage(data: png) else { continue }
+                    storeCardThumbnail(image, bytes: decodedBytes, for: id)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if contentOperationIsCurrent(operation) { fail(error); return }
+                }
+            }
+        }
+    }
+    private func storeCardThumbnail(_ image: NSImage, bytes: Int, for id: UUID) {
+        if let old = cardThumbnailBytes.removeValue(forKey: id) { cardThumbnailTotalBytes = max(0, cardThumbnailTotalBytes - old) }
+        cardThumbnailOrder.removeAll { $0 == id }
+        cardThumbnails[id] = image
+        cardThumbnailBytes[id] = bytes
+        cardThumbnailOrder.append(id)
+        cardThumbnailTotalBytes += bytes
+        while (cardThumbnailOrder.count > Self.maxCardThumbnails || cardThumbnailTotalBytes > Self.maxCardThumbnailDecodedBytes),
+              cardThumbnailOrder.count > 1 {
+            let oldest = cardThumbnailOrder.removeFirst()
+            cardThumbnails.removeValue(forKey: oldest)
+            if let old = cardThumbnailBytes.removeValue(forKey: oldest) { cardThumbnailTotalBytes = max(0, cardThumbnailTotalBytes - old) }
+        }
+    }
+    private func markRecentlyCopied(_ id: UUID) {
+        copiedBadgeTask?.cancel()
+        lastCopiedItemID = id
+        copiedBadgeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self, self.lastCopiedItemID == id else { return }
+            self.lastCopiedItemID = nil
+        }
+    }
     var canCopyPlainText: Bool { selectedItems.count == 1 && [.text, .richText, .url].contains(selectedItems[0].kind) }
+    func canCopyPlainText(_ item: ClipboardItem) -> Bool { [.text, .richText, .url].contains(item.kind) }
     func cancelPendingClipboardAction() { contentSlots[.clipboard]?.task.cancel() }
     func copySelected(asPlainText: Bool = false) { useSelected(paste: false, plainText: asPlainText) }
+    /// Palette command entry point (e.g. Shift-Return): reconciles against currently visible Palette
+    /// results so a newly hidden item cannot be copied before SwiftUI updates.
+    func copyVisibleSelected(asPlainText: Bool = false) {
+        reconcilePaletteSelectionToVisible()
+        let visibleIDs = Set(visibleItems.map(\.id))
+        guard selectedItems.count == 1, let item = selectedItems.first, visibleIDs.contains(item.id) else { return }
+        useSelected(paste: false, plainText: asPlainText)
+    }
     func pasteSelected() { useSelected(paste: true) }
+    /// Copies a specific item by explicit identity (used by Quick Copy ⌘1–9, card double-click,
+    /// Library inspector, and transformed text copies). Never relies on truncated textPreview.
+    func copyItem(_ id: UUID, asPlainText: Bool = false, transform: TextTransform? = nil, dismissPalette: Bool = true) {
+        useItem(id, paste: false, plainText: asPlainText, transform: transform, requireSelectionMatch: false, dismissPalette: dismissPalette)
+    }
+    func pasteItem(_ id: UUID) {
+        useItem(id, paste: true, plainText: false, transform: nil, requireSelectionMatch: false, dismissPalette: true)
+    }
+    func quickInvokeVisibleItem(at index: Int) {
+        let items = visibleItems
+        guard items.indices.contains(index) else { return }
+        let id = items[index].id
+        if effectiveDefaultAction == .paste { pasteItem(id) } else { copyItem(id) }
+    }
+    func copyColorFormat(_ id: UUID, format: ColorFormat, dismissPalette: Bool = false) {
+        guard let item = state.items.first(where: { $0.id == id }), [.text, .richText].contains(item.kind) else { return }
+        let token = claimClipboard()
+        runContentOperation(kind: .clipboard) { [self] operation in
+            do {
+                guard let payload = try await repository?.payloadIfLive(id) else { return }
+                let converted: ClipPayload? = try await detachedContent {
+                    guard payload.fileReferences.isEmpty, let text = payload.plainText,
+                          let color = ColorLiteral(hexLiteral: text) else { return nil }
+                    let formatted = color.formatted(format)
+                    return ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(formatted.utf8))])
+                }
+                guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }), ownsClipboard(token) else { return }
+                guard let converted else {
+                    status = String(localized: "This item is not a recognized hex color.", bundle: L10n.bundle)
+                    return
+                }
+                guard pasteboardService.write(converted) else {
+                    status = String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                    return
+                }
+                markRecentlyCopied(id)
+                if dismissPalette { onDismissPalette?() }
+                status = String(localized: "Copied.", bundle: L10n.bundle)
+                onFeedback?(.copied)
+            } catch { if contentOperationIsCurrent(operation) { fail(error) } }
+        }
+    }
+    /// Opens a link clip's complete captured `public.url` representation after validating HTTP(S) host or mailto.
+    /// Requires a decodable `public.url` representation and never falls back to companion plain text.
+    func openLinkItem(_ id: UUID) {
+        guard let item = state.items.first(where: { $0.id == id }), item.kind == .url else { return }
+        runContentOperation(kind: .clipboard) { [self] operation in
+            do {
+                guard let payload = try await repository?.payloadIfLive(id) else { return }
+                guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }) else { return }
+                guard let raw = payload.explicitURLString, let url = LocalLinkInfo.validatedOpenURL(raw) else {
+                    status = String(localized: "This link cannot be opened safely.", bundle: L10n.bundle)
+                    return
+                }
+                if !openURLHandler(url) {
+                    status = String(localized: "Could not open that link.", bundle: L10n.bundle)
+                }
+            } catch { if contentOperationIsCurrent(operation) { fail(error) } }
+        }
+    }
     private func useSelected(paste: Bool, plainText: Bool = false) {
         guard selectedItems.count == 1, let item = selectedItems.first else { return }
-        guard !plainText || canCopyPlainText else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
+        useItem(item.id, paste: paste, plainText: plainText, transform: nil, requireSelectionMatch: true, dismissPalette: true)
+    }
+    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool, transform: TextTransform?, requireSelectionMatch: Bool, dismissPalette: Bool) {
+        guard let item = state.items.first(where: { $0.id == itemID }) else { return }
+        let needsText = plainText || transform != nil
+        guard !needsText || canCopyPlainText(item) else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
         let selection = selectionRevision
         let expected = paletteTarget
         let token = claimClipboard()
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
-                guard var payload = try await repository?.payload(item.id) else { return }
-                if plainText {
+                guard var payload = try await repository?.payloadIfLive(itemID) else { return }
+                if needsText {
                     let original = payload
                     guard let converted = try await detachedContent({
                         guard original.fileReferences.isEmpty, let text = original.plainText else { return Optional<ClipPayload>.none }
-                        return ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(text.utf8))])
+                        let finalText = transform?.apply(text) ?? text
+                        let result = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(finalText.utf8))])
+                        guard let size = CapturePolicy().serializedSize(result), size <= PasteboardService.maxOutboundBytes else { return Optional<ClipPayload>.none }
+                        return result
                     }) else {
-                        if contentOperationIsCurrent(operation), selectionRevision == selection { status = String(localized: "This item has no supported plain-text representation.", bundle: L10n.bundle) }
+                        if contentOperationIsCurrent(operation), (!requireSelectionMatch || selectionRevision == selection) {
+                            status = String(localized: "This item has no supported plain-text representation.", bundle: L10n.bundle)
+                        }
                         return
                     }
                     payload = converted
                 }
-                guard contentOperationIsCurrent(operation), selectionRevision == selection, selectedIDs == [item.id], ownsClipboard(token) else { return }
+                let selectionValid = !requireSelectionMatch || (selectionRevision == selection && selectedIDs == [itemID])
+                guard contentOperationIsCurrent(operation), selectionValid, state.items.contains(where: { $0.id == itemID }), ownsClipboard(token) else { return }
                 guard pasteboardService.write(payload) else { status = String(localized: "Clipboard write failed.", bundle: L10n.bundle); return }
                 let writtenCount = pasteboardService.changeCount
-                onDismissPalette?()
+                markRecentlyCopied(itemID)
+                if dismissPalette { onDismissPalette?() }
                 if paste, pasteboardService.changeCount != writtenCount { status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle); return }
                 if paste, state.settings.directPasteEnabled, let expected {
                     let result = await targetService.waitForModifiersThenDispatch(to: expected, isCurrent: { [self] in
@@ -663,30 +1179,75 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
                     status = result == .dispatched ? String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle)
                     onFeedback?(result == .dispatched ? .pasteSent : .copied)
                 } else {
-                    status = paste ? String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle) : plainText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle)
-                    onFeedback?(plainText ? .copiedPlain : .copied)
+                    status = paste ? String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle) : needsText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle)
+                    onFeedback?(needsText ? .copiedPlain : .copied)
                 }
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
     }
-    func togglePin(_ id: UUID) { perform({ state in guard let item = state.items.first(where: { $0.id == id }) else { throw LibraryError.missingItem }; _ = try state.setPinned(id, !item.isPinned, now: Date()) }) }
-    func createStack(name: String) { let ids = selectedItems.map(\.id); perform({ _ = try $0.createStack(name: name, itemIDs: ids) }, success: String(localized: "Stack saved.", bundle: L10n.bundle)) }
-    func renameStack(_ id: UUID, name: String) { perform { try $0.renameStack(id, name: name) } }
-    func reorderStack(_ id: UUID, itemIDs: [UUID]) { perform { try $0.reorderStack(id, itemIDs: itemIDs) } }
-    func deleteStack(_ id: UUID) { perform { _ = $0.deleteStack(id, now: Date()) } }
-    func addToStack(_ id: UUID) {
+    func togglePin(_ id: UUID) { perform({ state in guard let item = state.items.first(where: { $0.id == id }) else { return }; _ = try state.setPinned(id, !item.isPinned, now: Date()) }) }
+    func createStack(name: String) {
         let ids = selectedItems.map(\.id)
-        perform { state in
-            guard let stack = state.stacks.first(where: { $0.id == id }) else { throw LibraryError.missingStack }
-            var members = stack.memberships
-            for itemID in ids where !members.contains(where: { $0.itemID == itemID }) { members.append(.init(itemID: itemID)) }
-            _ = try state.setMemberships(id, memberships: members, now: Date())
+        guard !shuttingDown else { return }
+        guard !editsLocked else { status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle); return }
+        Task {
+            guard let repository else { status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
+            do {
+                let snapshot = try await repository.mutate { state in
+                    guard ids.allSatisfy({ id in state.items.contains(where: { $0.id == id }) }) else {
+                        throw StaleSelectionError.expired
+                    }
+                    _ = try state.createStack(name: name, itemIDs: ids)
+                }
+                apply(snapshot)
+                if !snapshot.warning { status = String(localized: "Stack saved.", bundle: L10n.bundle) }
+            } catch StaleSelectionError.expired {
+                status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            } catch {
+                fail(error)
+            }
         }
     }
-    func removeFromStack(_ id: UUID, itemID: UUID) { perform { state in guard let stack = state.stacks.first(where: { $0.id == id }) else { throw LibraryError.missingStack }; _ = try state.setMemberships(id, memberships: stack.memberships.filter { $0.itemID != itemID }, now: Date()) } }
+    func renameStack(_ id: UUID, name: String) { perform { guard $0.stacks.contains(where: { $0.id == id }) else { return }; try $0.renameStack(id, name: name) } }
+    func reorderStack(_ id: UUID, itemIDs: [UUID]) { perform { try $0.reorderStack(id, itemIDs: itemIDs) } }
+    func moveStackItem(stackID: UUID, itemID: UUID, toTargetID targetID: UUID) {
+        perform { _ = $0.moveStackItem(stackID, itemID: itemID, toTargetID: targetID) }
+    }
+    func moveStackItem(stackID: UUID, itemID: UUID, by offset: Int) {
+        perform { _ = $0.moveStackItem(stackID, itemID: itemID, by: offset) }
+    }
+    func deleteStack(_ id: UUID) {
+        if activeCombinationStackID == id { clearCombinationState() }
+        if activeExportStackID == id {
+            exportGeneration += 1
+            activeExportStackID = nil
+            activeExportItemIDs.removeAll()
+            contentSlots[.exportPreparation]?.task.cancel()
+        }
+        if activeQueuePreparationStackID == id {
+            queueGeneration += 1
+            activeQueuePreparationStackID = nil
+            activeQueuePreparationIDs.removeAll()
+            contentSlots[.queuePreparation]?.task.cancel()
+        }
+        perform { _ = $0.deleteStack(id, now: Date()) }
+    }
+    func addToStack(_ id: UUID) { addItems(selectedItems.map(\.id), toStack: id) }
+    func addItems(_ ids: [UUID], toStack id: UUID) {
+        guard !ids.isEmpty else { return }
+        perform({ state in
+            guard let stack = state.stacks.first(where: { $0.id == id }) else { return }
+            var members = stack.memberships
+            for itemID in ids where state.items.contains(where: { $0.id == itemID }) && !members.contains(where: { $0.itemID == itemID }) {
+                members.append(.init(itemID: itemID))
+            }
+            _ = try state.setMemberships(id, memberships: members, now: Date())
+        }, success: String(localized: "Added to stack.", bundle: L10n.bundle))
+    }
+    func removeFromStack(_ id: UUID, itemID: UUID) { perform { state in guard let stack = state.stacks.first(where: { $0.id == id }) else { return }; _ = try state.setMemberships(id, memberships: stack.memberships.filter { $0.itemID != itemID }, now: Date()) } }
     func associateURL(stackID: UUID, itemID: UUID, url: String?) {
         if let url, !(URL(string: url)?.scheme.map { ["http", "https", "mailto"].contains($0.lowercased()) } ?? false) { status = String(localized: "Use an absolute HTTP, HTTPS or mailto URL.", bundle: L10n.bundle); return }
-        perform { state in guard let stack = state.stacks.first(where: { $0.id == stackID }) else { throw LibraryError.missingStack }; var members = stack.memberships; guard let index = members.firstIndex(where: { $0.itemID == itemID }) else { throw LibraryError.missingItem }; members[index].associatedURL = url; _ = try state.setMemberships(stackID, memberships: members, now: Date()) }
+        perform { state in guard let stack = state.stacks.first(where: { $0.id == stackID }) else { return }; var members = stack.memberships; guard let index = members.firstIndex(where: { $0.itemID == itemID }) else { return }; members[index].associatedURL = url; _ = try state.setMemberships(stackID, memberships: members, now: Date()) }
     }
     func deleteEverywhere(_ id: UUID) { deleteEverywhere([id]) }
     func deleteEverywhere(_ ids: [UUID]) {
@@ -721,6 +1282,19 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         }.count
     }
     func clearRecent() { invalidateContentOperations(); perform({ _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
+    func makeClearRecentWindow(since cutoff: Date, title: String) -> ClearRecentWindow {
+        let pairs = state.items.filter { $0.isRecent && $0.copiedAt >= cutoff }.map { ($0.id, $0.copiedAt) }
+        return ClearRecentWindow(title: title, approvedItems: Dictionary(uniqueKeysWithValues: pairs))
+    }
+    func itemsRemovedByClearRecent(_ window: ClearRecentWindow) -> Int {
+        simulatedRemovals { $0.clearRecent(matching: window.approvedItems) }.count
+    }
+    func clearRecent(_ window: ClearRecentWindow) {
+        guard !window.approvedItems.isEmpty else { return }
+        invalidateContentOperations()
+        let items = window.approvedItems
+        perform({ _ = $0.clearRecent(matching: items) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
+    }
     func resetStorageAfterConfirmation() { deleteAllData() }
     func deleteAllData() {
         captureControlGeneration += 1; invalidateContentOperations(); monitor.pause()
@@ -735,18 +1309,47 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
             status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
         } catch { fail(error) } }
     }
-    func startQueue(mode: ItemAction = .copy) {
-        let items = selectedItems
+    func startQueue(mode: ItemAction = .copy, stackID: UUID? = nil) {
+        let stack: SavedStack?
+        if let stackID {
+            guard let found = state.stacks.first(where: { $0.id == stackID }) else {
+                status = String(localized: "That saved stack is no longer available.", bundle: L10n.bundle)
+                return
+            }
+            stack = found
+        } else {
+            stack = nil
+        }
+        let items = stack.map(stackItems) ?? selectedItems
+        let requiredIDs = Set(items.map(\.id))
         queueGeneration += 1; let generation = queueGeneration
-        runContentOperation(kind: .queuePreparation) { [self] operation in do { guard let repository else { return }; var entries: [QueueEntry] = []; var bytes = 0
+        activeQueuePreparationStackID = stackID
+        activeQueuePreparationIDs = requiredIDs
+        runContentOperation(kind: .queuePreparation) { [self] operation in
+            defer {
+                if queueGeneration == generation {
+                    activeQueuePreparationStackID = nil
+                    activeQueuePreparationIDs.removeAll()
+                }
+            }
+            let sourceValid: () -> Bool = {
+                (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) &&
+                requiredIDs.isSubset(of: Set(self.state.items.map(\.id)))
+            }
+            do { guard let repository else { return }; var entries: [QueueEntry] = []; var bytes = 0
             for item in items {
-                guard contentOperationIsCurrent(operation), queueGeneration == generation else { return }
+                guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else { return }
                 bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Queue exceeds the 64 MiB session limit.", bundle: L10n.bundle); return }
-                let payload = try await repository.payload(item.id)
-                guard contentOperationIsCurrent(operation), queueGeneration == generation else { return }
+                guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
+                    if contentOperationIsCurrent(operation), queueGeneration == generation {
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else { return }
                 entries.append(.init(item: item, payload: payload))
             }
-            guard contentOperationIsCurrent(operation), queueGeneration == generation, !entries.isEmpty else { return }; queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
+            guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid(), !entries.isEmpty else { return }; queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
         } catch { if contentOperationIsCurrent(operation), queueGeneration == generation { fail(error) } } }
     }
     /// Expires the queue at its actual idle deadline rather than on the next maintenance tick,
@@ -799,74 +1402,183 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
     func moveSelection(_ id: UUID, offset: Int) {
         var ids = selectedItems.map(\.id); guard let index = ids.firstIndex(of: id), ids.indices.contains(index + offset) else { return }; ids.swapAt(index, index + offset); selectionOrder = ids
     }
-    func prepareCombination(format: CombinationFormat, stackID: UUID? = nil) {
+    @discardableResult func prepareCombination(format: CombinationFormat, stackID: UUID? = nil) -> UUID {
+        let stack: SavedStack?
+        if let stackID {
+            guard let found = state.stacks.first(where: { $0.id == stackID }) else {
+                clearCombinationState()
+                status = String(localized: "That saved stack is no longer available.", bundle: L10n.bundle)
+                return UUID()
+            }
+            stack = found
+        } else {
+            stack = nil
+        }
+        let orderedIDs = stack.map { $0.memberships.map(\.itemID) } ?? selectedItems.map(\.id)
+        return startCombination(format: format, stackID: stackID, orderedItemIDs: orderedIDs)
+    }
+    /// Changes the combination format only if the caller still owns the active combination token,
+    /// reusing that preparation's original ordered source IDs instead of re-reading shared selection.
+    @discardableResult func updateCombinationFormat(_ format: CombinationFormat, token: UUID) -> UUID? {
+        guard combinationToken == token, !activeCombinationOrderedItemIDs.isEmpty else { return nil }
+        let stackID = activeCombinationStackID
+        if let stackID, !state.stacks.contains(where: { $0.id == stackID }) {
+            clearCombinationState()
+            status = String(localized: "That saved stack is no longer available.", bundle: L10n.bundle)
+            return nil
+        }
+        let orderedIDs = activeCombinationOrderedItemIDs
+        return startCombination(format: format, stackID: stackID, orderedItemIDs: orderedIDs)
+    }
+    private func startCombination(format: CombinationFormat, stackID: UUID?, orderedItemIDs: [UUID]) -> UUID {
+        let token = UUID()
         combinationFormat = format; combinationPreview = ""; combinationGeneration += 1
         let generation = combinationGeneration
-        let stack = state.stacks.first { $0.id == stackID }
-        let items = stack.map(stackItems) ?? selectedItems
+        let stack = stackID.flatMap { id in state.stacks.first(where: { $0.id == id }) }
+        let items = orderedItemIDs.compactMap { id in state.items.first(where: { $0.id == id }) }
+        guard items.count == orderedItemIDs.count else {
+            combinationToken = nil; activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll()
+            combinationLoading = false
+            status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            return token
+        }
+        let requiredIDs = Set(orderedItemIDs)
+        combinationToken = token
+        activeCombinationStackID = stackID
+        activeCombinationItemIDs = requiredIDs
+        activeCombinationOrderedItemIDs = orderedItemIDs
         combinationLoading = contentOperationIsCurrent(contentGeneration) && !items.isEmpty
         runContentOperation(kind: .combination) { [self] operation in
-            defer { if generation == combinationGeneration { combinationLoading = false } }
+            var keepTokenForFormatRetry = false
+            defer {
+                if generation == combinationGeneration {
+                    combinationLoading = false
+                    // Keep source token/stack/item identity attached while combinationPreview is populated
+                    // or after a recoverable format mismatch (e.g. Markdown Links on plain text) so the
+                    // user can switch back to another format in the same sheet.
+                    if combinationPreview.isEmpty && !keepTokenForFormatRetry {
+                        combinationToken = nil
+                        activeCombinationStackID = nil
+                        activeCombinationItemIDs.removeAll()
+                        activeCombinationOrderedItemIDs.removeAll()
+                    }
+                }
+            }
+            let sourceValid: () -> Bool = {
+                self.combinationToken == token &&
+                !requiredIDs.isEmpty &&
+                (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) &&
+                requiredIDs.isSubset(of: Set(self.state.items.map(\.id)))
+            }
             do { guard let repository else { return }; var entries: [CombinationEntry] = []; var bytes = 0
             for item in items {
-                guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
+                guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
                 bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Combination exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
-                let payload = try await repository.payload(item.id)
-                guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
+                guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
+                    if contentOperationIsCurrent(operation), generation == combinationGeneration {
+                        combinationPreview = ""
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
                 entries.append(.init(item: item, payload: payload, associatedURL: stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL))
             }
-            guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
+            guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
             let capturedEntries = entries
             let preview = try await detachedContent { try Combination.preview(capturedEntries, format: format) }
-            guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }; combinationPreview = preview
-        } catch { guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }; combinationPreview = ""; status = String(localized: "This selection cannot use that combination format.", bundle: L10n.bundle) } }
+            guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
+            combinationPreview = preview
+        } catch {
+            guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
+            if Self.makesLibraryUnreadable(error) { fail(error); return }
+            combinationPreview = ""
+            keepTokenForFormatRetry = sourceValid()
+            status = String(localized: "This selection cannot use that combination format.", bundle: L10n.bundle)
+        } }
+        return token
     }
-    func copyCombination() {
-        guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
+    private func combinationSourceIsValid(for requestedToken: UUID) -> Bool {
+        guard !combinationPreview.isEmpty,
+              combinationToken == requestedToken,
+              !activeCombinationItemIDs.isEmpty else { return false }
+        if let stackID = activeCombinationStackID, !state.stacks.contains(where: { $0.id == stackID }) { return false }
+        return activeCombinationItemIDs.isSubset(of: Set(state.items.map(\.id)))
+    }
+    func copyCombination(token: UUID) {
+        guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return }
         _ = claimClipboard()
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
         let written = pasteboardService.write(payload)
         status = written ? String(localized: "Exact preview copied.", bundle: L10n.bundle) : String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
         if written { onFeedback?(.copied) }
     }
-    func pasteCombination() {
-        guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
-        let token = claimClipboard()
+    func pasteCombination(token: UUID) {
+        guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return }
+        let expectedComboGen = combinationGeneration
+        let clipboardToken = claimClipboard()
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
         guard pasteboardService.write(payload) else { status = String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle); return }
         let writtenCount = pasteboardService.changeCount
         let target = paletteTarget; onDismissPalette?()
         runContentOperation(kind: .clipboard) { [self] operation in await Task.yield()
-            guard contentOperationIsCurrent(operation), ownsClipboard(token) else { return }
+            let comboStillValid: () -> Bool = {
+                self.combinationGeneration == expectedComboGen &&
+                self.combinationSourceIsValid(for: token)
+            }
+            guard contentOperationIsCurrent(operation), ownsClipboard(clipboardToken), comboStillValid() else { return }
             guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
             if state.settings.directPasteEnabled, let target {
                 let result = await targetService.waitForModifiersThenDispatch(to: target, isCurrent: { [self] in
-                    contentOperationIsCurrent(operation) && ownsClipboard(token) && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
+                    contentOperationIsCurrent(operation) && ownsClipboard(clipboardToken) && comboStillValid() && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
                 })
-                guard contentOperationIsCurrent(operation), ownsClipboard(token) else { return }
+                guard contentOperationIsCurrent(operation), ownsClipboard(clipboardToken), comboStillValid() else { return }
                 guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
                 status = result == .dispatched ? String(localized: "Exact preview paste request sent. Consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle)
                 onFeedback?(result == .dispatched ? .pasteSent : .copied)
             } else { status = String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle); onFeedback?(.copied) }
         }
     }
-    func exportCombination() {
-        guard contentOperationIsCurrent(contentGeneration), !combinationPreview.isEmpty else { return }
+    func exportCombination(token: UUID) {
+        guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return }
         let preview = combinationPreview
+        let expectedComboGen = combinationGeneration
+        let stackID = activeCombinationStackID
+        let requiredIDs = activeCombinationItemIDs
+        exportGeneration += 1; let generation = exportGeneration
+        activeExportStackID = stackID
+        activeExportItemIDs = requiredIDs
         runContentOperation(kind: .exportPreparation) { [self] operation in
-            let panel = NSSavePanel(); panel.nameFieldStringValue = "winnel-combination.txt"; panel.message = String(localized: "Export the exact combination preview.", bundle: L10n.bundle)
-            prepareExportModal()
-            guard contentOperationIsCurrent(operation) else { return }
-            guard panel.runModal() == .OK, let url = panel.url, contentOperationIsCurrent(operation) else { return }
+            defer {
+                if generation == exportGeneration {
+                    activeExportStackID = nil
+                    activeExportItemIDs.removeAll()
+                }
+            }
+            let sourceValid: () -> Bool = {
+                self.combinationGeneration == expectedComboGen &&
+                self.combinationSourceIsValid(for: token)
+            }
+            guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+            let url: URL?
+            if let override = exportChooserOverride {
+                url = override()
+            } else {
+                let panel = NSSavePanel(); panel.nameFieldStringValue = "winnel-combination.txt"; panel.message = String(localized: "Export the exact combination preview.", bundle: L10n.bundle)
+                prepareExportModal()
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+                url = panel.runModal() == .OK ? panel.url : nil
+            }
+            guard let url, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
             do {
                 try await detachedContent {
                     let bytes = Data(preview.utf8)
                     try Task.checkCancellation()
                     try bytes.write(to: url, options: .atomic)
                 }
-                guard contentOperationIsCurrent(operation) else { return }
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
                 status = String(localized: "Combination exported.", bundle: L10n.bundle)
-            } catch { if contentOperationIsCurrent(operation) { status = String(localized: "Export failed.", bundle: L10n.bundle) } }
+            } catch { if contentOperationIsCurrent(operation), generation == exportGeneration { status = String(localized: "Export failed.", bundle: L10n.bundle) } }
         }
     }
     /// A stack action works on that stack's members in order, so another window's selection
@@ -883,37 +1595,76 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         return result
     }
     func exportSelection(format: ExportFormat, includeImages: Bool, stackID: UUID? = nil) {
-        let stack = state.stacks.first { $0.id == stackID }
+        let stack: SavedStack?
+        if let stackID {
+            guard let found = state.stacks.first(where: { $0.id == stackID }) else {
+                status = String(localized: "That saved stack is no longer available.", bundle: L10n.bundle)
+                return
+            }
+            stack = found
+        } else {
+            stack = nil
+        }
         let title = stack?.name ?? String(localized: "Winnel Export", bundle: L10n.bundle)
         let items = stack.map(stackItems) ?? selectedItems
-        runContentOperation(kind: .exportPreparation) { [self] operation in do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
+        let requiredIDs = Set(items.map(\.id))
+        exportGeneration += 1; let generation = exportGeneration
+        activeExportStackID = stackID
+        activeExportItemIDs = requiredIDs
+        runContentOperation(kind: .exportPreparation) { [self] operation in
+            defer {
+                if generation == exportGeneration {
+                    activeExportStackID = nil
+                    activeExportItemIDs.removeAll()
+                }
+            }
+            let sourceValid: () -> Bool = {
+                (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) &&
+                requiredIDs.isSubset(of: Set(self.state.items.map(\.id)))
+            }
+            do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
             for item in items {
-                guard contentOperationIsCurrent(operation) else { return }
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
                 bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Export selection exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
-                let payload = try await repository.payload(item.id)
-                guard contentOperationIsCurrent(operation) else { return }
+                guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
+                    if contentOperationIsCurrent(operation), generation == exportGeneration { status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle) }
+                    return
+                }
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
                 entries.append(.init(item: item, payload: payload, associatedURL: stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL))
             }
-            guard contentOperationIsCurrent(operation) else { return }
+            guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
             let capturedEntries = entries
             let document = try await detachedContent {
                 let resolved = capturedEntries.map { entry in ExportEntry(item: entry.item, payload: Self.resolvingFileMetadata(entry.payload), associatedURL: entry.associatedURL) }
                 return try ExportBuilder.make(entries: resolved, title: title, format: format, includeImages: includeImages)
             }
-            guard contentOperationIsCurrent(operation) else { return }
-            let panel = NSSavePanel(); panel.nameFieldStringValue = String(localized: "Winnel Export", bundle: L10n.bundle); panel.message = String(localized: "Export \(entries.count) selected items and \(document.assets.count) image assets into a new folder.", bundle: L10n.bundle)
-            prepareExportModal()
-            guard contentOperationIsCurrent(operation) else { return }
-            guard panel.runModal() == .OK, let url = panel.url, contentOperationIsCurrent(operation) else { return }
-            let confirmation = NSAlert(); confirmation.messageText = String(localized: "Export this preview?", bundle: L10n.bundle); confirmation.informativeText = String(localized: "Destination: \(url.path)\nAssets: \(document.assets.keys.sorted().joined(separator: ", "))", bundle: L10n.bundle)
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 360)); scroll.hasVerticalScroller = true
-            let text = NSTextView(frame: scroll.bounds); text.isEditable = false; text.string = document.preview; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular); text.isVerticallyResizable = true; text.textContainer?.widthTracksTextView = true
-            scroll.documentView = text; confirmation.accessoryView = scroll
-            confirmation.addButton(withTitle: String(localized: "Export", bundle: L10n.bundle)); confirmation.addButton(withTitle: String(localized: "Cancel", bundle: L10n.bundle))
-            guard confirmation.runModal() == .alertFirstButtonReturn, contentOperationIsCurrent(operation) else { return }
+            guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+            let url: URL?
+            if let override = exportChooserOverride {
+                url = override()
+            } else {
+                let panel = NSSavePanel(); panel.nameFieldStringValue = String(localized: "Winnel Export", bundle: L10n.bundle); panel.message = String(localized: "Export \(entries.count) selected items and \(document.assets.count) image assets into a new folder.", bundle: L10n.bundle)
+                prepareExportModal()
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+                url = panel.runModal() == .OK ? panel.url : nil
+            }
+            guard let url, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+            if exportChooserOverride == nil {
+                let confirmation = NSAlert(); confirmation.messageText = String(localized: "Export this preview?", bundle: L10n.bundle); confirmation.informativeText = String(localized: "Destination: \(url.path)\nAssets: \(document.assets.keys.sorted().joined(separator: ", "))", bundle: L10n.bundle)
+                let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 360)); scroll.hasVerticalScroller = true
+                let text = NSTextView(frame: scroll.bounds); text.isEditable = false; text.string = document.preview; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular); text.isVerticallyResizable = true; text.textContainer?.widthTracksTextView = true
+                scroll.documentView = text; confirmation.accessoryView = scroll
+                confirmation.addButton(withTitle: String(localized: "Export", bundle: L10n.bundle)); confirmation.addButton(withTitle: String(localized: "Cancel", bundle: L10n.bundle))
+                guard confirmation.runModal() == .alertFirstButtonReturn, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+            }
             try await detachedContent { try ExportWriter.write(document: document, to: url) }
-            guard contentOperationIsCurrent(operation) else { return }; status = String(localized: "Selected content exported.", bundle: L10n.bundle)
-        } catch { if contentOperationIsCurrent(operation) { status = String(localized: "Export failed. No referenced file contents were read.", bundle: L10n.bundle) } } }
+            guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }; status = String(localized: "Selected content exported.", bundle: L10n.bundle)
+        } catch {
+            guard contentOperationIsCurrent(operation), generation == exportGeneration else { return }
+            if Self.makesLibraryUnreadable(error) { fail(error); return }
+            status = String(localized: "Export failed. No referenced file contents were read.", bundle: L10n.bundle)
+        } }
     }
     func requestClearSystemClipboardApproval() { clearClipboardCount = pasteboardService.changeCount }
     func clearSystemClipboardIfUnchanged() {
@@ -1003,7 +1754,7 @@ enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, acti
         if let until = state.settings.pauseUntil, until <= now, recoveryMessage == nil { explicitPause = false; resumeCapture() }
     }
     func shutdown() async {
-        captureControlGeneration += 1; shuttingDown = true; invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel()
+        captureControlGeneration += 1; shuttingDown = true; invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
         do { if let repository, !editsLocked { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
         if fixtureMode, let vaultDirectory { try? FileManager.default.removeItem(at: vaultDirectory) }
     }

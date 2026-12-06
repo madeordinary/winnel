@@ -32,6 +32,7 @@ actor LibraryRepository {
     /// A read or commit that shows the library can't be read (not a busy vault or a full one)
     /// revokes writes until a later load validates the library again.
     private func noteFailure(_ error: Error) {
+        if error is KeychainVaultError { writeAuthorization = .revoked; return }
         guard let vaultError = error as? VaultError, ![.busy, .sizeLimit, .storageLimit, .garbageCollectionFailed].contains(vaultError) else { return }
         writeAuthorization = .revoked
     }
@@ -62,6 +63,29 @@ actor LibraryRepository {
         try Task.checkCancellation()
         await beforePayloadRead?(id)
         try Task.checkCancellation()
+        let payload: ClipPayload
+        do { payload = try await payloadUnlocked(id) } catch { noteFailure(error); throw error }
+        try Task.checkCancellation()
+        return payload
+    }
+    /// Reads a payload only if the target item (and, for multi-item/stack operations, the entire
+    /// required item set and stack) is still live in the authoritative manifest inside the FIFO.
+    /// A retention eviction or delete returns nil instead of revoking writes; a missing payload for
+    /// a LIVE item still fails closed and triggers recovery.
+    func payloadIfLive(_ id: UUID, requiringLive requiredIDs: Set<UUID>? = nil, requiringStack stackID: UUID? = nil) async throws -> ClipPayload? {
+        await acquire(); defer { release() }
+        try Task.checkCancellation()
+        func isAuthorizedLive() -> Bool {
+            let liveIDs = Set(state.items.map(\.id))
+            guard liveIDs.contains(id) else { return false }
+            if let requiredIDs, !requiredIDs.isSubset(of: liveIDs) { return false }
+            if let stackID, !state.stacks.contains(where: { $0.id == stackID }) { return false }
+            return true
+        }
+        guard isAuthorizedLive() else { return nil }
+        await beforePayloadRead?(id)
+        try Task.checkCancellation()
+        guard isAuthorizedLive() else { return nil }
         let payload: ClipPayload
         do { payload = try await payloadUnlocked(id) } catch { noteFailure(error); throw error }
         try Task.checkCancellation()
@@ -161,8 +185,10 @@ actor LibraryRepository {
         guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
         try await authorizeWrite()
         let encoded = try JSONEncoder().encode(payload)
-        guard encoded.count <= state.settings.captureByteLimit else { throw LibraryError.captureTooLarge }
-        let kind: ClipKind = !payload.fileReferences.isEmpty ? .files : payload.representations.contains(where: { $0.type == "public.url" }) ? .url : payload.representations.contains(where: { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) }) ? .image : payload.representations.contains(where: { $0.type == "public.rtf" }) ? .richText : .text
+        let effectiveLimit = min(max(1, state.settings.captureByteLimit), CapturePolicy.maxByteLimit)
+        guard encoded.count <= effectiveLimit else { throw LibraryError.captureTooLarge }
+        guard !payload.containsAnyKind(state.settings.effectiveSkippedCaptureKinds) else { throw LibraryError.captureKindFiltered }
+        let kind = ClipKind.classify(representationTypes: payload.representations.map(\.type), hasFileReferences: !payload.fileReferences.isEmpty)
         let text = payload.plainText ?? payload.fileReferences.map(\.displayName).joined(separator: ", ")
         let image = kind == .image ? payload.representations.first { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) } : nil
         let preview = image.map { CapturePolicy().imageDescriptor($0.data, type: $0.type) ?? "Image" } ?? text

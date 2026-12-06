@@ -32,10 +32,13 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
     }
 
     private func initialV1Manifest(_ state: LibraryState) throws -> Data {
-        // The initial v1 schema shape predates the optional capturePaused key.
+        // The initial v1 schema shape predates optional capturePaused and later optional UI/rule keys.
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? [String: Any])
         var settings = try XCTUnwrap(object["settings"] as? [String: Any])
         XCTAssertNotNil(settings.removeValue(forKey: "capturePaused"))
+        for optionalKey in ["skippedCaptureKinds", "showFloatingQueueCard", "openPaletteAtPointer"] {
+            XCTAssertNil(settings[optionalKey], "\(optionalKey) must remain absent in v1 fixture")
+        }
         object["settings"] = settings
         return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
@@ -64,6 +67,12 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
             let snapshot = try await repo.load(now: Date())
             XCTAssertEqual(snapshot.state, expected)
             XCTAssertNil(snapshot.state.settings.capturePaused)
+            XCTAssertNil(snapshot.state.settings.skippedCaptureKinds)
+            XCTAssertNil(snapshot.state.settings.showFloatingQueueCard)
+            XCTAssertNil(snapshot.state.settings.openPaletteAtPointer)
+            XCTAssertEqual(snapshot.state.settings.effectiveSkippedCaptureKinds, [])
+            XCTAssertTrue(snapshot.state.settings.effectiveShowFloatingQueueCard)
+            XCTAssertFalse(snapshot.state.settings.effectiveOpenPaletteAtPointer)
             XCTAssertTrue(snapshot.state.settings.captureEnabled)
             let restored = try await repo.payload(expected.items[0].id)
             XCTAssertEqual(restored, payload)

@@ -97,7 +97,7 @@ public enum CaptureState: String, Sendable { case disabled, active, paused, susp
                 switch result {
                 case let .captured(payload, attribution): onCapture(payload, attribution)
                 case .skipped(let reason) where reason == .permissionDenied || reason == .permissionRequired: pause(); onCaptureFailure(reason)
-                case .skipped(let reason) where [.oversized, .invalidImage, .unsupported].contains(reason):
+                case .skipped(let reason) where [.oversized, .invalidImage, .unsupported, .filteredKind].contains(reason):
                     // Size and image checks run before the settled-marker recheck; a provider may
                     // have marked the copy concealed since. Such copies stay silent.
                     if Self.mayReportSkip(on: service.pasteboard) { onCaptureSkipped(reason) }

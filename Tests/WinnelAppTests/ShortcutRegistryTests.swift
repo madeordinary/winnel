@@ -128,7 +128,7 @@ final class ShortcutRegistryTests: XCTestCase {
         XCTAssertNil(registry.activeNext)
     }
     @MainActor func testPaletteCommandsAreReservedFromGlobalShortcuts() {
-        for (code, character) in [(UInt32(1), "s"), (35, "p"), (14, "e"), (40, "k"), (18, "1")] {
+        for (code, character) in [(UInt32(1), "s"), (35, "p"), (14, "e"), (40, "k"), (16, "y"), (33, "["), (30, "]"), (18, "1"), (25, "9")] {
             XCTAssertFalse(ShortcutSpec(keyCode: code, modifiers: UInt32(cmdKey)).isAllowed(character: character), character)
         }
     }

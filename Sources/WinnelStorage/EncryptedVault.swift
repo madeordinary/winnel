@@ -7,6 +7,44 @@ import Darwin
 public enum VaultError: Error, Equatable, Sendable {
     case keyUnavailable, invalidKey, corruptData, unsupportedVersion, unsafePath, busy
     case sizeLimit, storageLimit, missingPayload, immutablePayload, ioFailure, garbageCollectionFailed
+
+    /// Stable, non-secret diagnostic code safe to display in Recovery Details without local paths.
+    public var diagnosticCode: String {
+        switch self {
+        case .keyUnavailable: "vault.keyUnavailable"
+        case .invalidKey: "vault.invalidKey"
+        case .corruptData: "vault.corruptData"
+        case .unsupportedVersion: "vault.unsupportedVersion"
+        case .unsafePath: "vault.unsafePath"
+        case .busy: "vault.busy"
+        case .sizeLimit: "vault.sizeLimit"
+        case .storageLimit: "vault.storageLimit"
+        case .missingPayload: "vault.missingPayload"
+        case .immutablePayload: "vault.immutablePayload"
+        case .ioFailure: "vault.ioFailure"
+        case .garbageCollectionFailed: "vault.garbageCollectionFailed"
+        }
+    }
+}
+
+/// Carries the exact Keychain operation and OSStatus for a failing key request, avoiding shared
+/// global diagnostic state and never including secrets or file paths.
+public struct KeychainVaultError: Error, Equatable, Sendable {
+    public let operation: String
+    public let status: OSStatus
+    public init(operation: String, status: OSStatus) { self.operation = operation; self.status = status }
+
+    public var diagnosticCode: String {
+        let detail: String
+        switch status {
+        case errSecInteractionNotAllowed: detail = " (interaction disallowed)"
+        case errSecAuthFailed: detail = " (authentication failed)"
+        case errSecUserCanceled: detail = " (user canceled)"
+        case errSecDuplicateItem: detail = " (duplicate item)"
+        default: detail = ""
+        }
+        return "vault.keychain.\(operation) (OSStatus \(status))\(detail)"
+    }
 }
 
 public enum VaultCommitStage: Sendable { case beforePayloads, afterPayloads, beforeManifestRename, afterManifestRename, beforeGarbageCollection }
@@ -33,18 +71,18 @@ public struct KeychainVaultKeyProvider: VaultKeyProvider {
             guard let data = result as? Data, data.count == 32 else { throw VaultError.invalidKey }
             return data
         }
-        guard status == errSecItemNotFound else { throw VaultError.keyUnavailable }
+        guard status == errSecItemNotFound else { throw KeychainVaultError(operation: "read", status: status) }
         guard createIfMissing else { return nil }
         var bytes = Data(count: 32)
         let randomStatus = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
-        guard randomStatus == errSecSuccess else { throw VaultError.keyUnavailable }
+        guard randomStatus == errSecSuccess else { throw KeychainVaultError(operation: "random", status: randomStatus) }
         var insert = query
         insert.removeValue(forKey: kSecUseAuthenticationContext as String)
         insert[kSecValueData as String] = bytes
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let added = SecItemAdd(insert as CFDictionary, nil)
         if added == errSecDuplicateItem { return try await key(createIfMissing: false) }
-        guard added == errSecSuccess else { throw VaultError.keyUnavailable }
+        guard added == errSecSuccess else { throw KeychainVaultError(operation: "add", status: added) }
         return bytes
     }
 }

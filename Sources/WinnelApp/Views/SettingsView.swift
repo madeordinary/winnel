@@ -26,8 +26,14 @@ struct SettingsView: View {
     let section: SettingsSection
     @State private var exclusion = ""
     @State private var clearing: ClearAction?
+    @State private var pendingClearWindow: ClearRecentWindow?
     @State private var pendingRetention: Retention?
     private enum ClearAction: String, Identifiable { case recent, all, clipboard; var id: String { rawValue } }
+    private static let captureLimitChoices: [Int] = [1 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024, 20 * 1024 * 1024]
+    private static let suggestedPrivacyApps: [(id: String, name: String)] = [
+        ("com.apple.Passwords", "Passwords"),
+        ("com.apple.keychainaccess", "Keychain Access")
+    ]
     init(model: AppModel, initialSection: SettingsSection = .capture) {
         self.model = model
         section = initialSection
@@ -60,6 +66,15 @@ struct SettingsView: View {
             Button(String(localized: "Remove items", bundle: L10n.bundle), role: .destructive) { if let retention = pendingRetention { applyRetention(retention) }; pendingRetention = nil }
         } message: {
             if let retention = pendingRetention { let count = model.itemsRemovedByRetention(retention); Text(String(localized: "Switching to \(retention.label) removes unsaved recent items now. Items to remove: \(count). Pins and saved stacks stay.", bundle: L10n.bundle)) }
+        }
+        .alert(pendingClearWindow?.title ?? String(localized: "Clear recent copies?", bundle: L10n.bundle), isPresented: Binding(get: { pendingClearWindow != nil }, set: { if !$0 { pendingClearWindow = nil } })) {
+            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { pendingClearWindow = nil }
+            Button(String(localized: "Clear", bundle: L10n.bundle), role: .destructive) { if let window = pendingClearWindow { model.clearRecent(window) }; pendingClearWindow = nil }
+        } message: {
+            if let window = pendingClearWindow {
+                let removed = model.itemsRemovedByClearRecent(window)
+                Text(String(localized: "Matching items leave the History view; unsaved copies are deleted now (items to remove: \(removed)). Pins, saved stacks and any newer copy remain.", bundle: L10n.bundle))
+            }
         }
     }
     @ViewBuilder private var sectionContent: some View {
@@ -109,10 +124,39 @@ struct SettingsView: View {
                     TextField(String(localized: "Or type a bundle identifier, e.g. com.example.app", bundle: L10n.bundle), text: $exclusion).labelsHidden().onSubmit(addExclusion)
                     Button(String(localized: "Add", bundle: L10n.bundle), action: addExclusion).disabled(exclusion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                let missingSuggested = Self.suggestedPrivacyApps.filter { !model.state.settings.excludedBundleIdentifiers.contains($0.id) }
+                if !missingSuggested.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(String(localized: "Quick exclude:", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
+                        ForEach(missingSuggested, id: \.id) { suggested in
+                            Button(suggested.name) {
+                                model.updateSettings { $0.excludedBundleIdentifiers.insert(suggested.id) }
+                            }.controlSize(.small)
+                        }
+                    }
+                }
             } header: {
                 Text(String(localized: "Ignore copies from", bundle: L10n.bundle))
             } footer: {
                 Text(String(localized: "Copies made while an excluded app is in front are skipped. Winnel also skips copies apps mark as private or temporary, and copies from your other devices. It can’t promise to catch every secret.", bundle: L10n.bundle))
+            }
+            Section {
+                Toggle(String(localized: "Text and rich text", bundle: L10n.bundle), isOn: captureKindBinding([.text, .richText]))
+                Toggle(String(localized: "Links", bundle: L10n.bundle), isOn: captureKindBinding([.url]))
+                Toggle(String(localized: "Images", bundle: L10n.bundle), isOn: captureKindBinding([.image]))
+                Toggle(String(localized: "File references", bundle: L10n.bundle), isOn: captureKindBinding([.files]))
+                Picker(String(localized: "Maximum size per copy", bundle: L10n.bundle), selection: Binding(
+                    get: { Self.captureLimitChoices.contains(model.state.settings.captureByteLimit) ? model.state.settings.captureByteLimit : CapturePolicy.maxByteLimit },
+                    set: { limit in model.updateSettings { $0.captureByteLimit = min(max(1, limit), CapturePolicy.maxByteLimit) } }
+                )) {
+                    ForEach(Self.captureLimitChoices, id: \.self) { limit in
+                        Text(WinnelStyle.bytes(limit)).tag(limit)
+                    }
+                }
+            } header: {
+                Text(String(localized: "Capture rules", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "Disabled content types are never requested from the clipboard or saved. Lowering the per-copy size limit applies only to new copies; existing saved items can still be copied.", bundle: L10n.bundle))
             }
         case .storage:
             Section {
@@ -133,8 +177,16 @@ struct SettingsView: View {
                 Text(String(localized: "All formats of one copy count together, measured after encoding (\(WinnelStyle.bytes(model.state.settings.captureByteLimit))). Saved content is never silently evicted; if it fills the budget, capture pauses so you can manage it.", bundle: L10n.bundle))
             }
             Section {
-                HStack {
+                HStack(spacing: 8) {
+                    Button(String(localized: "Clear Last 15 Min…", bundle: L10n.bundle)) {
+                        pendingClearWindow = model.makeClearRecentWindow(since: Date().addingTimeInterval(-15 * 60), title: String(localized: "Clear copies from the last 15 minutes?", bundle: L10n.bundle))
+                    }
+                    Button(String(localized: "Clear Last Hour…", bundle: L10n.bundle)) {
+                        pendingClearWindow = model.makeClearRecentWindow(since: Date().addingTimeInterval(-60 * 60), title: String(localized: "Clear copies from the last hour?", bundle: L10n.bundle))
+                    }
                     Button(String(localized: "Clear Recent…", bundle: L10n.bundle)) { clearing = .recent }
+                }
+                HStack {
                     Button(String(localized: "Clear System Clipboard…", bundle: L10n.bundle)) { model.requestClearSystemClipboardApproval(); clearing = .clipboard }
                     Spacer()
                     Button(String(localized: "Delete All Data…", bundle: L10n.bundle), role: .destructive) { clearing = .all }
@@ -178,8 +230,21 @@ struct SettingsView: View {
         case .general:
             Section {
                 Toggle(String(localized: "Launch at login", bundle: L10n.bundle), isOn: setting(\.launchAtLogin))
+                Picker(String(localized: "Palette position", bundle: L10n.bundle), selection: Binding(
+                    get: { model.state.settings.effectiveOpenPaletteAtPointer },
+                    set: { atPointer in model.updateSettings { $0.openPaletteAtPointer = atPointer } }
+                )) {
+                    Text(String(localized: "High center (remembered per display)", bundle: L10n.bundle)).tag(false)
+                    Text(String(localized: "Near pointer", bundle: L10n.bundle)).tag(true)
+                }
+                Toggle(String(localized: "Show floating queue card", bundle: L10n.bundle), isOn: Binding(
+                    get: { model.state.settings.effectiveShowFloatingQueueCard },
+                    set: { show in model.updateSettings { $0.showFloatingQueueCard = show } }
+                ))
             } header: {
-                Text(String(localized: "Startup", bundle: L10n.bundle))
+                Text(String(localized: "Startup & Interface", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "The floating queue card shows only queue position and controls—never clipboard content—and never steals focus.", bundle: L10n.bundle))
             }
             Section {
                 Toggle(String(localized: "Check for updates automatically", bundle: L10n.bundle), isOn: setting(\.updateChecksEnabled))
@@ -194,6 +259,25 @@ struct SettingsView: View {
         }
     }
     private func setting<Value>(_ keyPath: WritableKeyPath<WinnelCore.Settings, Value>) -> Binding<Value> { Binding(get: { model.state.settings[keyPath: keyPath] }, set: { value in var settings = model.state.settings; settings[keyPath: keyPath] = value; model.updateSettings(settings) }) }
+    private func captureKindBinding(_ kinds: [ClipKind]) -> Binding<Bool> {
+        Binding(
+            get: {
+                let skipped = model.state.settings.effectiveSkippedCaptureKinds
+                return !kinds.allSatisfy { skipped.contains($0) }
+            },
+            set: { enabled in
+                model.updateSettings { settings in
+                    var skipped = settings.effectiveSkippedCaptureKinds
+                    if enabled {
+                        for k in kinds { skipped.remove(k) }
+                    } else {
+                        for k in kinds { skipped.insert(k) }
+                    }
+                    settings.skippedCaptureKinds = skipped.isEmpty ? nil : skipped
+                }
+            }
+        )
+    }
     private func requestRetention(_ retention: Retention) {
         guard retention != model.state.settings.retention else { return }
         if model.itemsRemovedByRetention(retention) > 0 { pendingRetention = retention } else { applyRetention(retention) }

@@ -8,9 +8,13 @@ struct ExportOptionsSheet: View {
     @State private var includeImages = false
     @Environment(\.dismiss) private var dismiss
     /// A stack export always shows and writes that stack's members, never another window's selection.
+    /// If a stack-targeted export sheet's stack disappears, it stays empty rather than falling back.
     private var items: [ClipboardItem] {
-        guard let stack = model.state.stacks.first(where: { $0.id == stackID }) else { return model.selectedItems }
-        return stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
+        if let stackID {
+            guard let stack = model.state.stacks.first(where: { $0.id == stackID }) else { return [] }
+            return stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
+        }
+        return model.selectedItems
     }
 
     var body: some View {

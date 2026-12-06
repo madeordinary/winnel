@@ -1,6 +1,6 @@
 import Foundation
 
-public enum LibraryError: Error, Equatable { case captureTooLarge, savedStorageFull, missingItem, missingStack, invalidOrder }
+public enum LibraryError: Error, Equatable { case captureTooLarge, captureKindFiltered, savedStorageFull, missingItem, missingStack, invalidOrder }
 public struct IngestResult: Equatable, Sendable {
     public let itemID: UUID
     public let inserted: Bool
@@ -82,6 +82,31 @@ public struct LibraryState: Codable, Equatable, Sendable {
         guard itemIDs.count == existing.count, Set(itemIDs) == Set(existing.map(\.itemID)), Set(itemIDs).count == itemIDs.count else { throw LibraryError.invalidOrder }
         stacks[index].memberships = itemIDs.map { id in existing.first { $0.itemID == id }! }
     }
+    /// Resolves source and target membership positions against the stack's authoritative current
+    /// order so a filtered or stale view cannot overwrite concurrent reorders. Returns false
+    /// harmlessly when either item is no longer a member of the stack.
+    @discardableResult public mutating func moveStackItem(_ id: UUID, itemID: UUID, toTargetID targetID: UUID) -> Bool {
+        guard let stackIndex = stacks.firstIndex(where: { $0.id == id }) else { return false }
+        guard itemID != targetID else { return false }
+        var members = stacks[stackIndex].memberships
+        guard let from = members.firstIndex(where: { $0.itemID == itemID }),
+              let to = members.firstIndex(where: { $0.itemID == targetID }) else { return false }
+        let moved = members.remove(at: from)
+        members.insert(moved, at: to)
+        stacks[stackIndex].memberships = members
+        return true
+    }
+    /// Moves a stack member by a relative offset against the stack's authoritative current order.
+    @discardableResult public mutating func moveStackItem(_ id: UUID, itemID: UUID, by offset: Int) -> Bool {
+        guard let stackIndex = stacks.firstIndex(where: { $0.id == id }), offset != 0 else { return false }
+        var members = stacks[stackIndex].memberships
+        guard let from = members.firstIndex(where: { $0.itemID == itemID }) else { return false }
+        let to = from + offset
+        guard members.indices.contains(to) else { return false }
+        members.swapAt(from, to)
+        stacks[stackIndex].memberships = members
+        return true
+    }
     public mutating func setMemberships(_ id: UUID, memberships: [StackMembership], now: Date) throws -> Set<UUID> {
         guard let index = stacks.firstIndex(where: { $0.id == id }) else { throw LibraryError.missingStack }
         guard Set(memberships.map(\.itemID)).count == memberships.count else { throw LibraryError.invalidOrder }
@@ -103,6 +128,22 @@ public struct LibraryState: Codable, Equatable, Sendable {
     @discardableResult public mutating func clearRecent(sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
         for index in items.indices { items[index].isRecent = false }
         let removed = Set(items.filter { !isSaved($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id)); items.removeAll { removed.contains($0.id) }; return removed
+    }
+    /// Clears recency only on items whose `(id, copiedAt)` still matches the frozen confirmation
+    /// snapshot (protecting pins, stacks, new copies, and consecutive re-copies of the same UUID).
+    @discardableResult public mutating func clearRecent(matching approvedItems: [UUID: Date], sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
+        guard !approvedItems.isEmpty else { return [] }
+        var matchedIDs = Set<UUID>()
+        for index in items.indices {
+            let item = items[index]
+            if approvedItems[item.id] == item.copiedAt {
+                items[index].isRecent = false
+                matchedIDs.insert(item.id)
+            }
+        }
+        let removed = Set(items.filter { matchedIDs.contains($0.id) && !$0.isRecent && !isSaved($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id))
+        items.removeAll { removed.contains($0.id) }
+        return removed
     }
     /// RAM-only history keeps unsaved payloads within the session memory budget, oldest first.
     @discardableResult public mutating func trimUnsavedRAM(budget: Int) -> Set<UUID> {

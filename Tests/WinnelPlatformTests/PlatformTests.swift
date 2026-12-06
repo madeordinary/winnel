@@ -337,4 +337,53 @@ final class PlatformTests: XCTestCase {
         XCTAssertTrue(service.compatibilityRules.isEmpty)
         XCTAssertNil(service.captureTarget())
     }
+
+    @MainActor func testLoweringCaptureLimitRejectsNewCopiesWithoutBreakingOutboundWrite() {
+        let board = NSPasteboard(name: .init("winnel-limit-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        var policy = CapturePolicy()
+        policy.byteLimit = 512
+        let service = PasteboardService(pasteboard: board, policy: policy)
+
+        let largerText = String(repeating: "x", count: 1024)
+        board.clearContents(); board.setString(largerText, forType: .string)
+        if case .skipped(.oversized) = service.readSnapshot() {} else { XCTFail("Oversized copy above lowered capture limit must be skipped") }
+
+        let existingSaved = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(largerText.utf8))])
+        XCTAssertTrue(service.write(existingSaved), "Outbound Copy must keep the 20 MiB ceiling even when capture limit is lowered")
+        XCTAssertEqual(board.string(forType: .string), largerText)
+    }
+
+    @MainActor func testSkippedImageKindExcludesImagesEvenInMixedPasteboardItemsAndPreservesMarkerSilence() {
+        let board = NSPasteboard(name: .init("winnel-kind-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        var policy = CapturePolicy()
+        policy.skippedKinds = [.image]
+        let service = PasteboardService(pasteboard: board, policy: policy)
+
+        // Mixed URL + PNG: URL stays, PNG is never requested or stored.
+        let mixed = NSPasteboardItem()
+        mixed.setString("https://example.invalid/mixed", forType: .URL)
+        mixed.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        board.clearContents(); board.writeObjects([mixed])
+        if case .captured(let payload, _) = service.readSnapshot() {
+            XCTAssertFalse(payload.containsAnyKind([.image]))
+            XCTAssertEqual(payload.urlString, "https://example.invalid/mixed")
+        } else {
+            XCTFail("Expected mixed item to retain permitted URL while dropping disabled PNG")
+        }
+
+        // Image-only item: rejected cleanly with .filteredKind before decoding.
+        let imageOnly = NSPasteboardItem()
+        imageOnly.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        board.clearContents(); board.writeObjects([imageOnly])
+        if case .skipped(.filteredKind) = service.readSnapshot() {} else { XCTFail("Expected image-only item to return .filteredKind") }
+
+        // Concealed marker still takes precedence over kind filtering and stays silent.
+        let concealed = NSPasteboardItem()
+        concealed.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        concealed.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        board.clearContents(); board.writeObjects([concealed])
+        if case .skipped(.marker) = service.readSnapshot() {} else { XCTFail("Concealed marker must take precedence over kind filter") }
+    }
 }

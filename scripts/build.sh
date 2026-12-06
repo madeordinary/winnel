@@ -75,6 +75,11 @@ for product in Winnel WinnelFixture; do
 <key>LSUIElement</key>$agent_app
 <key>NSHighResolutionCapable</key><true/>
 <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Made Ordinary. MIT.</string>
+<key>UTExportedTypeDeclarations</key><array><dict>
+  <key>UTTypeIdentifier</key><string>org.madeordinary.winnel.item-drag-id</string>
+  <key>UTTypeDescription</key><string>Winnel Internal Item Drag Identifier</string>
+  <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+</dict></array>
 $update_keys
 </dict></plist>
 PLIST

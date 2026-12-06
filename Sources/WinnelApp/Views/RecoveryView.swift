@@ -41,9 +41,18 @@ struct RecoveryView: View {
                     Text(summary).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if kind == .unreadable, let detail = model.recoveryMessage {
+            if kind != .storageFull, (model.recoveryMessage != nil || model.recoveryDiagnostic != nil) {
                 DisclosureGroup(String(localized: "Details", bundle: L10n.bundle)) {
-                    Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let detail = model.recoveryMessage {
+                            Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let diagnostic = model.recoveryDiagnostic {
+                            Text(String(localized: "Diagnostic code: \(diagnostic)", bundle: L10n.bundle))
+                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }.padding(.top, 4)
                 }.font(.system(size: 12))
             }
             HStack(spacing: 8) {

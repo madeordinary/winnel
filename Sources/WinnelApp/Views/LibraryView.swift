@@ -1,33 +1,85 @@
 import SwiftUI
 import WinnelCore
 
+/// Unified Supaste-inspired Full Library window: browse Pinned, Recent History, All items, and
+/// Saved Stacks through one clean top pill bar, with full-width visual cards, drag-to-reorder,
+/// drag-onto-stack-pill filing, toolbar search/filters, and a collapsible right-hand inspector.
 struct LibraryView: View {
+    private struct StackSheetTarget: Identifiable, Equatable { let id: UUID }
+    private struct AssociationTarget: Identifiable, Equatable {
+        let stackID: UUID
+        let itemID: UUID
+        var id: String { "\(stackID.uuidString)-\(itemID.uuidString)" }
+    }
+
     @ObservedObject var model: AppModel
-    @State private var stackID: UUID?
+    @State private var scope: LibraryScope
     @State private var memberID: UUID?
+    @State private var kindFilter: ClipKind?
+    @State private var appFilter: String?
     @State private var create = false
-    @State private var rename = false
-    @State private var associate = false
-    @State private var confirmDeleteStack = false
-    @State private var confirmDeleteItem = false
-    @State private var confirmUnpin = false
+    @State private var renameTarget: StackSheetTarget?
+    @State private var associationTarget: AssociationTarget?
+    @State private var deleteStackTarget: StackSheetTarget?
+    @State private var deleteTargetItem: ClipboardItem?
+    @State private var unpinTargetItem: ClipboardItem?
     @State private var confirmRemoveMember = false
-    @State private var combine = false
-    @State private var export = false
+    @State private var combineTarget: CombineSheetTarget?
+    @State private var exportTarget: StackSheetTarget?
     @State private var presentation: MemberPresentation
     @State private var inspectorVisible: Bool
+    @State private var gridColumns = 3
+    @FocusState private var gridFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+
     enum MemberPresentation: String, CaseIterable {
         case cards = "Cards", list = "List"
         var label: String { self == .cards ? String(localized: "Cards", bundle: L10n.bundle) : String(localized: "List", bundle: L10n.bundle) }
     }
+
     init(model: AppModel, initialStackID: UUID? = nil, initialMemberID: UUID? = nil, initialPresentation: MemberPresentation = .cards) {
         self.model = model
-        _stackID = State(initialValue: initialStackID)
+        if let initialStackID {
+            _scope = State(initialValue: .stack(initialStackID))
+        } else if let firstStack = model.state.stacks.first?.id {
+            _scope = State(initialValue: .stack(firstStack))
+        } else {
+            _scope = State(initialValue: .recent)
+        }
         _memberID = State(initialValue: initialMemberID)
         _presentation = State(initialValue: initialPresentation)
         _inspectorVisible = State(initialValue: initialMemberID != nil)
     }
-    private var stack: SavedStack? { model.state.stacks.first { $0.id == stackID } }
+
+    private var activeStackID: UUID? {
+        if case .stack(let id) = scope { return id }
+        return nil
+    }
+    private var stack: SavedStack? {
+        guard let id = activeStackID else { return nil }
+        return model.state.stacks.first { $0.id == id }
+    }
+    private var baseItems: [ClipboardItem] {
+        switch scope {
+        case .recent: return model.state.recentItems
+        case .pinned: return model.state.items.filter(\.isPinned).sorted { $0.copiedAt > $1.copiedAt }
+        case .all: return model.state.items.sorted { $0.copiedAt > $1.copiedAt }
+        case .stack(let id):
+            guard let stack = model.state.stacks.first(where: { $0.id == id }) else { return [] }
+            return stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
+        }
+    }
+    private var displayedItems: [ClipboardItem] {
+        var items = baseItems
+        let q = model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            let matched = model.librarySearchMatchIDs
+            items = items.filter { matched.contains($0.id) }
+        }
+        if let kindFilter { items = items.filter { $0.kind == kindFilter } }
+        if let appFilter { items = items.filter { $0.source.bundleIdentifier == appFilter } }
+        return items
+    }
     private var stackCanCombine: Bool {
         guard let stack else { return false }
         let items = stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
@@ -35,116 +87,339 @@ struct LibraryView: View {
     }
     private var selectedMember: ClipboardItem? {
         guard let memberID, model.selectedIDs == [memberID] else { return nil }
-        return model.state.items.first { $0.id == memberID }
+        return displayedItems.first { $0.id == memberID }
     }
-    var body: some View {
-        NavigationSplitView {
-            sidebar.navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
-        } detail: {
-            detailContent
-                .inspector(isPresented: $inspectorVisible) { memberDetail.inspectorColumnWidth(min: 260, ideal: 300, max: 380) }
+    private var headerTitle: String {
+        switch scope {
+        case .recent: String(localized: "History", bundle: L10n.bundle)
+        case .pinned: String(localized: "Pinned", bundle: L10n.bundle)
+        case .all: String(localized: "All Clips", bundle: L10n.bundle)
+        case .stack: stack?.name ?? String(localized: "Library", bundle: L10n.bundle)
         }
-        .navigationTitle(stack?.name ?? String(localized: "Saved Stacks", bundle: L10n.bundle))
-        .navigationSubtitle(stack.map { L10n.itemCount($0.memberships.count) } ?? "")
-        .toolbar { if let stack { toolbarContent(stack) } }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topCollectionBar
+            Divider().opacity(0.6)
+            HStack(spacing: 0) {
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if inspectorVisible {
+                    Divider().opacity(0.6)
+                    memberDetail
+                        .frame(width: 312)
+                        .frame(maxHeight: .infinity)
+                }
+            }
+        }
+        .background(WinnelStyle.panelSurface(for: scheme))
+        .navigationTitle(headerTitle)
+        .navigationSubtitle(L10n.itemCount(displayedItems.count))
+        .toolbar { toolbarContent }
         .background(reorderShortcuts)
-        // An unreadable library can be viewed but never changed.
         .disabled(model.editsLocked)
-        .frame(minWidth: 820, minHeight: 500).tint(WinnelStyle.accent)
-        .onAppear { if stackID == nil { stackID = model.state.stacks.first?.id } }
-        .onChange(of: model.state.stacks.map(\.id)) { _, ids in if stackID.map({ !ids.contains($0) }) ?? true { stackID = ids.first } }
+        .frame(minWidth: 780, minHeight: 500).tint(WinnelStyle.accent)
+        .onAppear { syncInspectedItem() }
+        .onDisappear {
+            model.libraryInspectedItemID = nil
+            model.librarySearchQuery = ""
+        }
+        .onChange(of: inspectorVisible) { _, _ in syncInspectedItem() }
+        .onChange(of: displayedItems.map(\.id)) { _, ids in
+            if let current = memberID, !ids.contains(current) {
+                memberID = nil
+                model.clearSelectionIfMatching(current)
+            }
+            syncInspectedItem()
+        }
+        .onChange(of: model.state.stacks.map(\.id)) { _, ids in
+            if let target = combineTarget, let stackID = target.stackID, !ids.contains(stackID) { combineTarget = nil }
+            if let target = exportTarget, !ids.contains(target.id) { exportTarget = nil }
+            if let target = renameTarget, !ids.contains(target.id) { renameTarget = nil }
+            if let target = associationTarget, !ids.contains(target.stackID) { associationTarget = nil }
+            if let target = deleteStackTarget, !ids.contains(target.id) { deleteStackTarget = nil }
+            if case .stack(let current) = scope, !ids.contains(current) {
+                scope = ids.first.map { .stack($0) } ?? .recent
+            }
+        }
         .onChange(of: memberID) { _, id in
-            guard let item = model.state.items.first(where: { $0.id == id }) else { return }
-            model.selectedIDs = [item.id]; model.selectionOrder = [item.id]; model.loadPreview(item.id)
+            guard let id, let item = displayedItems.first(where: { $0.id == id }) else {
+                syncInspectedItem()
+                return
+            }
+            model.selectedIDs = [item.id]; model.selectionOrder = [item.id]
             inspectorVisible = true
+            model.libraryInspectedItemID = item.id
+            model.loadPreview(item.id)
         }
         .onChange(of: model.selectedIDs) { _, ids in
             if let memberID, ids != [memberID] { self.memberID = nil }
+            syncInspectedItem()
         }
-        .onChange(of: stackID) { _, _ in memberID = nil }
-        .sheet(isPresented: $create) { NamedTextSheet(title: String(localized: "New saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { name in model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name) } }
-        .sheet(isPresented: $rename) { NamedTextSheet(title: String(localized: "Rename stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Save", bundle: L10n.bundle), initialValue: stack?.name ?? "") { if let id = stackID { model.renameStack(id, name: $0) } } }
-        .sheet(isPresented: $associate) { AssociationSheet(model: model, stackID: stackID, itemID: memberID) }
-        .sheet(isPresented: $combine) { CombinationSheet(model: model, stackID: stackID) }
-        .sheet(isPresented: $export) { ExportOptionsSheet(model: model, stackID: stackID) }
-        .alert(String(localized: "Delete this stack?", bundle: L10n.bundle), isPresented: $confirmDeleteStack) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Delete stack", bundle: L10n.bundle), role: .destructive) { if let id = stackID { model.deleteStack(id) }; stackID = nil } } message: {
-            let removed = stackID.map(model.itemsRemovedByDeletingStack) ?? 0
+        .onChange(of: scope) { _, _ in
+            if let current = memberID {
+                memberID = nil
+                model.clearSelectionIfMatching(current)
+            }
+            syncInspectedItem()
+        }
+        .sheet(isPresented: $create) {
+            NamedTextSheet(title: String(localized: "New saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { name in
+                model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name)
+            }
+        }
+        .sheet(item: $renameTarget) { target in
+            NamedTextSheet(title: String(localized: "Rename stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Save", bundle: L10n.bundle), initialValue: model.state.stacks.first(where: { $0.id == target.id })?.name ?? "") {
+                model.renameStack(target.id, name: $0)
+            }
+        }
+        .sheet(item: $associationTarget) { target in
+            AssociationSheet(model: model, stackID: target.stackID, itemID: target.itemID)
+        }
+        .sheet(item: $combineTarget) { target in
+            CombinationSheet(model: model, initialToken: target.id, stackID: target.stackID)
+        }
+        .sheet(item: $exportTarget) { target in
+            ExportOptionsSheet(model: model, stackID: target.id)
+        }
+        .alert(String(localized: "Delete this stack?", bundle: L10n.bundle), isPresented: Binding(get: { deleteStackTarget != nil }, set: { if !$0 { deleteStackTarget = nil } })) {
+            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteStackTarget = nil }
+            Button(String(localized: "Delete stack", bundle: L10n.bundle), role: .destructive) {
+                if let target = deleteStackTarget {
+                    model.deleteStack(target.id)
+                    if case .stack(let current) = scope, current == target.id { scope = .recent }
+                }
+                deleteStackTarget = nil
+            }
+        } message: {
+            let removed = deleteStackTarget.map { model.itemsRemovedByDeletingStack($0.id) } ?? 0
             Text(String(localized: "Only this stack is removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle) + (removed > 0 ? String(localized: " Items with no remaining saved reference or eligible recent copy will also be removed from Winnel. Items to remove: \(removed).", bundle: L10n.bundle) : ""))
         }
-        .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: $confirmUnpin) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) { if let id = memberID { model.togglePin(id) } } } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }
-        .alert(String(localized: "Remove from stack and delete?", bundle: L10n.bundle), isPresented: $confirmRemoveMember) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Remove", bundle: L10n.bundle), role: .destructive) { removeSelectedMember() } } message: { Text(String(localized: "This is the item's last saved reference and it is no longer kept in recent history, so it will be removed from Winnel.", bundle: L10n.bundle)) }
-        .alert(String(localized: "Delete this item everywhere?", bundle: L10n.bundle), isPresented: $confirmDeleteItem) { Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}; Button(String(localized: "Delete everywhere", bundle: L10n.bundle), role: .destructive) { if let id = memberID { model.deleteEverywhere(id) }; memberID = nil } } message: { Text(String(localized: "Remove from recent history, pins and all affected stacks: \(memberID.map { model.state.affectedStacks(for: $0).map(\.name).joined(separator: ", ") } ?? ""). Original files and exports remain.", bundle: L10n.bundle)) }
+        .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: Binding(get: { unpinTargetItem != nil }, set: { if !$0 { unpinTargetItem = nil } })) {
+            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { unpinTargetItem = nil }
+            Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) {
+                if let item = unpinTargetItem { model.togglePin(item.id) }
+                unpinTargetItem = nil
+            }
+        } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }
+        .alert(String(localized: "Remove from stack and delete?", bundle: L10n.bundle), isPresented: $confirmRemoveMember) {
+            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}
+            Button(String(localized: "Remove", bundle: L10n.bundle), role: .destructive) { removeSelectedMember() }
+        } message: { Text(String(localized: "This is the item's last saved reference and it is no longer kept in recent history, so it will be removed from Winnel.", bundle: L10n.bundle)) }
+        .alert(String(localized: "Delete this item everywhere?", bundle: L10n.bundle), isPresented: Binding(get: { deleteTargetItem != nil }, set: { if !$0 { deleteTargetItem = nil } })) {
+            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteTargetItem = nil }
+            Button(String(localized: "Delete everywhere", bundle: L10n.bundle), role: .destructive) {
+                if let item = deleteTargetItem {
+                    if memberID == item.id { memberID = nil }
+                    model.deleteEverywhere(item.id)
+                }
+                deleteTargetItem = nil
+            }
+        } message: {
+            let names = deleteTargetItem.map { model.state.affectedStacks(for: $0.id).map(\.name).joined(separator: ", ") } ?? ""
+            Text(String(localized: "Remove from recent history, pins and all affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names). Original files and exports remain.", bundle: L10n.bundle))
+        }
     }
 
-    private var sidebar: some View {
-        List(selection: $stackID) {
-            Section(String(localized: "Stacks", bundle: L10n.bundle)) {
-                ForEach(model.state.stacks) { stack in
-                    Label {
-                        Text(stack.name).lineLimit(1)
-                    } icon: {
-                        Image(systemName: "square.stack.3d.up.fill")
+    // MARK: Top Pill Bar
+
+    private var topCollectionBar: some View {
+        let pinnedCount = model.state.items.filter(\.isPinned).count
+        let recentCount = model.state.recentItems.count
+        let allCount = model.state.items.count
+        return HStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    CollectionPillButton(title: "", count: pinnedCount > 0 ? pinnedCount : nil, symbol: "star.fill", isSelected: scope == .pinned) {
+                        scope = .pinned
                     }
-                    // Sidebars tint row icons themselves; this gives each stack its own colour.
-                    .listItemTint(stack.tint)
-                    .badge(stack.memberships.count)
-                    .tag(stack.id)
-                    .accessibilityLabel(String(localized: "\(stack.name), \(stack.memberships.count) items", bundle: L10n.bundle))
-                    .contextMenu {
-                        Button(String(localized: "Rename…", bundle: L10n.bundle)) { stackID = stack.id; rename = true }
-                        Button(String(localized: "Delete stack…", bundle: L10n.bundle), role: .destructive) { stackID = stack.id; confirmDeleteStack = true }
+                    .help(String(localized: "Pinned items", bundle: L10n.bundle))
+                    .accessibilityLabel(String(localized: "Pinned, \(pinnedCount) items", bundle: L10n.bundle))
+
+                    CollectionPillButton(title: String(localized: "History", bundle: L10n.bundle), count: recentCount, isSelected: scope == .recent) {
+                        scope = .recent
                     }
+                    CollectionPillButton(title: String(localized: "All", bundle: L10n.bundle), count: allCount, isSelected: scope == .all) {
+                        scope = .all
+                    }
+                    ForEach(model.state.stacks) { saved in
+                        CollectionPillButton(
+                            title: saved.name,
+                            count: saved.memberships.count,
+                            dotColor: saved.tint,
+                            isSelected: scope == .stack(saved.id)
+                        ) {
+                            scope = .stack(saved.id)
+                        }
+                        .contextMenu {
+                            Button(String(localized: "Rename…", bundle: L10n.bundle)) { renameTarget = StackSheetTarget(id: saved.id) }
+                            Button(String(localized: "Delete stack…", bundle: L10n.bundle), role: .destructive) { deleteStackTarget = StackSheetTarget(id: saved.id) }
+                        }
+                        .dropDestination(for: WinnelItemDragID.self) { items, _ in
+                            let ids = items.filter(\.isValidLocalDrag).map(\.itemID)
+                            guard !ids.isEmpty else { return false }
+                            model.addItems(ids, toStack: saved.id)
+                            return true
+                        }
+                    }
+                    Button { create = true } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(WinnelStyle.inactivePill(for: scheme), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(String(localized: "Create an empty named stack", bundle: L10n.bundle))
+                    .accessibilityLabel(String(localized: "New Stack", bundle: L10n.bundle))
+                }
+                .padding(.vertical, 8)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField(String(localized: "Filter…", bundle: L10n.bundle), text: $model.librarySearchQuery)
+                    .textFieldStyle(.plain).font(.system(size: 12.5)).frame(width: 150)
+                if !model.librarySearchQuery.isEmpty {
+                    Button { model.librarySearchQuery = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).accessibilityLabel(String(localized: "Clear filter", bundle: L10n.bundle))
                 }
             }
+            .padding(.horizontal, 10).frame(height: 28)
+            .background(WinnelStyle.inactivePill(for: scheme), in: Capsule())
+
+            typeFilterMenu
+            appFilterMenu
         }
-        .listStyle(.sidebar)
-        .accessibilityLabel(String(localized: "Saved stacks", bundle: L10n.bundle))
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Button { create = true } label: { Label(String(localized: "New Stack", bundle: L10n.bundle), systemImage: "plus") }
-                    .buttonStyle(.borderless).help(String(localized: "Create an empty named stack", bundle: L10n.bundle))
-                Spacer()
-            }.padding(.horizontal, 14).padding(.vertical, 10)
-        }
+        .padding(.horizontal, 18)
+        .frame(height: 46)
     }
+
+    private var typeFilterMenu: some View {
+        Menu {
+            Button { kindFilter = nil } label: { HStack { Text(String(localized: "All types", bundle: L10n.bundle)); if kindFilter == nil { Image(systemName: "checkmark") } } }
+            Divider()
+            ForEach(ClipKind.allCases, id: \.self) { kind in
+                Button { kindFilter = kindFilter == kind ? nil : kind } label: { Label(kind.label, systemImage: kindFilter == kind ? "checkmark" : kind.symbol) }
+            }
+        } label: {
+            Image(systemName: kindFilter?.symbol ?? "line.3.horizontal.decrease")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(kindFilter != nil ? WinnelStyle.accent : .secondary)
+                .frame(width: 28, height: 28)
+                .background(kindFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .tint(kindFilter != nil ? WinnelStyle.accent : .secondary)
+        .help(String(localized: "Filter by content type", bundle: L10n.bundle))
+        .accessibilityLabel(String(localized: "Filter by content type", bundle: L10n.bundle))
+    }
+
+    private var appFilterMenu: some View {
+        let apps = model.availableSourceApps
+        return Menu {
+            Button { appFilter = nil } label: { HStack { Text(String(localized: "All apps", bundle: L10n.bundle)); if appFilter == nil { Image(systemName: "checkmark") } } }
+            if !apps.isEmpty {
+                Divider()
+                ForEach(apps, id: \.id) { app in
+                    Button { appFilter = appFilter == app.id ? nil : app.id } label: { HStack { Text(app.name); if appFilter == app.id { Image(systemName: "checkmark") } } }
+                }
+            }
+        } label: {
+            Image(systemName: "app.badge")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(appFilter != nil ? WinnelStyle.accent : .secondary)
+                .frame(width: 28, height: 28)
+                .background(appFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .tint(appFilter != nil ? WinnelStyle.accent : .secondary)
+        .help(String(localized: "Filter by source app", bundle: L10n.bundle))
+        .accessibilityLabel(String(localized: "Filter by source app", bundle: L10n.bundle))
+    }
+
+    // MARK: Main Content Area
 
     @ViewBuilder private var detailContent: some View {
-        if let stack {
-            VStack(alignment: .leading, spacing: 0) {
-                if !stack.memberships.isEmpty && !stackCanCombine {
-                    Text(String(localized: "Combine supports text and links. This stack includes an unsupported item; you can still export the stack.", bundle: L10n.bundle))
-                        .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 10)
-                }
-                if stack.memberships.isEmpty { EmptyLibraryView(title: String(localized: "Ready to collect", bundle: L10n.bundle), description: String(localized: "Select clipboard items in the palette, then choose Add to stack. An item can belong to several stacks.", bundle: L10n.bundle), symbol: "square.stack") }
-                else if presentation == .cards { memberCards(stack) }
-                else { memberList(stack) }
-                if model.queue != nil { Divider(); QueueStatusView(model: model).padding(12) }
+        VStack(alignment: .leading, spacing: 0) {
+            if let stack, !stack.memberships.isEmpty && !stackCanCombine {
+                Text(String(localized: "Combine supports text and links. This stack includes an unsupported item; you can still export the stack.", bundle: L10n.bundle))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 10)
             }
-        } else if model.state.stacks.isEmpty { EmptyLibraryView(title: String(localized: "Gather what belongs together", bundle: L10n.bundle), description: String(localized: "Make a named stack of excerpts, links, images or file references. Items are shared, so removing one membership leaves other stacks intact.", bundle: L10n.bundle), symbol: "square.stack.3d.up") }
-        else { EmptyLibraryView(title: String(localized: "Choose a stack", bundle: L10n.bundle), description: String(localized: "Select a saved stack on the left to see its items in order.", bundle: L10n.bundle), symbol: "sidebar.left") }
+            if displayedItems.isEmpty {
+                emptyContent
+            } else if presentation == .cards {
+                cardGrid
+            } else {
+                memberList
+            }
+            if model.queue != nil { Divider().opacity(0.6); QueueStatusView(model: model).padding(12) }
+        }
     }
 
-    @ToolbarContentBuilder private func toolbarContent(_ stack: SavedStack) -> some ToolbarContent {
+    @ViewBuilder private var emptyContent: some View {
+        if !model.librarySearchQuery.isEmpty || kindFilter != nil || appFilter != nil {
+            VStack {
+                EmptyLibraryView(
+                    title: String(localized: "No matching items", bundle: L10n.bundle),
+                    description: String(localized: "No items match your current filter. Clear filters to see everything in this collection.", bundle: L10n.bundle),
+                    symbol: "magnifyingglass"
+                )
+                Button(String(localized: "Clear filters", bundle: L10n.bundle)) {
+                    model.librarySearchQuery = ""; kindFilter = nil; appFilter = nil
+                }.padding(.bottom, 24)
+            }
+        } else if case .stack = scope {
+            EmptyLibraryView(
+                title: String(localized: "Ready to collect", bundle: L10n.bundle),
+                description: String(localized: "Drag cards onto this stack tab, or select clipboard items in the palette and choose Add to stack.", bundle: L10n.bundle),
+                symbol: "square.stack"
+            )
+        } else if scope == .pinned {
+            EmptyLibraryView(
+                title: String(localized: "No pins yet", bundle: L10n.bundle),
+                description: String(localized: "Pin any copy to keep it beyond recent retention. Your pins appear here.", bundle: L10n.bundle),
+                symbol: "pin"
+            )
+        } else {
+            EmptyLibraryView(
+                title: String(localized: "A little room for what you copy", bundle: L10n.bundle),
+                description: String(localized: "Enable capture in Settings, then copy something. Drag cards onto a saved stack tab to collect them in order.", bundle: L10n.bundle),
+                symbol: "clipboard"
+            )
+        }
+    }
+
+    @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             Picker(String(localized: "View", bundle: L10n.bundle), selection: $presentation) {
                 Label(MemberPresentation.cards.label, systemImage: "square.grid.2x2").tag(MemberPresentation.cards)
                 Label(MemberPresentation.list.label, systemImage: "list.bullet").tag(MemberPresentation.list)
-            }.pickerStyle(.segmented).help(String(localized: "Show the stack as cards or a list", bundle: L10n.bundle))
+            }.pickerStyle(.segmented).help(String(localized: "Show items as cards or a list", bundle: L10n.bundle))
         }
-        ToolbarItem(placement: .primaryAction) {
-            Button { selectWholeStack(); model.startQueue(mode: .copy) } label: { Label(String(localized: "Start Queue", bundle: L10n.bundle), systemImage: "play.fill") }
-                .disabled(stack.memberships.isEmpty).help(String(localized: "Copy this stack's items one at a time with the Next shortcut", bundle: L10n.bundle))
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Button { selectWholeStack(); model.prepareCombination(format: .newline, stackID: stack.id); combine = true } label: { Label(String(localized: "Combine…", bundle: L10n.bundle), systemImage: "text.badge.plus") }
-                .disabled(!stackCanCombine).help(String(localized: "Combine the stack's text and links into one block", bundle: L10n.bundle))
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Button { selectWholeStack(); export = true } label: { Label(String(localized: "Export…", bundle: L10n.bundle), systemImage: "square.and.arrow.up") }
-                .disabled(stack.memberships.isEmpty).help(String(localized: "Export the stack", bundle: L10n.bundle))
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Menu { Button(String(localized: "Rename…", bundle: L10n.bundle)) { rename = true }; Divider(); Button(String(localized: "Delete stack…", bundle: L10n.bundle), role: .destructive) { confirmDeleteStack = true } } label: { Label(String(localized: "Stack actions", bundle: L10n.bundle), systemImage: "ellipsis.circle") }
+        if let stack {
+            ToolbarItem(placement: .primaryAction) {
+                Button { selectWholeStack(); model.startQueue(mode: .copy, stackID: stack.id) } label: { Label(String(localized: "Start Queue", bundle: L10n.bundle), systemImage: "play.fill") }
+                    .disabled(stack.memberships.isEmpty).help(String(localized: "Copy this stack's items one at a time with the Next shortcut", bundle: L10n.bundle))
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    selectWholeStack()
+                    let token = model.prepareCombination(format: .newline, stackID: stack.id)
+                    combineTarget = CombineSheetTarget(id: token, stackID: stack.id)
+                } label: { Label(String(localized: "Combine…", bundle: L10n.bundle), systemImage: "text.badge.plus") }
+                    .disabled(!stackCanCombine).help(String(localized: "Combine the stack's text and links into one block", bundle: L10n.bundle))
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button { selectWholeStack(); exportTarget = StackSheetTarget(id: stack.id) } label: { Label(String(localized: "Export…", bundle: L10n.bundle), systemImage: "square.and.arrow.up") }
+                    .disabled(stack.memberships.isEmpty).help(String(localized: "Export the stack", bundle: L10n.bundle))
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button(String(localized: "Rename…", bundle: L10n.bundle)) { renameTarget = StackSheetTarget(id: stack.id) }
+                    Divider()
+                    Button(String(localized: "Delete stack…", bundle: L10n.bundle), role: .destructive) { deleteStackTarget = StackSheetTarget(id: stack.id) }
+                } label: { Label(String(localized: "Stack actions", bundle: L10n.bundle), systemImage: "ellipsis.circle") }
+            }
         }
         ToolbarItem(placement: .primaryAction) {
             Toggle(isOn: $inspectorVisible) { Label(String(localized: "Item inspector", bundle: L10n.bundle), systemImage: "sidebar.right") }
@@ -152,7 +427,7 @@ struct LibraryView: View {
         }
     }
 
-    /// ⌥⌘↑ and ⌥⌘↓ move the selected item even when the inspector is hidden.
+    /// ⌥⌘↑ and ⌥⌘↓ move the selected item inside a stack even when the inspector is hidden.
     private var reorderShortcuts: some View {
         Group {
             Button { moveSelected(by: -1) } label: { EmptyView() }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
@@ -161,147 +436,323 @@ struct LibraryView: View {
     }
     private func moveSelected(by offset: Int) { if let stack, let memberID { move(stackID: stack.id, itemID: memberID, by: offset) } }
 
-    private func memberCards(_ stack: SavedStack) -> some View {
-        ScrollViewReader { proxy in
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 280), spacing: 14)], spacing: 14) {
-                ForEach(Array(stack.memberships.enumerated()), id: \.element.itemID) { index, membership in
-                    if let item = model.state.items.first(where: { $0.id == membership.itemID }) {
-                        let selected = memberID == item.id
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button {
-                                memberID = item.id
-                                inspectorVisible = true
-                            } label: {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    HStack(spacing: 8) {
-                                        Text(verbatim: "\(index + 1)").font(.system(size: 11, weight: .bold)).monospacedDigit()
-                                            .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 3)
-                                            .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
-                                            .background(selected ? AnyShapeStyle(WinnelStyle.accent) : AnyShapeStyle(.quaternary), in: Capsule())
-                                        Label(item.kind.label, systemImage: item.kind.symbol).font(.system(size: 11)).foregroundStyle(.secondary)
-                                        Spacer()
-                                        if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 10)).foregroundStyle(.secondary) }
-                                    }
-                                    Text(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview))
-                                        .font(.system(size: 13)).lineLimit(5).frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
-                                    HStack(spacing: 4) {
-                                        Text(item.source.name ?? String(localized: "Unknown source", bundle: L10n.bundle)).lineLimit(1)
-                                        if item.source.confidence == .inferred { Text(String(localized: "(inferred)", bundle: L10n.bundle)) }
-                                    }.font(.system(size: 11)).foregroundStyle(.secondary)
-                                }.foregroundStyle(Color(nsColor: .labelColor))
-                                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                                .accessibilityLabel(String(localized: "Item \(index + 1), \(item.kind.label): \(WinnelStyle.displayText(item.textPreview))", bundle: L10n.bundle))
-                                .accessibilityHint(String(localized: "Select and open the item inspector. This does not copy the item.", bundle: L10n.bundle))
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                            HStack {
-                                reorderButtons(stackID: stack.id, itemID: item.id, index: index, count: stack.memberships.count)
-                                Spacer()
-                                if membership.associatedURL != nil {
-                                    Image(systemName: "link").font(.system(size: 11)).foregroundStyle(.secondary).accessibilityLabel(String(localized: "Associated link", bundle: L10n.bundle))
-                                }
-                            }
-                        }.padding(14)
-                            .background(selected ? AnyShapeStyle(WinnelStyle.accent.opacity(0.06)) : AnyShapeStyle(WinnelStyle.paper), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(selected ? WinnelStyle.accent : WinnelStyle.paperEdge, lineWidth: selected ? 2 : 0.5))
-                            .shadow(color: .black.opacity(selected ? 0 : 0.04), radius: 1, y: 1)
+    private var cardGrid: some View {
+        let items = displayedItems
+        let activeStack = stack
+        let canLoadThumbnails = !model.isLifecycleSuspended && !model.editsLocked
+        return GeometryReader { geo in
+            let cols = max(1, Int((geo.size.width - 40 + 14) / (186 + 14)))
+            let gridItems = Array(repeating: GridItem(.flexible(), spacing: 14), count: cols)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: gridItems, spacing: 14) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { _, item in
+                            let stackPos = activeStack?.memberships.firstIndex(where: { $0.itemID == item.id }).map { $0 + 1 }
+                            let hasLink = activeStack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL != nil
+                            let card = ClipCardView(
+                                item: item,
+                                query: model.librarySearchQuery,
+                                isSelected: memberID == item.id,
+                                isRecentlyCopied: model.lastCopiedItemID == item.id,
+                                stackPosition: stackPos,
+                                hasAssociatedLink: hasLink,
+                                allowsMultiSelection: false,
+                                canLoadThumbnail: canLoadThumbnails,
+                                thumbnail: model.cardThumbnails[item.id],
+                                height: 148,
+                                onRequestThumbnail: { model.requestCardThumbnail(item.id) },
+                                onSelect: { _ in
+                                    memberID = item.id
+                                    inspectorVisible = true
+                                    gridFocused = true
+                                },
+                                onActivate: {
+                                    model.copyItem(item.id, dismissPalette: false)
+                                },
+                                onPreview: {
+                                    memberID = item.id
+                                    inspectorVisible = true
+                                    gridFocused = true
+                                },
+                                onTogglePin: { requestTogglePin(item) },
+                                onDelete: { deleteTargetItem = item },
+                                onCopyPlainText: { model.copyItem(item.id, asPlainText: true, dismissPalette: false) },
+                                onCopyTransform: { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) },
+                                stacks: model.state.stacks,
+                                onAddToStack: { targetStackID in model.addItems([item.id], toStack: targetStackID) }
+                            )
+                            .draggable(WinnelItemDragID(itemID: item.id))
                             .id(item.id)
+
+                            if let activeStack {
+                                card.dropDestination(for: WinnelItemDragID.self) { dropped, _ in
+                                    guard let dragged = dropped.first,
+                                          dragged.isValidLocalDrag,
+                                          dragged.itemID != item.id,
+                                          activeStack.memberships.contains(where: { $0.itemID == dragged.itemID }) else { return false }
+                                    model.moveStackItem(stackID: activeStack.id, itemID: dragged.itemID, toTargetID: item.id)
+                                    return true
+                                }
+                            } else {
+                                card
+                            }
+                        }
                     }
+                    .padding(20)
                 }
-            }.padding(20)
-        }.accessibilityLabel(String(localized: "Ordered stack cards", bundle: L10n.bundle))
-            .accessibilityHint(String(localized: "Select a card to open it in the inspector. Option-Command-Up or Down Arrow moves it.", bundle: L10n.bundle))
-            .onAppear { if let memberID { proxy.scrollTo(memberID, anchor: .center) } }
-            .onChange(of: memberID) { _, id in if let id { proxy.scrollTo(id, anchor: .center) } }
-            .onChange(of: inspectorVisible) { _, _ in if let memberID { proxy.scrollTo(memberID, anchor: .center) } }
+                .focusable()
+                .focused($gridFocused)
+                .focusEffectDisabled()
+                .onKeyPress(.leftArrow) {
+                    guard !model.editsLocked else { return .ignored }
+                    moveLibrarySelection(by: -1); return .handled
+                }
+                .onKeyPress(.rightArrow) {
+                    guard !model.editsLocked else { return .ignored }
+                    moveLibrarySelection(by: 1); return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    guard !model.editsLocked else { return .ignored }
+                    moveLibrarySelection(by: -gridColumns); return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    guard !model.editsLocked else { return .ignored }
+                    moveLibrarySelection(by: gridColumns); return .handled
+                }
+                .onKeyPress(.space) {
+                    guard !model.editsLocked, !items.isEmpty else { return .ignored }
+                    if memberID == nil { memberID = items[0].id; inspectorVisible = true }
+                    else { inspectorVisible.toggle() }
+                    return .handled
+                }
+                .onKeyPress(.return) {
+                    guard !model.editsLocked else { return .ignored }
+                    if let current = memberID, items.contains(where: { $0.id == current }) {
+                        model.copyItem(current, dismissPalette: false)
+                    } else if let first = items.first {
+                        memberID = first.id; inspectorVisible = true
+                    } else { return .ignored }
+                    return .handled
+                }
+                .accessibilityLabel(activeStack != nil ? String(localized: "Ordered stack cards", bundle: L10n.bundle) : String(localized: "Clipboard cards", bundle: L10n.bundle))
+                .accessibilityHint(activeStack != nil ? String(localized: "Use arrow keys to select a card and open it in the inspector. Drag cards or use Option-Command-Up or Down Arrow to reorder.", bundle: L10n.bundle) : String(localized: "Use arrow keys to select a card, Space to toggle the inspector, or Return to copy.", bundle: L10n.bundle))
+                .onAppear {
+                    gridColumns = cols
+                    if let memberID { proxy.scrollTo(memberID, anchor: .center) }
+                }
+                .onChange(of: cols) { _, newCols in gridColumns = newCols }
+                .onChange(of: memberID) { _, id in if let id { proxy.scrollTo(id, anchor: .center) } }
+                .onChange(of: inspectorVisible) { _, _ in if let memberID { proxy.scrollTo(memberID, anchor: .center) } }
+            }
         }
     }
-    private func memberList(_ stack: SavedStack) -> some View {
-        List(selection: $memberID) {
-            ForEach(Array(stack.memberships.enumerated()), id: \.element.itemID) { index, membership in
-                if let item = model.state.items.first(where: { $0.id == membership.itemID }) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .top, spacing: 10) {
-                            Text(String(localized: "\(index + 1)", bundle: L10n.bundle)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 20).padding(.top, 8)
-                            ItemRow(item: item, isSelected: memberID == item.id)
-                        }
-                        HStack {
-                            reorderButtons(stackID: stack.id, itemID: item.id, index: index, count: stack.memberships.count)
-                            if membership.associatedURL != nil { Label(String(localized: "Associated link", bundle: L10n.bundle), systemImage: "link").font(.caption).foregroundStyle(.secondary) }
-                        }
-                    }.tag(item.id).padding(.vertical, 3).listRowSeparator(.hidden).listRowBackground(Color.clear)
+    private func moveLibrarySelection(by delta: Int) {
+        let items = displayedItems
+        guard !items.isEmpty else { return }
+        if let current = memberID, let idx = items.firstIndex(where: { $0.id == current }) {
+            let next = min(max(idx + delta, 0), items.count - 1)
+            memberID = items[next].id
+        } else {
+            memberID = delta >= 0 ? items[0].id : items[items.count - 1].id
+        }
+        inspectorVisible = true
+    }
+
+    private var memberList: some View {
+        let items = displayedItems
+        let activeStack = stack
+        return List(selection: $memberID) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                let stackIndex = activeStack?.memberships.firstIndex(where: { $0.itemID == item.id })
+                let hasLink = activeStack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL != nil
+                HStack(alignment: .center, spacing: 10) {
+                    if let stackIndex {
+                        Text(String(localized: "\(stackIndex + 1)", bundle: L10n.bundle)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 22)
+                    }
+                    ItemRow(item: item, query: model.librarySearchQuery, isSelected: memberID == item.id, thumbnail: model.cardThumbnails[item.id])
+                        .onAppear { if item.kind == .image { model.requestCardThumbnail(item.id) } }
+                    if hasLink { Image(systemName: "link").font(.caption).foregroundStyle(.secondary) }
+                    if let stackID = activeStack?.id, let stackIndex, let total = activeStack?.memberships.count {
+                        reorderButtons(stackID: stackID, itemID: item.id, index: stackIndex, count: total)
+                    }
+                }
+                .tag(item.id)
+                .padding(.vertical, 2)
+                .listRowSeparator(.hidden)
+                .contextMenu {
+                    Button(String(localized: "Copy", bundle: L10n.bundle)) { model.copyItem(item.id, dismissPalette: false) }
+                    if model.canCopyPlainText(item) {
+                        Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
+                    }
+                    Divider()
+                    Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { requestTogglePin(item) }
+                    Button(String(localized: "Delete Everywhere…", bundle: L10n.bundle), role: .destructive) { deleteTargetItem = item }
                 }
             }
-        }.listStyle(.plain).scrollContentBackground(.hidden).accessibilityLabel(String(localized: "Ordered stack items", bundle: L10n.bundle))
+        }
+        .listStyle(.plain).scrollContentBackground(.hidden)
+        .accessibilityLabel(activeStack != nil ? String(localized: "Ordered stack items", bundle: L10n.bundle) : String(localized: "Clipboard items", bundle: L10n.bundle))
     }
+
     private func reorderButtons(stackID: UUID, itemID: UUID, index: Int, count: Int) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button { move(stackID: stackID, itemID: itemID, by: -1) } label: { Image(systemName: "arrow.up") }
                 .disabled(index == 0).accessibilityLabel(String(localized: "Move item \(index + 1) up", bundle: L10n.bundle))
             Button { move(stackID: stackID, itemID: itemID, by: 1) } label: { Image(systemName: "arrow.down") }
                 .disabled(index + 1 == count).accessibilityLabel(String(localized: "Move item \(index + 1) down", bundle: L10n.bundle))
         }.buttonStyle(.borderless)
     }
+
+    // MARK: Sleek Collapsible Inspector
+
     @ViewBuilder private var memberDetail: some View {
         if let item = selectedMember {
             let position = stack?.memberships.firstIndex { $0.itemID == item.id }
             let count = stack?.memberships.count ?? 0
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(position.map { String(localized: "Item \($0 + 1) of \(count)", bundle: L10n.bundle) } ?? String(localized: "Saved item", bundle: L10n.bundle)).font(.system(size: 13, weight: .bold))
-                        Text(item.kind.label).font(.system(size: 12)).foregroundStyle(.secondary)
-                    }
-                    WinnelCard {
-                        PayloadPreviewView(item: item, payload: model.previewPayload, thumbnailData: model.previewThumbnailData, thumbnailFinished: model.previewThumbnailFinished)
-                    }.font(.system(size: 13))
-                    HStack(spacing: 6) {
-                        Button { model.copySelected() } label: { Text(String(localized: "Copy", bundle: L10n.bundle)).frame(maxWidth: .infinity) }
-                            .buttonStyle(.borderedProminent)
-                        Button { model.copySelected(asPlainText: true) } label: { Text(String(localized: "Plain Text", bundle: L10n.bundle)).frame(maxWidth: .infinity) }
-                            .disabled(!model.canCopyPlainText).accessibilityLabel(String(localized: "Copy as Plain Text", bundle: L10n.bundle))
-                        Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { if item.isPinned && model.unpinWouldRemove(item.id) { confirmUnpin = true } else { model.togglePin(item.id) } }
-                    }.controlSize(.regular)
-                    ItemMetadataView(item: item, keptLabel: String(localized: "Until you remove it", bundle: L10n.bundle))
-                    let others = model.state.affectedStacks(for: item.id).filter { $0.id != stackID }.map(\.name)
-                    if !others.isEmpty { Text(String(localized: "Also in \(others.joined(separator: ", "))", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary) }
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(String(localized: "Source link", bundle: L10n.bundle)).font(.system(size: 12, weight: .semibold))
-                        if let url = stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL {
-                            Text(url).textSelection(.enabled).font(.system(size: 12))
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    ClipTypeBadge(kind: item.kind, size: 22)
+                    Text(position.map { String(localized: "Item \($0 + 1) of \(count)", bundle: L10n.bundle) } ?? item.kind.label)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    if !model.state.stacks.isEmpty {
+                        Menu {
+                            ForEach(model.state.stacks) { saved in
+                                Button(saved.name) { model.addItems([item.id], toStack: saved.id) }
+                            }
+                        } label: {
+                            Image(systemName: "plus.rectangle.on.rectangle").font(.system(size: 12))
                         }
-                        Text(String(localized: "For citations. Winnel only uses links you add, and never looks one up.", bundle: L10n.bundle))
-                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Button(stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL == nil ? String(localized: "Add Link…", bundle: L10n.bundle) : String(localized: "Change Link…", bundle: L10n.bundle)) { associate = true }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .tint(.secondary)
+                        .help(String(localized: "Add to stack", bundle: L10n.bundle))
+                        .accessibilityLabel(String(localized: "Add to stack", bundle: L10n.bundle))
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(String(localized: "Order", bundle: L10n.bundle)).font(.system(size: 12, weight: .semibold))
-                        HStack(spacing: 6) {
-                            Button(String(localized: "Move Up", bundle: L10n.bundle)) { moveSelected(by: -1) }.disabled(position == 0)
-                            Button(String(localized: "Move Down", bundle: L10n.bundle)) { moveSelected(by: 1) }.disabled(position.map { $0 + 1 >= count } ?? true)
+                    Button { requestTogglePin(item) } label: {
+                        Image(systemName: item.isPinned ? "pin.fill" : "pin").font(.system(size: 12))
+                    }.buttonStyle(.borderless).accessibilityLabel(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle))
+                    Button { deleteTargetItem = item } label: {
+                        Image(systemName: "trash").font(.system(size: 12))
+                    }.buttonStyle(.borderless).accessibilityLabel(String(localized: "Delete Everywhere…", bundle: L10n.bundle))
+                    Button { inspectorVisible = false } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }.buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel(String(localized: "Close inspector", bundle: L10n.bundle))
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                Divider().opacity(0.6)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            PayloadPreviewView(
+                                item: item,
+                                payload: model.previewPayload,
+                                thumbnailData: model.previewThumbnailData,
+                                thumbnailFinished: model.previewThumbnailFinished,
+                                linkAction: model.previewLinkAction,
+                                onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
+                                onOpenLink: { model.openLinkItem(item.id) }
+                            )
                         }
-                        Text(String(localized: "Option-Command-Up or Down Arrow also moves it.", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .font(.system(size: 13))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(WinnelStyle.cardSurface(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WinnelStyle.cardBorder(for: scheme), lineWidth: 0.75))
+
+                        ItemMetadataView(item: item, keptLabel: keptLabel(item))
+                        let others = model.state.affectedStacks(for: item.id).filter { $0.id != activeStackID }.map(\.name)
+                        if !others.isEmpty {
+                            Text(String(localized: "Also in \(others.joined(separator: ", "))", bundle: L10n.bundle))
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        if let activeStack = stack {
+                            Divider().opacity(0.6)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(String(localized: "Source link", bundle: L10n.bundle)).font(.system(size: 12, weight: .semibold))
+                                if let url = activeStack.memberships.first(where: { $0.itemID == item.id })?.associatedURL {
+                                    Text(url).textSelection(.enabled).font(.system(size: 12))
+                                }
+                                Text(String(localized: "For citations. Winnel only uses links you add, and never looks one up.", bundle: L10n.bundle))
+                                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Button(activeStack.memberships.first(where: { $0.itemID == item.id })?.associatedURL == nil ? String(localized: "Add Link…", bundle: L10n.bundle) : String(localized: "Change Link…", bundle: L10n.bundle)) { associationTarget = AssociationTarget(stackID: activeStack.id, itemID: item.id) }
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(String(localized: "Order", bundle: L10n.bundle)).font(.system(size: 12, weight: .semibold))
+                                HStack(spacing: 6) {
+                                    Button(String(localized: "Move Up", bundle: L10n.bundle)) { moveSelected(by: -1) }.disabled(position == 0)
+                                    Button(String(localized: "Move Down", bundle: L10n.bundle)) { moveSelected(by: 1) }.disabled(position.map { $0 + 1 >= count } ?? true)
+                                }
+                                Text(String(localized: "Drag cards or press Option-Command-Up or Down Arrow.", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                            Divider().opacity(0.6)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Button(String(localized: "Remove from This Stack", bundle: L10n.bundle)) {
+                                    if model.stackRemovalWouldRemove(stackID: activeStack.id, itemID: item.id) { confirmRemoveMember = true }
+                                    else { removeSelectedMember() }
+                                }
+                                Text(String(localized: "Other stack memberships and pins remain.", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                        }
+                    }.padding(16)
+                }
+
+                Divider().opacity(0.6)
+                HStack(spacing: 8) {
+                    Button { model.copyItem(item.id, dismissPalette: false) } label: {
+                        Label(String(localized: "Copy to Clipboard", bundle: L10n.bundle), systemImage: "doc.on.doc")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
                     }
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        Button(String(localized: "Remove from This Stack", bundle: L10n.bundle)) { if let id = stackID, model.stackRemovalWouldRemove(stackID: id, itemID: item.id) { confirmRemoveMember = true } else { removeSelectedMember() } }
-                        Text(String(localized: "Other stack memberships and pins remain.", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary)
-                        Button(String(localized: "Delete Everywhere…", bundle: L10n.bundle), role: .destructive) { confirmDeleteItem = true }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    if model.canCopyPlainText(item) {
+                        Menu {
+                            Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
+                            Divider()
+                            ForEach(TextTransform.allCases, id: \.self) { transform in
+                                Button(transform.label) { model.copyItem(item.id, transform: transform, dismissPalette: false) }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 30, height: 28)
+                                .background(WinnelStyle.inactivePill(for: scheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .tint(.primary)
+                        .help(String(localized: "Copy as plain text or transformed", bundle: L10n.bundle))
+                        .accessibilityLabel(String(localized: "More copy options", bundle: L10n.bundle))
                     }
-                }.padding(18)
+                }
+                .padding(14)
             }
-        } else { EmptyLibraryView(title: String(localized: "Inspect a saved item", bundle: L10n.bundle), description: String(localized: "Select an item to copy it, pin it or associate a URL.", bundle: L10n.bundle), symbol: "doc.text.magnifyingglass") }
+        } else {
+            EmptyLibraryView(
+                title: String(localized: "Inspect an item", bundle: L10n.bundle),
+                description: String(localized: "Select any card to preview it, copy formats, pin it or organize it into stacks.", bundle: L10n.bundle),
+                symbol: "doc.text.magnifyingglass"
+            )
+        }
     }
-    private func removeSelectedMember() { if let id = stackID, let itemID = memberID { model.removeFromStack(id, itemID: itemID) }; memberID = nil }
+
+    private func keptLabel(_ item: ClipboardItem) -> String {
+        if model.state.isSaved(item.id) { return String(localized: "Until you remove it", bundle: L10n.bundle) }
+        if model.state.settings.retention == .ramOnly { return String(localized: "Until Winnel quits", bundle: L10n.bundle) }
+        return String(localized: "Up to \(model.state.settings.retention.label), or until \(model.state.settings.recentLimit) newer copies", bundle: L10n.bundle)
+    }
+
+    private func syncInspectedItem() {
+        model.libraryInspectedItemID = inspectorVisible ? selectedMember?.id : nil
+    }
+    private func requestTogglePin(_ item: ClipboardItem) {
+        if item.isPinned && model.unpinWouldRemove(item.id) { unpinTargetItem = item } else { model.togglePin(item.id) }
+    }
+    private func removeSelectedMember() { if let id = activeStackID, let itemID = memberID { model.removeFromStack(id, itemID: itemID) }; memberID = nil }
     private func selectWholeStack() { let ids = stack?.memberships.map(\.itemID) ?? []; model.selectedIDs = Set(ids); model.selectionOrder = ids }
     private func move(stackID: UUID, itemID: UUID, by offset: Int) {
-        guard let stack, stack.id == stackID else { return }
-        var ids = stack.memberships.map(\.itemID)
-        guard let index = ids.firstIndex(of: itemID), ids.indices.contains(index + offset) else { return }
-        ids.swapAt(index, index + offset)
-        model.reorderStack(stack.id, itemIDs: ids)
+        guard !model.editsLocked else { return }
+        model.moveStackItem(stackID: stackID, itemID: itemID, by: offset)
     }
 }
 

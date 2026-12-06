@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import SwiftUI
 import WinnelStorage
 import WinnelCore
@@ -24,34 +25,60 @@ import WinnelCore
         model.selectedIDs = [item.id]; model.selectionOrder = [item.id]
         let samplePreview = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("A deliberately synthetic clipboard example.\nNo private data is used.".utf8))])
         model.injectFixturePreview(samplePreview, for: item.id)
+        let combinationToken = model.injectFixtureCombination("Synthetic entry 1\nSynthetic entry 2")
+        let synthThumb = syntheticThumbnailImage()
+        for img in model.state.items.filter({ $0.kind == .image }).prefix(12) {
+            model.injectFixtureThumbnail(synthThumb, for: img.id)
+        }
+        let previewModel = AppModel(fixtureMode: true)
+        previewModel.state = model.state
+        previewModel.markLibraryReadyForDiagnostics()
+        previewModel.palettePreviewVisible = true
+        if let colorItem = previewModel.state.recentItems.first(where: { ColorLiteral(hexLiteral: $0.textPreview) != nil }) {
+            previewModel.selectedIDs = [colorItem.id]; previewModel.selectionOrder = [colorItem.id]
+            previewModel.injectFixturePreview(ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(colorItem.textPreview.utf8))]), for: colorItem.id)
+        }
+        for img in previewModel.state.items.filter({ $0.kind == .image }).prefix(12) {
+            previewModel.injectFixtureThumbnail(synthThumb, for: img.id)
+        }
         let libraryModel = AppModel(fixtureMode: true)
         libraryModel.state = model.state
+        libraryModel.markLibraryReadyForDiagnostics()
+        for img in libraryModel.state.items.filter({ $0.kind == .image }).prefix(20) {
+            libraryModel.injectFixtureThumbnail(synthThumb, for: img.id)
+        }
         let stack = libraryModel.state.stacks[0]
         let member = libraryModel.state.items.first { $0.id == stack.memberships[3].itemID }!
         libraryModel.selectedIDs = [member.id]; libraryModel.selectionOrder = [member.id]
         libraryModel.injectFixturePreview(ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(member.textPreview.utf8))]), for: member.id)
         let queueModel = AppModel(fixtureMode: true)
         queueModel.state = model.state
+        queueModel.markLibraryReadyForDiagnostics()
         queueModel.selectedIDs = [item.id]; queueModel.selectionOrder = [item.id]
         queueModel.injectFixturePreview(samplePreview, for: item.id)
         queueModel.queue = .init(entries: [.init(item: item, payload: samplePreview)], now: Date())
         queueModel.activeNextShortcut = ShortcutSpec.next.displayName
         let filteredModel = AppModel(fixtureMode: true)
         filteredModel.state = model.state
+        filteredModel.markLibraryReadyForDiagnostics()
         filteredModel.kindFilter = .richText
         let unsupportedModel = AppModel(fixtureMode: true)
         unsupportedModel.state = model.state
+        unsupportedModel.markLibraryReadyForDiagnostics()
         let imageItem = unsupportedModel.state.items.first { $0.kind == .image }!
         unsupportedModel.selectedIDs = [imageItem.id]; unsupportedModel.selectionOrder = [imageItem.id]
         let emptyLibraryModel = AppModel(fixtureMode: true)
         emptyLibraryModel.state = model.state; emptyLibraryModel.state.stacks = []
+        emptyLibraryModel.markLibraryReadyForDiagnostics()
         // A typed query selects its first match once results publish, as in the palette.
         let searchModel = AppModel(fixtureMode: true)
         searchModel.state = model.state
+        searchModel.markLibraryReadyForDiagnostics()
         searchModel.searchQuery = "entry 1"
         if let first = searchModel.selectedItems.first { searchModel.injectFixturePreview(ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(first.textPreview.utf8))]), for: first.id) }
         let libraryQueueModel = AppModel(fixtureMode: true)
         libraryQueueModel.state = model.state
+        libraryQueueModel.markLibraryReadyForDiagnostics()
         let queued = stack.memberships.prefix(5).compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
         libraryQueueModel.queue = .init(entries: queued.map { .init(item: $0, payload: ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data($0.textPreview.utf8))])) }, now: Date())
         libraryQueueModel.queue?.recordDispatch(success: true, now: Date())
@@ -60,23 +87,30 @@ import WinnelCore
         let fullModel = AppModel(fixtureMode: true)
         fullModel.state = model.state
         fullModel.simulateFailure(VaultError.storageLimit)
+        let unreadableModel = AppModel(fixtureMode: true)
+        unreadableModel.state = model.state
+        unreadableModel.simulateFailure(KeychainVaultError(operation: "read", status: errSecInteractionNotAllowed))
         var captures: [String] = []
         let previousAppearance = NSApp.appearance
         defer { NSApp.appearance = previousAppearance }
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance)
+            libraryModel.selectedIDs = [member.id]; libraryModel.selectionOrder = [member.id]
+            libraryModel.injectFixturePreview(ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(member.textPreview.utf8))]), for: member.id)
             let views: [(String, NSSize, AnyView)] = [
-                ("palette", .init(width: 760, height: 660), AnyView(PaletteView(model: model))),
-                ("library", .init(width: 1000, height: 720), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id, initialMemberID: member.id))),
-                ("library-cards", .init(width: 1000, height: 720), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id))),
+                ("palette", .init(width: 780, height: 540), AnyView(PaletteView(model: model, initialPresentation: .cards))),
+                ("palette-preview", .init(width: 820, height: 540), AnyView(PaletteView(model: previewModel, initialPresentation: .cards))),
+                ("palette-list", .init(width: 780, height: 540), AnyView(PaletteView(model: model, initialPresentation: .list))),
+                ("library", .init(width: 1080, height: 700), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id, initialMemberID: member.id))),
+                ("library-cards", .init(width: 1080, height: 700), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id))),
                 ("library-list", .init(width: 900, height: 500), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id, initialMemberID: member.id, initialPresentation: .list))),
                 ("library-empty", .init(width: 900, height: 500), AnyView(LibraryView(model: emptyLibraryModel))),
                 ("export", .init(width: 540, height: 760), AnyView(ExportOptionsSheet(model: model))),
-                ("combination", .init(width: 560, height: 480), AnyView(CombinationSheet(model: model))),
-                ("queue", .init(width: 760, height: 660), AnyView(PaletteView(model: queueModel))),
-                ("settings", .init(width: 780, height: 1100), AnyView(SettingsView(model: model))),
+                ("combination", .init(width: 560, height: 480), AnyView(CombinationSheet(model: model, initialToken: combinationToken))),
+                ("queue", .init(width: 780, height: 600), AnyView(PaletteView(model: queueModel, initialPresentation: .cards))),
+                ("settings", .init(width: 620, height: 560), AnyView(SettingsView(model: model))),
                 ("onboarding", .init(width: 580, height: 680), AnyView(OnboardingView(model: model))),
-                ("recovery", .init(width: 720, height: 600), AnyView(RecoveryView(model: model)))
+                ("recovery", .init(width: 600, height: 340), AnyView(RecoveryView(model: unreadableModel)))
             ]
             for (viewName, size, view) in views {
                 let filename = "\(viewName)-\(name).png"
@@ -178,13 +212,34 @@ import WinnelCore
         try png.write(to: destination, options: .atomic)
     }
     private static func p95(_ values: [Double]) -> Double { values.sorted()[Int(ceil(Double(values.count) * 0.95)) - 1] }
+    private static func syntheticThumbnailImage() -> NSImage {
+        let size = NSSize(width: 240, height: 160)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let gradient = NSGradient(colors: [
+            NSColor(srgbRed: 0.12, green: 0.45, blue: 0.88, alpha: 1),
+            NSColor(srgbRed: 0.25, green: 0.68, blue: 0.92, alpha: 1),
+            NSColor(srgbRed: 0.14, green: 0.22, blue: 0.42, alpha: 1)
+        ])
+        gradient?.draw(in: NSRect(origin: .zero, size: size), angle: -35)
+        NSColor.white.withAlphaComponent(0.18).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 130, y: 55, width: 85, height: 85)).fill()
+        image.unlockFocus()
+        return image
+    }
     private static func syntheticState() -> LibraryState {
         let now = Date()
         var settings = Settings(); settings.captureEnabled = false; settings.onboardingComplete = false
+        let sampleColors = ["#0080FF", "#C19AFA", "#B7DE72", "#FF8F4A", "#DB4678"]
         var items: [ClipboardItem] = []
         for index in 0..<1200 {
             let kind: ClipKind = index % 12 == 0 ? .image : index % 12 == 1 ? .files : index % 12 == 2 ? .url : .text
-            let text = kind == .url ? "https://example.invalid/synthetic/\(index)" : kind == .files ? "Reference: synthetic-\(index).txt" : kind == .image ? "PNG image · 1600 × \(900 + index)" : "Synthetic entry \(index): A small example excerpt for local search and saved stacks."
+            let text: String
+            if kind == .url { text = "https://example.invalid/synthetic/\(index)" }
+            else if kind == .files { text = "synthetic-\(index).txt" }
+            else if kind == .image { text = "PNG image · 1600 × \(900 + index)" }
+            else if index % 12 == 4 { text = sampleColors[(index / 12) % sampleColors.count] }
+            else { text = "Synthetic entry \(index): A small example excerpt for local search and saved stacks." }
             items.append(.init(copiedAt: now.addingTimeInterval(-Double(index) * 10), source: .init(bundleIdentifier: "org.madeordinary.winnel.fixture", name: "Winnel Synthetic Fixture", confidence: .inferred), kind: kind, textPreview: text, payloadByteCount: 256, fingerprint: "synthetic-\(index)", isRecent: index < 200))
         }
         let stacks = stride(from: 200, to: 1200, by: 50).map { start in SavedStack(name: "Synthetic collection \((start - 200) / 50 + 1)", memberships: items[start..<start + 50].map { .init(itemID: $0.id) }) }
