@@ -10,10 +10,10 @@ import WinnelCore
 import WinnelPlatform
 
 final class AppModelTests: XCTestCase, @unchecked Sendable {
-    @MainActor private func settle(_ condition: () -> Bool) async throws {
+    @MainActor private func settle(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(5)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(condition())
+        XCTAssertTrue(condition(), file: file, line: line)
     }
     @MainActor func testFixtureStartupDoesNotEnableCaptureOrReadContent() async throws {
         let model = AppModel(fixtureMode: true)
@@ -146,11 +146,24 @@ final class AppModelTests: XCTestCase, @unchecked Sendable {
         }
     }
     @MainActor func testShortcutDisplayUsesConfiguredModifiersAndKey() {
-        XCTAssertEqual(ShortcutSpec.palette.displayName, "Shift–Command–Space")
+        let defaults = Settings()
+        XCTAssertEqual(defaults.paletteShortcutKeyCode, 9)
+        XCTAssertEqual(defaults.paletteShortcutModifiers, 2304)
+        XCTAssertEqual(defaults.nextShortcutKeyCode, 45)
+        XCTAssertEqual(defaults.nextShortcutModifiers, 2304)
+        XCTAssertEqual(ShortcutSpec.palette, ShortcutSpec(keyCode: 9, modifiers: 2304))
+        XCTAssertEqual(ShortcutSpec.next, ShortcutSpec(keyCode: 45, modifiers: 2304))
+        XCTAssertEqual(ShortcutSpec.palette.displayName, "Option–Command–" + ShortcutSpec.keyLabel(9, modifiers: ShortcutSpec.palette.modifiers))
+        XCTAssertEqual(ShortcutSpec.palette.symbolDisplayName, "⌥⌘" + ShortcutSpec.keyLabel(9, modifiers: ShortcutSpec.palette.modifiers))
+        XCTAssertEqual(ShortcutSpec.palette.keycapTokens, ["⌥", "⌘", ShortcutSpec.keyLabel(9, modifiers: ShortcutSpec.palette.modifiers)])
         XCTAssertEqual(ShortcutSpec(keyCode: 49, modifiers: UInt32(controlKey | optionKey)).displayName, "Control–Option–Space")
+        XCTAssertEqual(ShortcutSpec(keyCode: 49, modifiers: UInt32(controlKey | optionKey)).symbolDisplayName, "⌃⌥Space")
         // The letter follows the current keyboard layout; only the modifier order is fixed.
-        XCTAssertEqual(ShortcutSpec(keyCode: 45, modifiers: UInt32(cmdKey | optionKey)).displayName, "Option–Command–" + ShortcutSpec.keyLabel(45))
+        XCTAssertEqual(ShortcutSpec.next.displayName, "Option–Command–" + ShortcutSpec.keyLabel(45, modifiers: ShortcutSpec.next.modifiers))
+        XCTAssertEqual(ShortcutSpec.next.symbolDisplayName, "⌥⌘" + ShortcutSpec.keyLabel(45, modifiers: ShortcutSpec.next.modifiers))
         XCTAssertEqual(ShortcutSpec(keyCode: 99, modifiers: UInt32(cmdKey)).displayName, "Command–F3")
+        XCTAssertNil(ShortcutSpec(keyCode: 99, modifiers: UInt32(cmdKey)).menuKeyEquivalent)
+        XCTAssertEqual(ShortcutSpec(keyCode: 49, modifiers: UInt32(controlKey | cmdKey)).menuKeyEquivalent?.key, " ")
     }
 }
 
@@ -1074,6 +1087,562 @@ extension AppModelTests {
         let saved = try await repo.load(now: Date())
         XCTAssertEqual(saved.state.settings.paletteShortcutKeyCode, custom.keyCode)
         XCTAssertEqual(saved.state.settings.paletteShortcutModifiers, custom.modifiers)
+        await model.shutdown()
+    }
+    @MainActor func testNextOnlyShortcutEditPreservesSavedLegacyOpenAndGatesLockedEdits() async throws {
+        let (model, repo, _) = try await controlledModel()
+        // Seed legacy ⇧⌘Space Open in repository settings.
+        _ = try await repo.mutate {
+            $0.settings.paletteShortcutKeyCode = ShortcutSpec.legacyPalette.keyCode
+            $0.settings.paletteShortcutModifiers = ShortcutSpec.legacyPalette.modifiers
+            $0.settings.nextShortcutKeyCode = 45
+            $0.settings.nextShortcutModifiers = UInt32(cmdKey | shiftKey)
+        }
+        model.state = try await repo.load(now: Date()).state
+        let newNext = ShortcutSpec(keyCode: 37, modifiers: UInt32(controlKey | cmdKey))
+        model.onApplyNextShortcut = { $0 == newNext }
+        XCTAssertTrue(model.applyNextShortcut(newNext))
+        await model.waitForSettingsWrite()
+        let saved = try await repo.load(now: Date())
+        XCTAssertEqual(saved.state.settings.paletteShortcutKeyCode, ShortcutSpec.legacyPalette.keyCode)
+        XCTAssertEqual(saved.state.settings.paletteShortcutModifiers, ShortcutSpec.legacyPalette.modifiers)
+        XCTAssertEqual(saved.state.settings.nextShortcutKeyCode, newNext.keyCode)
+        XCTAssertEqual(saved.state.settings.nextShortcutModifiers, newNext.modifiers)
+
+        // Recoverable storage failures (e.g. storage limit) keep editsLocked false for freeing space,
+        // while shortcutEditsAllowed disables shortcut controls to match applyOpenShortcut's rejection.
+        var called = false
+        model.onApplyOpenShortcut = { _ in called = true; return true }
+        model.simulateFailure(VaultError.storageLimit)
+        XCTAssertFalse(model.editsLocked)
+        XCTAssertFalse(model.shortcutEditsAllowed)
+        XCTAssertFalse(model.applyOpenShortcut(.controlCommandV))
+        XCTAssertFalse(called)
+
+        // When storage is unreadable (editsLocked), shortcut callbacks are also never invoked.
+        model.simulateFailure(VaultError.keyUnavailable)
+        XCTAssertTrue(model.editsLocked)
+        XCTAssertFalse(model.shortcutEditsAllowed)
+        XCTAssertFalse(model.applyOpenShortcut(.controlCommandV))
+        XCTAssertFalse(called)
+        await model.shutdown()
+    }
+    @MainActor func testShortcutModifierChangeMergesKeyCodeAndModifiersAtomically() async throws {
+        // Direct regression for scalar-by-scalar merge corruption:
+        // Repository still holds (9, ⌃⌘); optimistic baseline held (40, ⌃⌘) from an earlier unsaved edit;
+        // requested changes only modifiers to (40, ⌥⌘). Atomic merge must write BOTH 40 and ⌥⌘.
+        var current = Settings()
+        current.paletteShortcutKeyCode = 9
+        current.paletteShortcutModifiers = UInt32(controlKey | cmdKey)
+        var baseline = current
+        baseline.paletteShortcutKeyCode = 40
+        baseline.paletteShortcutModifiers = UInt32(controlKey | cmdKey)
+        var requested = baseline
+        requested.paletteShortcutModifiers = UInt32(optionKey | cmdKey)
+        let merged = AppModel.mergeSettings(requested: requested, baseline: baseline, current: current)
+        XCTAssertEqual(merged.paletteShortcutKeyCode, 40)
+        XCTAssertEqual(merged.paletteShortcutModifiers, UInt32(optionKey | cmdKey))
+
+        // End-to-end queued writes also preserve the full latest shortcut pair.
+        let gate = OperationBarrier()
+        let (model, repo, _) = try await controlledModel(mutationGate: gate)
+        model.onApplyOpenShortcut = { _ in true }
+        await gate.arm()
+        let first = ShortcutSpec(keyCode: 40, modifiers: UInt32(controlKey | cmdKey))
+        let second = ShortcutSpec(keyCode: 40, modifiers: UInt32(optionKey | cmdKey))
+        XCTAssertTrue(model.applyOpenShortcut(first))
+        await gate.waitUntilEntered()
+        XCTAssertTrue(model.applyOpenShortcut(second))
+        await gate.release()
+        await model.waitForSettingsWrite()
+        let saved = try await repo.load(now: Date())
+        XCTAssertEqual(saved.state.settings.paletteShortcutKeyCode, second.keyCode)
+        XCTAssertEqual(saved.state.settings.paletteShortcutModifiers, second.modifiers)
+        await model.shutdown()
+    }
+    @MainActor func testFailedShortcutPersistenceRevokesProvisionalRegistryAndReconcilesOnRetry() async throws {
+        @MainActor final class RegistryProbeBackend: HotKeyBackend {
+            var registered: [UInt32: ShortcutSpec] = [:]
+            var systemSnapshot: SystemHotKeySnapshot = .available([])
+            func register(_ shortcut: ShortcutSpec, id: UInt32) -> HotKeyRegistrationResult {
+                guard !registered.values.contains(shortcut) else { return .alreadyRegistered }
+                registered[id] = shortcut
+                return .registered
+            }
+            func unregister(id: UInt32) { registered.removeValue(forKey: id) }
+            func systemHotKeys() -> SystemHotKeySnapshot { systemSnapshot }
+        }
+        actor ToggleKeys: VaultKeyProvider {
+            private let bytes = Data(repeating: 0x42, count: 32)
+            private var available = true
+            func key(createIfMissing: Bool) -> Data? { available ? bytes : nil }
+            func setAvailable(_ value: Bool) { available = value }
+        }
+        final class CommitFaultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stage: VaultCommitStage?
+            func set(_ next: VaultCommitStage?) { lock.lock(); stage = next; lock.unlock() }
+            func check(_ current: VaultCommitStage) throws {
+                lock.lock(); let target = stage; lock.unlock()
+                if target == current { throw VaultError.ioFailure }
+            }
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-shortcut-fail-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let keys = ToggleKeys()
+        let faults = CommitFaultBox()
+        let repo = try LibraryRepository(directory: url, provider: keys, vaultFailureInjector: { try faults.check($0) })
+        let committed = ShortcutSpec(keyCode: 40, modifiers: UInt32(controlKey | cmdKey))
+        let initial = try await repo.load(now: Date())
+        let model = AppModel(fixtureMode: true, repository: repo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.shortcut-fail." + UUID().uuidString)))
+        model.state = initial.state
+        let backend = RegistryProbeBackend()
+        let registry = ShortcutRegistry(backend: backend)
+        model.onApplyOpenShortcut = { spec in registry.configureOpen(spec, savedNext: model.savedNextShortcut) }
+        model.onSettingsChanged = { settings in
+            guard model.libraryReady else { return }
+            let open = ShortcutSpec(keyCode: settings.paletteShortcutKeyCode, modifiers: settings.paletteShortcutModifiers)
+            let next = ShortcutSpec(keyCode: settings.nextShortcutKeyCode, modifiers: settings.nextShortcutModifiers)
+            _ = registry.restore(palette: open, next: next)
+        }
+        model.onSettingsRollback = { settings in
+            guard model.libraryReady else {
+                registry.unregister()
+                return
+            }
+            let open = ShortcutSpec(keyCode: settings.paletteShortcutKeyCode, modifiers: settings.paletteShortcutModifiers)
+            let next = ShortcutSpec(keyCode: settings.nextShortcutKeyCode, modifiers: settings.nextShortcutModifiers)
+            _ = registry.restore(palette: open, next: next, revokeProvisionalOnFailure: true)
+        }
+
+        // Persist committed Open through AppModel so lastCommittedSettings matches disk.
+        XCTAssertTrue(model.applyOpenShortcut(committed))
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(registry.activePalette, committed)
+
+        // Now macOS claims committed Open, leaving Open unregistered before the user tries a replacement.
+        backend.systemSnapshot = .available([committed])
+        XCTAssertFalse(registry.restore(palette: committed, next: .next))
+        XCTAssertNil(registry.activePalette)
+
+        // Withhold key so saving a working replacement fails; rollback must revoke the provisional binding.
+        await keys.setAvailable(false)
+        XCTAssertTrue(model.applyOpenShortcut(.controlCommandV))
+        XCTAssertEqual(registry.activePalette, .controlCommandV)
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(model.recoveryKind, .unreadable)
+        XCTAssertTrue(model.editsLocked)
+        XCTAssertEqual(model.settings.paletteShortcutKeyCode, committed.keyCode)
+        XCTAssertNil(registry.activePalette, "Provisional unsaved binding must not survive a failed save")
+        XCTAssertTrue(backend.registered.isEmpty)
+
+        // Release macOS conflict and key, then retry: committed binding restores cleanly.
+        backend.systemSnapshot = .available([])
+        await keys.setAvailable(true)
+        model.retryStorage()
+        try await settle { model.recoveryMessage == nil && registry.activePalette == committed }
+        XCTAssertFalse(model.editsLocked)
+        XCTAssertEqual(registry.activePalette, committed)
+
+        // Losing the key while running (with committed Open still free and an active search) must mark
+        // libraryReady false BEFORE rollback so Open is unregistered; a clean retry must restore both
+        // Open and the retained search results without requiring the query to change.
+        let searchablePayload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("alpha searchable clip".utf8))])
+        let ingested = try await repo.ingest(searchablePayload, source: .init(), now: Date(), sessionIDs: [])
+        model.state = ingested.state
+        model.searchQuery = "alpha"
+        try await settle { model.visibleItems.count == 1 }
+
+        await keys.setAvailable(false)
+        model.createStack(name: "Triggers key loss")
+        try await settle { model.recoveryKind == .unreadable }
+        XCTAssertFalse(model.libraryReady)
+        XCTAssertNil(registry.activePalette, "Open shortcut must be unregistered when a running library becomes unreadable")
+        XCTAssertTrue(backend.registered.isEmpty)
+        XCTAssertTrue(model.visibleItems.isEmpty)
+
+        await keys.setAvailable(true)
+        model.retryStorage()
+        try await settle { model.recoveryMessage == nil && registry.activePalette == committed && model.visibleItems.count == 1 }
+        XCTAssertTrue(model.libraryReady)
+        XCTAssertEqual(registry.activePalette, committed)
+
+        // Retry after runtime key loss when load() succeeds with a cleanup warning: library must still
+        // unlock (libraryReady = true, editsLocked = false), restore Open, and keep retained search results.
+        faults.set(.beforeGarbageCollection)
+        model.createStack(name: "Leaves cleanup pending")
+        try await settle { model.recoveryKind == .cleanupFailed }
+        await keys.setAvailable(false)
+        model.createStack(name: "Triggers second key loss")
+        try await settle { model.recoveryKind == .unreadable }
+        XCTAssertFalse(model.libraryReady)
+        XCTAssertNil(registry.activePalette)
+
+        await keys.setAvailable(true)
+        model.retryStorage()
+        try await settle { model.recoveryKind == .cleanupFailed && model.libraryReady && registry.activePalette == committed && model.visibleItems.count == 1 }
+        XCTAssertFalse(model.editsLocked, "Readable cleanup-warning retry must not leave the library locked")
+        XCTAssertEqual(registry.activePalette, committed)
+        faults.set(nil)
+        model.retryStorage()
+        try await settle { model.recoveryMessage == nil && model.visibleItems.count == 1 }
+
+        registry.shutdown()
+        await model.shutdown()
+    }
+    @MainActor func testOnboardingFinishPreservesCaptureDisabledAfterSettingsRoundTrip() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, _) = try await controlledModel(mutationGate: gate)
+        _ = try await repo.mutate { $0.settings.onboardingComplete = false; $0.settings.captureEnabled = false }
+        model.state = try await repo.load(now: Date()).state
+        // User turns capture on in Step 2.
+        model.enableCapture()
+        try await settle { model.state.settings.captureEnabled }
+
+        // User turns capture off in Settings, and clicks Get Started while disableCapture's write is still in flight.
+        await gate.arm()
+        model.disableCapture()
+        await gate.waitUntilEntered()
+        XCTAssertTrue(model.state.settings.captureEnabled, "Precondition: disable write has not finished yet")
+        model.finishOnboarding(capture: nil, directPaste: false, launchAtLogin: false, updates: false)
+        await gate.release()
+
+        try await settle { model.state.settings.onboardingComplete }
+        XCTAssertFalse(model.state.settings.captureEnabled)
+        XCTAssertEqual(model.captureState, .disabled)
+        let saved = try await repo.load(now: Date())
+        XCTAssertFalse(saved.state.settings.captureEnabled)
+        await model.shutdown()
+    }
+    @MainActor func testDuplicateMergedShortcutPairIsRejectedInsideRepositoryTransactionAndRolledBack() async throws {
+        // Simulate a failed Open change leaving repository at default ⌥⌘V while optimistic state moved Open to ⌃⌘V,
+        // followed by assigning Next = ⌥⌘V: repository transaction must reject persisting duplicate (⌥⌘V, ⌥⌘V)
+        // as shortcut validation without canceling an active queue, pausing capture, or entering storage recovery.
+        let (model, repo, item) = try await controlledModel()
+        _ = try await repo.mutate { $0.settings.captureEnabled = true; $0.settings.capturePaused = false }
+        model.state = try await repo.load(now: Date()).state
+        model.enableCapture()
+        try await settle { model.captureState == .active }
+        let payload = try await repo.payload(item.id)
+        model.queue = .init(entries: [.init(item: item, payload: payload)], now: Date())
+        var rolledBack: Settings?
+        model.onSettingsRollback = { rolledBack = $0 }
+        model.onApplyNextShortcut = { _ in true }
+
+        // Force optimistic state's Open to ⌃⌘V without writing to repository (mimicking a failed Open write).
+        model.state.settings.paletteShortcutKeyCode = ShortcutSpec.controlCommandV.keyCode
+        model.state.settings.paletteShortcutModifiers = ShortcutSpec.controlCommandV.modifiers
+
+        // Assigning Next = ⌥⌘V passes UI comparison against optimistic Open (⌃⌘V),
+        // but merges against repository's committed Open (⌥⌘V) and must be rejected inside the transaction.
+        XCTAssertTrue(model.applyNextShortcut(.palette))
+        await model.waitForSettingsWrite()
+
+        XCTAssertNotNil(rolledBack)
+        XCTAssertNil(model.recoveryMessage)
+        XCTAssertNil(model.recoveryKind)
+        XCTAssertNotNil(model.queue, "Shortcut validation conflict must not cancel an active queue")
+        XCTAssertEqual(model.captureState, .active, "Shortcut validation conflict must not pause active capture")
+        XCTAssertNotNil(model.shortcutValidationMessage)
+        XCTAssertEqual(model.status, model.shortcutValidationMessage)
+        let persistedAfterConflict = try await repo.load(now: Date()).state.settings
+        XCTAssertEqual(persistedAfterConflict.paletteShortcutKeyCode, ShortcutSpec.palette.keyCode)
+        XCTAssertEqual(persistedAfterConflict.paletteShortcutModifiers, ShortcutSpec.palette.modifiers)
+        XCTAssertEqual(persistedAfterConflict.nextShortcutKeyCode, ShortcutSpec.next.keyCode)
+        XCTAssertEqual(persistedAfterConflict.nextShortcutModifiers, ShortcutSpec.next.modifiers)
+        // A subsequent valid shortcut edit clears both the validation message and matching footer status.
+        let validNext = ShortcutSpec(keyCode: 40, modifiers: UInt32(controlKey | cmdKey))
+        XCTAssertTrue(model.applyNextShortcut(validNext))
+        await model.waitForSettingsWrite()
+        XCTAssertNil(model.shortcutValidationMessage)
+        XCTAssertTrue(model.status.isEmpty)
+        let persisted = try await repo.load(now: Date()).state.settings
+        XCTAssertEqual(persisted.paletteShortcutKeyCode, ShortcutSpec.palette.keyCode)
+        XCTAssertEqual(persisted.paletteShortcutModifiers, ShortcutSpec.palette.modifiers)
+        XCTAssertEqual(persisted.nextShortcutKeyCode, validNext.keyCode)
+        XCTAssertEqual(persisted.nextShortcutModifiers, validNext.modifiers)
+        await model.shutdown()
+    }
+    @MainActor func testShortcutOnlySaveKeepsCaptureActiveAndCapturesCopiesMadeDuringWrite() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, _) = try await controlledModel(mutationGate: gate)
+        _ = try await repo.mutate { $0.settings.captureEnabled = true; $0.settings.capturePaused = false }
+        model.state = try await repo.load(now: Date()).state
+        model.enableCapture()
+        try await settle { model.captureState == .active }
+        model.onApplyOpenShortcut = { _ in true }
+        let board = model.pasteboardService.pasteboard
+        model.monitor.poll()
+
+        // Hold a shortcut-only write in repository.mutate and make a clipboard copy before it finishes.
+        await gate.arm()
+        XCTAssertTrue(model.applyOpenShortcut(.controlCommandV))
+        await gate.waitUntilEntered()
+        XCTAssertEqual(model.captureState, .active, "Shortcut-only save must not pause capture")
+        board.clearContents()
+        board.setString("copied during shortcut save", forType: .string)
+        model.monitor.poll()
+        await gate.release()
+        await model.waitForSettingsWrite()
+        model.monitor.poll()
+        await model.waitForCapture()
+        try await settle { model.state.items.contains(where: { $0.textPreview == "copied during shortcut save" }) }
+
+        // If a non-shortcut settings edit paused capture and a shortcut-only edit supersedes it, capture still resumes.
+        await gate.arm()
+        model.updateSettings { $0.openPaletteAtPointer = true }
+        await gate.waitUntilEntered()
+        XCTAssertEqual(model.captureState, .paused)
+        XCTAssertTrue(model.applyOpenShortcut(.palette))
+        await gate.release()
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(model.captureState, .active)
+
+        await model.shutdown()
+    }
+    @MainActor func testEraseLibraryDoesNotEnableUpdateChecksBeforeConsentCommits() async throws {
+        let gate = OperationBarrier()
+        let (model, _, _) = try await controlledModel(mutationGate: gate)
+        var updatePrefs: [Bool] = []
+        model.onUpdatePreference = { updatePrefs.append($0) }
+
+        await gate.arm()
+        model.deleteAllData()
+        await gate.waitUntilEntered()
+        // Optimistically toggle update checks while Erase Library's final write is still in flight.
+        model.updateSettings { $0.updateChecksEnabled = true }
+        await gate.release()
+        try await settle { updatePrefs.count >= 2 }
+        await model.waitForSettingsWrite()
+
+        XCTAssertEqual(updatePrefs.first, false, "Erase Library must report committed consent (false), never an uncommitted pending toggle")
+        XCTAssertEqual(updatePrefs.last, true)
+        await model.shutdown()
+    }
+    @MainActor func testReselectingOpenAndLegacyNextReclaimAttemptRegistrationOnlyOnce() async throws {
+        @MainActor final class CountingHotKeyBackend: HotKeyBackend {
+            var registered: [UInt32: ShortcutSpec] = [:]
+            var reject: Set<ShortcutSpec> = []
+            var snapshot: SystemHotKeySnapshot = .available([])
+            var attempts: [ShortcutSpec] = []
+            func register(_ shortcut: ShortcutSpec, id: UInt32) -> HotKeyRegistrationResult {
+                attempts.append(shortcut)
+                guard !reject.contains(shortcut), !registered.values.contains(shortcut) else { return .alreadyRegistered }
+                registered[id] = shortcut
+                return .registered
+            }
+            func unregister(id: UInt32) { registered.removeValue(forKey: id) }
+            func systemHotKeys() -> SystemHotKeySnapshot { snapshot }
+        }
+        let gate = OperationBarrier()
+        let (model, repo, _) = try await controlledModel(mutationGate: gate)
+        let backend = CountingHotKeyBackend()
+        let registry = ShortcutRegistry(backend: backend)
+        var refreshCount = 0
+        var reconcileCount = 0
+        var lastRevokeFlag: Bool?
+        let reconcile: (Bool) -> Void = { revoke in
+            reconcileCount += 1
+            lastRevokeFlag = revoke
+            _ = registry.restore(palette: model.savedPaletteShortcut, next: model.savedNextShortcut, nextEnabled: false, revokeProvisionalOnFailure: revoke)
+        }
+        model.onRefreshSystemHotKeys = { refreshCount += 1; reconcile(false) }
+        model.onApplyOpenShortcut = { spec in registry.configureOpen(spec, savedNext: model.savedNextShortcut) }
+        model.onApplyNextShortcut = { spec in registry.configureNext(spec, savedOpen: model.savedPaletteShortcut) }
+        model.onSettingsChanged = { _ in
+            AppDelegate.handleSettingsChange(model: model, reconcileShortcuts: reconcile, refreshHUD: {})
+        }
+
+        // Case 1: macOS releases ⌥⌘V while Carbon still rejects it; Open action attempts registration once without extra refresh.
+        // Recording a Carbon registration error in model.status must also be cleared by a subsequent successful shortcut edit.
+        model.onApplyOpenShortcut = { spec in
+            let applied = registry.configureOpen(spec, savedNext: model.savedNextShortcut)
+            if registry.nextIssue == nil { model.clearShortcutStatusIfMatching(action: .next) }
+            if let error = registry.error { model.recordShortcutStatus(error, action: registry.errorAction) }
+            return applied
+        }
+        backend.snapshot = .available([.palette])
+        XCTAssertFalse(registry.restore(palette: .palette, next: .next))
+        XCTAssertEqual(registry.paletteIssue, .usedBySystem)
+        backend.snapshot = .available([])
+        backend.reject = [.palette]
+        let beforeOpen = backend.attempts.count
+        XCTAssertFalse(model.applyOpenShortcut(.palette))
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(refreshCount, 0)
+        XCTAssertEqual(backend.attempts.count, beforeOpen + 1)
+        XCTAssertFalse(model.status.isEmpty)
+        XCTAssertTrue(model.applyOpenShortcut(.controlCommandV))
+        await model.waitForSettingsWrite()
+        XCTAssertTrue(model.status.isEmpty, "Successful shortcut edit must clear a matching prior registration error in model.status")
+        // Queue Next failure during active legacy Open fallback tags errorAction == .next so queue cancel clears it.
+        backend.snapshot = .available([.legacyPalette])
+        backend.reject = [.next]
+        XCTAssertFalse(registry.restore(palette: .legacyPalette, next: .next, nextEnabled: true))
+        XCTAssertEqual(registry.paletteIssue, .fallbackActive(saved: .legacyPalette, active: .palette))
+        XCTAssertEqual(registry.errorAction, .next)
+        if let error = registry.error { model.recordShortcutStatus(error, action: registry.errorAction) }
+        XCTAssertFalse(model.status.isEmpty)
+        XCTAssertTrue(registry.setNextEnabled(false))
+        model.clearShortcutStatusIfMatching(action: .next)
+        XCTAssertTrue(model.status.isEmpty)
+        // An Open edit that reclaims a previously macOS-claimed Next clears the matching Next status.
+        backend.reject = []
+        backend.snapshot = .available([.next])
+        XCTAssertFalse(registry.restore(palette: .controlCommandV, next: .next, nextEnabled: true))
+        XCTAssertEqual(registry.nextIssue, .usedBySystem)
+        if let error = registry.error { model.recordShortcutStatus(error, action: registry.errorAction) }
+        XCTAssertFalse(model.status.isEmpty)
+        backend.snapshot = .available([])
+        XCTAssertTrue(model.applyOpenShortcut(.palette))
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(registry.activeNext, .next)
+        XCTAssertNil(registry.nextIssue)
+        XCTAssertTrue(model.status.isEmpty)
+        XCTAssertTrue(registry.setNextEnabled(false))
+        model.status = "Capture active."
+        model.clearShortcutStatusIfMatching(action: .next)
+        XCTAssertEqual(model.status, "Capture active.")
+
+        // Case 2: ⌥⌘V active as legacy ⇧⌘Space fallback; macOS releases ⇧⌘Space while another app owns ⇧⌘Space in Carbon.
+        // Recording ⌥⌘V for Next via applyNextShortcut + production handleSettingsChange reconciles once (1 attempt for ⇧⌘Space, 1 probe for ⌥⌘V).
+        _ = try await repo.mutate {
+            $0.settings.paletteShortcutKeyCode = ShortcutSpec.legacyPalette.keyCode
+            $0.settings.paletteShortcutModifiers = ShortcutSpec.legacyPalette.modifiers
+            $0.settings.nextShortcutKeyCode = ShortcutSpec.next.keyCode
+            $0.settings.nextShortcutModifiers = ShortcutSpec.next.modifiers
+        }
+        model.state = try await repo.load(now: Date()).state
+        backend.reject = []
+        backend.snapshot = .available([.legacyPalette])
+        XCTAssertTrue(registry.restore(palette: .legacyPalette, next: .next))
+        XCTAssertEqual(registry.activePalette, .palette)
+        XCTAssertEqual(registry.paletteIssue, .fallbackActive(saved: .legacyPalette, active: .palette))
+
+        backend.snapshot = .available([])
+        backend.reject = [.legacyPalette]
+        backend.attempts.removeAll()
+        reconcileCount = 0
+        XCTAssertTrue(model.applyNextShortcut(.palette))
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(refreshCount, 0)
+        XCTAssertEqual(reconcileCount, 0)
+        XCTAssertEqual(backend.attempts.filter { $0 == .legacyPalette }.count, 1)
+        XCTAssertEqual(backend.attempts.filter { $0 == .palette }.count, 1)
+        XCTAssertNil(registry.activePalette)
+        XCTAssertEqual(registry.paletteIssue, .alreadyRegistered)
+
+        // Subsequent setNextEnabled(false) must not retry ⇧⌘Space while .alreadyRegistered is set.
+        let attemptsAfterNext = backend.attempts.count
+        XCTAssertTrue(registry.setNextEnabled(false))
+        XCTAssertEqual(backend.attempts.count, attemptsAfterNext)
+
+        // Case 3: When macOS claims ⇧⌘Space and saved Next is ⌥⌘V, Open starts unavailable; moving Next to ⌥⌘N
+        // immediately activates the newly eligible ⌥⌘V fallback and survives the committed save callback.
+        backend.reject = []
+        backend.snapshot = .available([.legacyPalette])
+        XCTAssertFalse(registry.restore(palette: .legacyPalette, next: .palette))
+        XCTAssertNil(registry.activePalette)
+        XCTAssertEqual(registry.paletteIssue, .usedBySystem)
+        reconcileCount = 0
+        XCTAssertTrue(model.applyNextShortcut(.next))
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(reconcileCount, 0)
+        XCTAssertEqual(registry.activePalette, .palette)
+        XCTAssertEqual(registry.paletteIssue, .fallbackActive(saved: .legacyPalette, active: .palette))
+
+        // Case 4: An unrelated settings edit superseding a pending shortcut write still triggers ordinary reconciliation.
+        reconcileCount = 0
+        lastRevokeFlag = nil
+        await gate.arm()
+        XCTAssertTrue(model.applyOpenShortcut(.controlCommandV))
+        await gate.waitUntilEntered()
+        model.updateSettings { $0.openPaletteAtPointer = true }
+        await gate.release()
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(reconcileCount, 1, "Unrelated winning settings write must not inherit shortcut-edit restore suppression")
+        XCTAssertEqual(lastRevokeFlag, false)
+
+        // Case 5: A superseded Open edit that fails with a non-unreadable error must not remain live after
+        // a subsequent Next-only write commits with the repository's older Open shortcut.
+        let altNext = ShortcutSpec(keyCode: 40, modifiers: UInt32(controlKey | cmdKey))
+        _ = try await repo.mutate {
+            $0.settings.paletteShortcutKeyCode = ShortcutSpec.palette.keyCode
+            $0.settings.paletteShortcutModifiers = ShortcutSpec.palette.modifiers
+            $0.settings.nextShortcutKeyCode = ShortcutSpec.next.keyCode
+            $0.settings.nextShortcutModifiers = ShortcutSpec.next.modifiers
+        }
+        model.state = try await repo.load(now: Date()).state
+        backend.reject = []
+        backend.snapshot = .available([])
+        XCTAssertTrue(registry.restore(palette: .palette, next: .next))
+        // Seed disk Next = ⌃⌘V while model still holds ⌥⌘N so the superseded Open = ⌃⌘V write fails with duplicatePair (non-unreadable).
+        _ = try await repo.mutate {
+            $0.settings.nextShortcutKeyCode = ShortcutSpec.controlCommandV.keyCode
+            $0.settings.nextShortcutModifiers = ShortcutSpec.controlCommandV.modifiers
+        }
+        reconcileCount = 0
+        lastRevokeFlag = nil
+        await gate.arm()
+        XCTAssertTrue(model.applyOpenShortcut(.controlCommandV))
+        XCTAssertEqual(registry.activePalette, .controlCommandV)
+        await gate.waitUntilEntered()
+        // Reject restoring ⌥⌘V as well, proving provisional ⌃⌘V is revoked even if restoring committed Open fails.
+        backend.reject = [.palette]
+        XCTAssertTrue(model.applyNextShortcut(altNext))
+        await gate.release()
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(reconcileCount, 1, "Committed shortcut mismatch must force reconciliation even for a shortcut-only winning write")
+        XCTAssertEqual(lastRevokeFlag, true, "Provisional unsaved Open binding must be revoked if restoring committed Open fails")
+        XCTAssertEqual(model.savedPaletteShortcut, .palette)
+        XCTAssertEqual(model.savedNextShortcut, altNext)
+        XCTAssertNil(registry.activePalette, "Failed superseded provisional Open must not stay registered")
+        XCTAssertEqual(registry.paletteIssue, .alreadyRegistered)
+
+        // Case 5b: Same superseded failed Open + succeeding Next-only save, but a newer repository revision
+        // reaches apply() first while pendingSettings is still overlaid; clearing pendingSettings must
+        // restore authoritative lastCommittedSettings and still detect the mismatch and revoke provisional Open.
+        let altNext2 = ShortcutSpec(keyCode: 37, modifiers: UInt32(controlKey | cmdKey))
+        _ = try await repo.mutate {
+            $0.settings.paletteShortcutKeyCode = ShortcutSpec.palette.keyCode
+            $0.settings.paletteShortcutModifiers = ShortcutSpec.palette.modifiers
+            $0.settings.nextShortcutKeyCode = ShortcutSpec.next.keyCode
+            $0.settings.nextShortcutModifiers = ShortcutSpec.next.modifiers
+        }
+        model.state = try await repo.load(now: Date()).state
+        backend.reject = []
+        backend.snapshot = .available([])
+        XCTAssertTrue(registry.restore(palette: .palette, next: .next))
+        _ = try await repo.mutate {
+            $0.settings.nextShortcutKeyCode = ShortcutSpec.controlCommandV.keyCode
+            $0.settings.nextShortcutModifiers = ShortcutSpec.controlCommandV.modifiers
+        }
+        reconcileCount = 0
+        lastRevokeFlag = nil
+        var sawOverlayAfterNewerRevision = false
+        model.beforeSettingsApply = {
+            model.beforeSettingsApply = nil
+            model.createStack(name: "Newer revision")
+            try? await self.settle { model.state.stacks.contains(where: { $0.name == "Newer revision" }) }
+            sawOverlayAfterNewerRevision = model.savedPaletteShortcut == .controlCommandV
+        }
+        await gate.arm()
+        XCTAssertTrue(model.applyOpenShortcut(.controlCommandV))
+        XCTAssertEqual(registry.activePalette, .controlCommandV)
+        await gate.waitUntilEntered()
+        backend.reject = [.palette]
+        XCTAssertTrue(model.applyNextShortcut(altNext2))
+        await gate.release()
+        await model.waitForSettingsWrite()
+        XCTAssertTrue(sawOverlayAfterNewerRevision, "Precondition: newer revision applied while optimistic pendingSettings overlay was active")
+        XCTAssertEqual(reconcileCount, 1, "Out-of-order newer revision must not mask a committed shortcut mismatch")
+        XCTAssertEqual(lastRevokeFlag, true, "Provisional unsaved Open binding must be revoked after out-of-order newer revision")
+        XCTAssertEqual(model.savedPaletteShortcut, .palette)
+        XCTAssertEqual(model.savedNextShortcut, altNext2)
+        XCTAssertNil(registry.activePalette)
+        XCTAssertEqual(registry.paletteIssue, .alreadyRegistered)
+
+        registry.shutdown()
         await model.shutdown()
     }
 }

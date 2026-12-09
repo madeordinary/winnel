@@ -148,10 +148,10 @@ public enum ItemAction: String, Codable, Sendable { case copy, paste }
 public struct Settings: Codable, Equatable, Sendable {
     public var onboardingComplete = false
     public var pauseUntil: Date?
-    public var paletteShortcutKeyCode: UInt32 = 49
-    public var paletteShortcutModifiers: UInt32 = 768
+    public var paletteShortcutKeyCode: UInt32 = 9
+    public var paletteShortcutModifiers: UInt32 = 2304
     public var nextShortcutKeyCode: UInt32 = 45
-    public var nextShortcutModifiers: UInt32 = 768
+    public var nextShortcutModifiers: UInt32 = 2304
     public var captureEnabled = false
     // Optional preserves decoding of the initial v1 manifest; absent means not paused.
     public var capturePaused: Bool? = nil

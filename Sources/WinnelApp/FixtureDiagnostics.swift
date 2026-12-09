@@ -15,6 +15,7 @@ import WinnelCore
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let model = AppModel(fixtureMode: true)
         // Inject display labels only; these renders do not establish hotkey registration.
+        model.activePaletteSpec = ShortcutSpec.palette
         model.activePaletteShortcut = ShortcutSpec.palette.displayName
         model.state = syntheticState()
         model.captureState = .disabled
@@ -57,6 +58,7 @@ import WinnelCore
         queueModel.selectedIDs = [item.id]; queueModel.selectionOrder = [item.id]
         queueModel.injectFixturePreview(samplePreview, for: item.id)
         queueModel.queue = .init(entries: [.init(item: item, payload: samplePreview)], now: Date())
+        queueModel.activeNextSpec = ShortcutSpec.next
         queueModel.activeNextShortcut = ShortcutSpec.next.displayName
         let filteredModel = AppModel(fixtureMode: true)
         filteredModel.state = model.state
@@ -82,7 +84,18 @@ import WinnelCore
         let queued = stack.memberships.prefix(5).compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
         libraryQueueModel.queue = .init(entries: queued.map { .init(item: $0, payload: ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data($0.textPreview.utf8))])) }, now: Date())
         libraryQueueModel.queue?.recordDispatch(success: true, now: Date())
+        libraryQueueModel.activeNextSpec = ShortcutSpec.next
         libraryQueueModel.activeNextShortcut = ShortcutSpec.next.displayName
+        // Legacy-fallback conflict state for Shortcuts settings diagnostics.
+        let conflictModel = AppModel(fixtureMode: true)
+        conflictModel.state = model.state
+        conflictModel.state.settings.paletteShortcutKeyCode = ShortcutSpec.legacyPalette.keyCode
+        conflictModel.state.settings.paletteShortcutModifiers = ShortcutSpec.legacyPalette.modifiers
+        conflictModel.activePaletteSpec = ShortcutSpec.palette
+        conflictModel.activePaletteShortcut = ShortcutSpec.palette.displayName
+        conflictModel.paletteShortcutIssue = .fallbackActive(saved: .legacyPalette, active: .palette)
+        conflictModel.systemHotKeys = [.legacyPalette]
+        conflictModel.markLibraryReadyForDiagnostics()
         // A full library keeps its management tools; an unreadable one locks edits.
         let fullModel = AppModel(fixtureMode: true)
         fullModel.state = model.state
@@ -109,7 +122,10 @@ import WinnelCore
                 ("combination", .init(width: 560, height: 480), AnyView(CombinationSheet(model: model, initialToken: combinationToken))),
                 ("queue", .init(width: 780, height: 600), AnyView(PaletteView(model: queueModel, initialPresentation: .cards))),
                 ("settings", .init(width: 620, height: 560), AnyView(SettingsView(model: model))),
+                ("settings-shortcuts", .init(width: 620, height: 560), AnyView(SettingsView(model: model, initialSection: .shortcuts))),
+                ("settings-shortcuts-conflict", .init(width: 620, height: 560), AnyView(SettingsView(model: conflictModel, initialSection: .shortcuts))),
                 ("onboarding", .init(width: 580, height: 680), AnyView(OnboardingView(model: model))),
+                ("onboarding-shortcut", .init(width: 580, height: 680), AnyView(OnboardingView(model: model, initialStep: 2))),
                 ("recovery", .init(width: 600, height: 340), AnyView(RecoveryView(model: unreadableModel)))
             ]
             for (viewName, size, view) in views {

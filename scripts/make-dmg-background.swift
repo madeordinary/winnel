@@ -51,7 +51,7 @@ for scale in [1, 2] {
     surface.setFill(); panel.fill()
     line.setStroke(); panel.lineWidth = 1; panel.stroke()
     draw("Opening Winnel the first time", font: .systemFont(ofSize: 14, weight: .semibold), color: text, in: CGRect(x: 50, y: 314, width: 420, height: 22))
-    draw("1. Open Winnel from Applications. It lives in the menu bar.\n2. Choose whether to turn on capture. It stays off until you do.\n3. Press ⇧⌘Space in any app to bring back an earlier copy.",
+    draw("1. Open Winnel from Applications. It lives in the menu bar.\n2. Choose whether to turn on capture. It stays off until you do.\n3. Press ⌥⌘V (or your saved shortcut) in any app to bring back an earlier copy.",
          font: .systemFont(ofSize: 12.5), color: secondary, in: CGRect(x: 50, y: 342, width: 420, height: 96), hangingIndent: 14)
 
     NSGraphicsContext.restoreGraphicsState()

@@ -21,6 +21,10 @@ struct ClearRecentWindow: Identifiable, Equatable {
     let approvedItems: [UUID: Date]
 }
 
+private enum ShortcutSettingsError: Error, Equatable {
+    case duplicatePair
+}
+
 @MainActor final class AppModel: ObservableObject {
     @Published var state = LibraryState()
     @Published var searchQuery = "" {
@@ -86,6 +90,8 @@ struct ClearRecentWindow: Identifiable, Equatable {
     /// Settings and library edits (and their side effects such as login items) are refused
     /// until the library is validated, and while it cannot be read.
     var editsLocked: Bool { recoveryKind == .unreadable || !libraryReady }
+    /// Shortcut edits require an open, recovery-free library (including recoverable storage-limit states).
+    var shortcutEditsAllowed: Bool { !editsLocked && recoveryMessage == nil }
     /// Setup can be reopened from the menu until it finishes. Before the library loads, and during
     /// recovery, the default state also reads as "not onboarded", so neither counts.
     var needsSetup: Bool { libraryReady && recoveryMessage == nil && !state.settings.onboardingComplete }
@@ -141,15 +147,20 @@ struct ClearRecentWindow: Identifiable, Equatable {
     var onShowLibrary: (() -> Void)?
     var onShowSettings: (() -> Void)?
     var onShowStorageSettings: (() -> Void)?
+    var onShowShortcutsSettings: (() -> Void)?
     var onSettingsChanged: ((Settings) -> Void)?
-    var onTestShortcuts: (() -> Void)?
+    /// Called when a failed write rolls back optimistic settings; revokes any unsaved provisional shortcut.
+    var onSettingsRollback: ((Settings) -> Void)?
+    var onRefreshSystemHotKeys: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
     /// Drives automatic update checks: withdrawal applies at once, consent only once committed.
     var onUpdatePreference: ((Bool) -> Void)?
     /// Reported only after Winnel's own successful write; never carries clipboard content.
     var onFeedback: ((CopyFeedback) -> Void)?
     var onApplyShortcuts: ((ShortcutSpec, ShortcutSpec) -> Bool)?
-    var onShortcutRecording: ((Bool) -> Void)?
+    var onApplyOpenShortcut: ((ShortcutSpec) -> Bool)?
+    var onApplyNextShortcut: ((ShortcutSpec) -> Bool)?
+    var onShortcutModeChanged: ((ShortcutRegistry.Mode) -> Void)?
     private var repository: LibraryRepository?
     private let performanceFixture: PerformanceFixtureSeed?
     private var vaultDirectory: URL?
@@ -179,19 +190,43 @@ struct ClearRecentWindow: Identifiable, Equatable {
     private var autoSelectPending = false
     /// The item whose preview is loading or shown, so views do not request the same load twice.
     private(set) var previewTargetID: UUID?
-    /// Display name of the Next shortcut that is actually registered; nil when registration failed.
+    /// Display name and spec of shortcuts that are actually registered; nil when registration failed.
     @Published var activeNextShortcut: String?
     @Published var activePaletteShortcut: String?
+    @Published var activePaletteSpec: ShortcutSpec?
+    @Published var activeNextSpec: ShortcutSpec?
+    @Published var paletteShortcutIssue: ShortcutRegistry.ActionIssue?
+    @Published var nextShortcutIssue: ShortcutRegistry.ActionIssue?
+    @Published var systemHotKeys: Set<ShortcutSpec> = []
+    @Published var systemHotKeyCheckUnavailable = false
+    /// Published when an asynchronous shortcut persistence rejects a duplicate pair so Settings replaces any optimistic confirmation.
+    @Published var shortcutValidationMessage: String?
+    /// Published for the latest shortcut-originated error so Settings and Onboarding can clear stale inline copies when resolved.
+    @Published private(set) var lastShortcutErrorMessage: String?
+    /// Tracks the last shortcut-originated message written to `status` so a subsequent resolution clears only its own scope.
+    private var lastShortcutStatus: (action: ShortcutRegistry.Action?, message: String)?
+    var savedPaletteShortcut: ShortcutSpec { .init(keyCode: state.settings.paletteShortcutKeyCode, modifiers: state.settings.paletteShortcutModifiers) }
+    var savedNextShortcut: ShortcutSpec { .init(keyCode: state.settings.nextShortcutKeyCode, modifiers: state.settings.nextShortcutModifiers) }
     /// Set by an observed screen-lock notification and cleared only by unlock or an explicit user action.
     private var screenLocked = false
     /// Undocumented session state is used only as an extra reason to stay suspended.
     var screenLockProbe: () -> Bool = { SessionLockState.screenAppearsLocked() }
+    /// True only during the `onSettingsChanged` delivery of a winning shortcut-only settings write
+    /// whose committed shortcut pair matches the provisional pair requested by that write.
+    private(set) var lastSettingsChangeWasShortcutEdit = false
+    /// True during `onSettingsChanged` when the committed shortcut pair differs from what the winning
+    /// write optimistically held (for example, after a superseded shortcut write failed), so any
+    /// unsaved provisional binding is revoked even if restoring the persisted shortcut fails.
+    private(set) var lastSettingsChangeShouldRevokeProvisionalShortcuts = false
+    /// Synthetic test hook invoked right after `updateSettings`'s repository write commits and before it clears `pendingSettings` / applies its snapshot.
+    var beforeSettingsApply: (@MainActor () async -> Void)?
     private var settingsWriteTask: Task<Void, Never>?
     private var settingsGeneration = 0
     /// Keeps optimistic in-flight settings edits visible until the latest settings write commits
     /// or fails, so an earlier snapshot cannot overwrite a newer pending toggle.
     private var pendingSettings: Settings?
     private var pendingSettingsTouchesCapture = false
+    private var pendingSettingsPausedMonitor = false
     private var activeCombinationStackID: UUID?
     private var activeCombinationItemIDs: Set<UUID> = []
     private var activeCombinationOrderedItemIDs: [UUID] = []
@@ -306,8 +341,9 @@ struct ClearRecentWindow: Identifiable, Equatable {
             vaultDirectory = directory
             let repo = try LibraryRepository(directory: directory, provider: provider)
             repository = repo
-            apply(try await repo.load(now: Date()))
+            let snapshot = try await repo.load(now: Date())
             libraryReady = true
+            apply(snapshot)
             onSettingsChanged?(state.settings)
             onUpdatePreference?(state.settings.updateChecksEnabled)
             if afterRecovery {
@@ -506,17 +542,11 @@ struct ClearRecentWindow: Identifiable, Equatable {
             pendingThumbnailSet = Set(pendingThumbnailIDs)
         }
     }
+    private var effectiveUpdateChecksEnabled: Bool {
+        lastCommittedSettings.updateChecksEnabled && (pendingSettings?.updateChecksEnabled ?? true)
+    }
     private func fail(_ error: Error) {
         captureControlGeneration += 1
-        invalidateContentOperations()
-        pendingSettings = nil
-        pendingSettingsTouchesCapture = false
-        activeCombinationStackID = nil
-        activeExportStackID = nil
-        state.settings = lastCommittedSettings
-        syncCapturePolicy()
-        onSettingsChanged?(state.settings)
-        monitor.pause()
         recoveryDiagnostic = Self.diagnosticText(for: error)
         if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull {
             recoveryKind = .storageFull
@@ -530,6 +560,19 @@ struct ClearRecentWindow: Identifiable, Equatable {
             if unreadable { libraryReady = false }
             recoveryMessage = unreadable ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
         }
+        invalidateContentOperations()
+        pendingSettings = nil
+        pendingSettingsTouchesCapture = false
+        pendingSettingsPausedMonitor = false
+        shortcutValidationMessage = nil
+        lastShortcutErrorMessage = nil
+        lastShortcutStatus = nil
+        activeCombinationStackID = nil
+        activeExportStackID = nil
+        state.settings = lastCommittedSettings
+        syncCapturePolicy()
+        if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
+        monitor.pause()
         status = String(localized: "Capture paused: action or storage failed.", bundle: L10n.bundle)
     }
     /// Errors that mean the library can't be trusted as read: a sealed vault failure, a Keychain
@@ -801,13 +844,16 @@ struct ClearRecentWindow: Identifiable, Equatable {
     func updateSettings(_ transform: (inout Settings) -> Void) {
         var settings = state.settings; transform(&settings); updateSettings(settings)
     }
+    private func updateShortcutSettings(_ transform: (inout Settings) -> Void) {
+        var settings = state.settings; transform(&settings); updateSettings(settings, isShortcutEdit: true)
+    }
     private func loginChoice(_ enabled: Bool, previous: Bool) -> Bool {
         guard enabled != previous else { return enabled }
         guard !fixtureMode else { return false }
         do { if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }; return enabled }
         catch { status = String(localized: "Launch at login could not be changed. Use a packaged app and review macOS Login Items.", bundle: L10n.bundle); return previous }
     }
-    func updateSettings(_ requested: Settings) {
+    func updateSettings(_ requested: Settings, isShortcutEdit: Bool = false) {
         guard !editsLocked else { status = String(localized: "Settings are locked until Winnel can open your library.", bundle: L10n.bundle); return }
         settingsGeneration += 1; let settingsWrite = settingsGeneration
         // Withdrawing update consent takes effect at once, before the write commits.
@@ -822,34 +868,79 @@ struct ClearRecentWindow: Identifiable, Equatable {
         pendingSettings = settings
         state.settings = settings
         syncCapturePolicy()
-        captureControlGeneration += 1; let generation = captureControlGeneration
-        if lifecycleSuspended { monitor.suspend() } else { monitor.pause() }
+        let pauseMonitor = !isShortcutEdit || pendingSettingsPausedMonitor
+        var generation: Int?
+        if pauseMonitor {
+            pendingSettingsPausedMonitor = true
+            captureControlGeneration += 1
+            generation = captureControlGeneration
+            if lifecycleSuspended { monitor.suspend() } else { monitor.pause() }
+        }
         settingsWriteTask = Task {
             guard let repository else { return }
             do {
                 let snapshot = try await repository.mutate { state in
                     let previous = state.settings.retention
-                    state.settings = Self.mergeSettings(requested: committedSettings, baseline: baseline, current: state.settings)
+                    let merged = Self.mergeSettings(requested: committedSettings, baseline: baseline, current: state.settings)
+                    let shortcutsChanged = merged.paletteShortcutKeyCode != state.settings.paletteShortcutKeyCode
+                        || merged.paletteShortcutModifiers != state.settings.paletteShortcutModifiers
+                        || merged.nextShortcutKeyCode != state.settings.nextShortcutKeyCode
+                        || merged.nextShortcutModifiers != state.settings.nextShortcutModifiers
+                    if shortcutsChanged,
+                       merged.paletteShortcutKeyCode == merged.nextShortcutKeyCode,
+                       merged.paletteShortcutModifiers == merged.nextShortcutModifiers {
+                        throw ShortcutSettingsError.duplicatePair
+                    }
+                    state.settings = merged
                     if previous != .ramOnly && state.settings.retention == .ramOnly { _ = state.clearRecent() }
                     _ = state.enforceRetention(now: Date())
                 }
+                if let beforeSettingsApply { await beforeSettingsApply() }
                 if settingsWrite == settingsGeneration {
                     pendingSettings = nil
                     pendingSettingsTouchesCapture = false
+                    pendingSettingsPausedMonitor = false
+                    if snapshot.revision < appliedRevision {
+                        state.settings = lastCommittedSettings
+                        syncCapturePolicy()
+                    }
                 }
                 apply(snapshot)
                 // A newer write supersedes this one: only the latest may publish its effects.
                 guard settingsWrite == settingsGeneration else { return }
                 onUpdatePreference?(state.settings.updateChecksEnabled)
                 guard recoveryMessage == nil else { return }
-                onSettingsChanged?(state.settings); if generation == captureControlGeneration { resumeIfPermitted() }
+                let committedShortcutsMatchRequest =
+                    lastCommittedSettings.paletteShortcutKeyCode == committedSettings.paletteShortcutKeyCode &&
+                    lastCommittedSettings.paletteShortcutModifiers == committedSettings.paletteShortcutModifiers &&
+                    lastCommittedSettings.nextShortcutKeyCode == committedSettings.nextShortcutKeyCode &&
+                    lastCommittedSettings.nextShortcutModifiers == committedSettings.nextShortcutModifiers
+                lastSettingsChangeWasShortcutEdit = isShortcutEdit && committedShortcutsMatchRequest
+                lastSettingsChangeShouldRevokeProvisionalShortcuts = !committedShortcutsMatchRequest
+                defer {
+                    lastSettingsChangeWasShortcutEdit = false
+                    lastSettingsChangeShouldRevokeProvisionalShortcuts = false
+                }
+                onSettingsChanged?(state.settings); if let generation, generation == captureControlGeneration { resumeIfPermitted() }
+            } catch is ShortcutSettingsError {
+                guard settingsWrite == settingsGeneration else { return }
+                pendingSettings = nil
+                pendingSettingsTouchesCapture = false
+                pendingSettingsPausedMonitor = false
+                state.settings = lastCommittedSettings
+                syncCapturePolicy()
+                if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
+                if let generation, generation == captureControlGeneration { resumeIfPermitted() }
+                let conflictMessage = String(localized: "Open and Queue Next must use different shortcuts. Your previous shortcuts were kept.", bundle: L10n.bundle)
+                recordShortcutStatus(conflictMessage)
+                shortcutValidationMessage = conflictMessage
             } catch {
                 // A superseded request's failure only matters if it shows the library is unreadable.
                 if settingsWrite == settingsGeneration || Self.makesLibraryUnreadable(error) { fail(error) }
             }
         }
     }
-    nonisolated private static func mergeSettings(requested: Settings, baseline: Settings, current: Settings) -> Settings {
+    nonisolated static func mergeSettings(requested: Settings, baseline: Settings, current: Settings) -> Settings {
         var result = current
         if requested.onboardingComplete != baseline.onboardingComplete { result.onboardingComplete = requested.onboardingComplete }
         if requested.captureEnabled != baseline.captureEnabled { result.captureEnabled = requested.captureEnabled }
@@ -866,10 +957,14 @@ struct ClearRecentWindow: Identifiable, Equatable {
         if requested.directPasteEnabled != baseline.directPasteEnabled { result.directPasteEnabled = requested.directPasteEnabled }
         if requested.launchAtLogin != baseline.launchAtLogin { result.launchAtLogin = requested.launchAtLogin }
         if requested.updateChecksEnabled != baseline.updateChecksEnabled { result.updateChecksEnabled = requested.updateChecksEnabled }
-        if requested.paletteShortcutKeyCode != baseline.paletteShortcutKeyCode { result.paletteShortcutKeyCode = requested.paletteShortcutKeyCode }
-        if requested.paletteShortcutModifiers != baseline.paletteShortcutModifiers { result.paletteShortcutModifiers = requested.paletteShortcutModifiers }
-        if requested.nextShortcutKeyCode != baseline.nextShortcutKeyCode { result.nextShortcutKeyCode = requested.nextShortcutKeyCode }
-        if requested.nextShortcutModifiers != baseline.nextShortcutModifiers { result.nextShortcutModifiers = requested.nextShortcutModifiers }
+        if requested.paletteShortcutKeyCode != baseline.paletteShortcutKeyCode || requested.paletteShortcutModifiers != baseline.paletteShortcutModifiers {
+            result.paletteShortcutKeyCode = requested.paletteShortcutKeyCode
+            result.paletteShortcutModifiers = requested.paletteShortcutModifiers
+        }
+        if requested.nextShortcutKeyCode != baseline.nextShortcutKeyCode || requested.nextShortcutModifiers != baseline.nextShortcutModifiers {
+            result.nextShortcutKeyCode = requested.nextShortcutKeyCode
+            result.nextShortcutModifiers = requested.nextShortcutModifiers
+        }
         if requested.recentLimit != baseline.recentLimit { result.recentLimit = requested.recentLimit }
         if requested.captureByteLimit != baseline.captureByteLimit { result.captureByteLimit = requested.captureByteLimit }
         if requested.storageByteLimit != baseline.storageByteLimit { result.storageByteLimit = requested.storageByteLimit }
@@ -883,7 +978,7 @@ struct ClearRecentWindow: Identifiable, Equatable {
         if requested.openPaletteAtPointer != baseline.openPaletteAtPointer { result.openPaletteAtPointer = requested.openPaletteAtPointer }
         return result
     }
-    func finishOnboarding(capture: Bool, directPaste: Bool, launchAtLogin: Bool, updates: Bool) {
+    func finishOnboarding(capture: Bool? = nil, directPaste: Bool, launchAtLogin: Bool, updates: Bool) {
         guard !editsLocked else { status = String(localized: "Resolve storage recovery before finishing onboarding.", bundle: L10n.bundle); return }
         captureControlGeneration += 1; let generation = captureControlGeneration
         monitor.stop()
@@ -891,14 +986,15 @@ struct ClearRecentWindow: Identifiable, Equatable {
         Task { do {
             guard let repository else { status = String(localized: "Resolve storage recovery before finishing onboarding.", bundle: L10n.bundle); return }
             let snapshot = try await repository.mutate {
-                $0.settings.onboardingComplete = true; $0.settings.captureEnabled = capture
+                $0.settings.onboardingComplete = true
+                if let capture { $0.settings.captureEnabled = capture }
                 $0.settings.directPasteEnabled = directPaste; $0.settings.launchAtLogin = login
                 $0.settings.updateChecksEnabled = updates
-                if !capture { $0.settings.pauseUntil = nil; $0.settings.capturePaused = false }
+                if !$0.settings.captureEnabled { $0.settings.pauseUntil = nil; $0.settings.capturePaused = false }
             }
             apply(snapshot); guard recoveryMessage == nil else { return }
             onSettingsChanged?(state.settings)
-            onUpdatePreference?(state.settings.updateChecksEnabled)
+            onUpdatePreference?(effectiveUpdateChecksEnabled)
             if generation == captureControlGeneration {
                 explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
                 resumeIfPermitted()
@@ -1300,12 +1396,15 @@ struct ClearRecentWindow: Identifiable, Equatable {
         captureControlGeneration += 1; invalidateContentOperations(); monitor.pause()
         Task { do {
             guard let repository else { status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
-            apply(try await repository.reset())
+            let resetSnapshot = try await repository.reset()
             libraryReady = true
             // Only an explicit reset of the generated fixture releases its RAM key.
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             recoveryMessage = nil; explicitPause = true
+            apply(resetSnapshot)
             apply(try await repository.mutate { $0.settings.capturePaused = true })
+            onSettingsChanged?(state.settings)
+            onUpdatePreference?(effectiveUpdateChecksEnabled)
             status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
         } catch { fail(error) } }
     }
@@ -1677,12 +1776,57 @@ struct ClearRecentWindow: Identifiable, Equatable {
         guard !fixtureMode else { status = String(localized: "Update checks are disabled in fixture mode.", bundle: L10n.bundle); return }
         onCheckForUpdates?()
     }
-    func testShortcuts() { onTestShortcuts?(); status = String(localized: "Press your Open shortcut to test it. Start a queue to test Next.", bundle: L10n.bundle) }
+    func refreshSystemHotKeys() { onRefreshSystemHotKeys?() }
+    func setShortcutMode(_ mode: ShortcutRegistry.Mode) { onShortcutModeChanged?(mode) }
+    func recordShortcutStatus(_ message: String, action: ShortcutRegistry.Action? = nil) {
+        status = message
+        lastShortcutStatus = (action, message)
+        lastShortcutErrorMessage = message
+    }
+    func clearShortcutStatusIfMatching(action: ShortcutRegistry.Action? = nil, clearValidation: Bool = false) {
+        if let previous = lastShortcutStatus {
+            let matchesScope = action == nil || previous.action == action || (clearValidation && previous.action == nil)
+            if matchesScope {
+                if status == previous.message { status = "" }
+                lastShortcutStatus = nil
+                lastShortcutErrorMessage = nil
+            }
+        }
+        if clearValidation || action == nil {
+            if let previous = shortcutValidationMessage, status == previous { status = "" }
+            shortcutValidationMessage = nil
+        }
+    }
     @discardableResult func applyShortcuts(palette: ShortcutSpec, next: ShortcutSpec) -> Bool {
-        guard recoveryMessage == nil, repository != nil else { status = String(localized: "Resolve storage recovery before changing shortcuts.", bundle: L10n.bundle); return false }
+        guard shortcutEditsAllowed, repository != nil else {
+            status = String(localized: "Resolve storage recovery before changing shortcuts.", bundle: L10n.bundle); return false
+        }
+        clearShortcutStatusIfMatching(clearValidation: true)
         guard onApplyShortcuts?(palette, next) == true else { return false }
-        updateSettings {
+        updateShortcutSettings {
             $0.paletteShortcutKeyCode = palette.keyCode; $0.paletteShortcutModifiers = palette.modifiers
+            $0.nextShortcutKeyCode = next.keyCode; $0.nextShortcutModifiers = next.modifiers
+        }
+        return true
+    }
+    @discardableResult func applyOpenShortcut(_ palette: ShortcutSpec) -> Bool {
+        guard shortcutEditsAllowed, repository != nil else {
+            status = String(localized: "Resolve storage recovery before changing shortcuts.", bundle: L10n.bundle); return false
+        }
+        clearShortcutStatusIfMatching(action: .palette, clearValidation: true)
+        guard onApplyOpenShortcut?(palette) == true else { return false }
+        updateShortcutSettings {
+            $0.paletteShortcutKeyCode = palette.keyCode; $0.paletteShortcutModifiers = palette.modifiers
+        }
+        return true
+    }
+    @discardableResult func applyNextShortcut(_ next: ShortcutSpec) -> Bool {
+        guard shortcutEditsAllowed, repository != nil else {
+            status = String(localized: "Resolve storage recovery before changing shortcuts.", bundle: L10n.bundle); return false
+        }
+        clearShortcutStatusIfMatching(action: .next, clearValidation: true)
+        guard onApplyNextShortcut?(next) == true else { return false }
+        updateShortcutSettings {
             $0.nextShortcutKeyCode = next.keyCode; $0.nextShortcutModifiers = next.modifiers
         }
         return true
@@ -1702,12 +1846,14 @@ struct ClearRecentWindow: Identifiable, Equatable {
         Task { do {
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             guard let repository else { startupComplete = false; recoveryMessage = nil; await start(afterRecovery: true); return }
-            let snapshot = try await repository.load(now: Date()); recoveryMessage = nil; apply(snapshot)
-            guard recoveryMessage == nil else { return }
+            let snapshot = try await repository.load(now: Date())
             libraryReady = true
+            recoveryMessage = nil
+            apply(snapshot)
+            guard recoveryMessage == nil else { return }
             // Same callbacks as a successful startup: saved shortcuts return, capture stays paused.
             onSettingsChanged?(state.settings)
-            onUpdatePreference?(state.settings.updateChecksEnabled)
+            onUpdatePreference?(effectiveUpdateChecksEnabled)
             explicitPause = true
             if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
             status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)

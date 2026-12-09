@@ -6,9 +6,9 @@ It is a native Swift app (SwiftUI and AppKit) that keeps everything on your Mac,
 
 ## What it does
 
-- **Find an earlier copy.** Press ⇧⌘Space in any app. A palette opens high on the screen your pointer is on, ready to type. Results are grouped by day; press Return to copy, then ⌘V where you want it. Shift-Return copies plain text without changing what was saved.
+- **Find an earlier copy.** Press ⌥⌘V in any app (default on new installs; existing installs keep their saved shortcut, and the menu bar shows your active shortcut). A palette opens high on the screen your pointer is on, ready to type. Press Return to copy, then ⌘V where you want it. Shift-Return copies plain text without changing what was saved.
 - **Keep what matters.** Pin an item, or save several as an ordered **stack**. Stacks live in the Library, where you can reorder, attach a source link, combine text and links into one block, or export to Markdown or JSON.
-- **Paste in order.** Start a queue from a selection or a stack; each ⇧⌘N puts the next item on the clipboard from any app, and the menu bar shows your place (for example 2/4).
+- **Paste in order.** Start a queue from a selection or a stack; each ⌥⌘N (default on new installs; existing installs keep their saved shortcut, shown in the active queue menu) puts the next item on the clipboard from any app, and the menu bar shows your place (for example 2/4).
 - **Forget by default.** Recent copies are removed after 24 hours or 200 items (you can choose 1 hour, 7 days, or memory only). Pins and stacks stay until you remove them.
 
 Winnel never changes how ⌘V works. A short "Copied" pop-up under the menu bar confirms each copy without showing what you copied.
@@ -30,13 +30,14 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 
 | Action | Keys |
 |---|---|
-| Open the palette | ⇧⌘Space (change it in Settings) |
-| Move through results | ↑ ↓ |
+| Open the palette | ⌥⌘V (default on new installs; change it in Settings) |
+| Move through results | ↑ ↓ ← → |
 | Copy / Copy as plain text | Return / ⇧Return |
 | All actions for the selection | ⌘K |
-| Recent, Pinned, All items | ⌘1, ⌘2, ⌘3 |
+| Quick copy visible items 1–9 | ⌘1–⌘9 |
+| Toggle preview panel | ⌘Y |
 | Save as stack, Pin, Export, Combine | ⌘S, ⌘P, ⌘E, ⌘M |
-| Next queue item, from any app | ⇧⌘N (change it in Settings) |
+| Next queue item, from any app | ⌥⌘N (default on new installs; change it in Settings) |
 | Move an item in a stack | ⌥⌘↑ ⌥⌘↓ |
 | Close | Esc |
 

@@ -216,7 +216,6 @@ struct SettingsView: View {
             }
             Section {
                 ShortcutSettingsView(model: model)
-                Button(String(localized: "Test shortcuts", bundle: L10n.bundle)) { model.testShortcuts() }
             } header: {
                 Text(String(localized: "Keyboard shortcuts", bundle: L10n.bundle))
             }

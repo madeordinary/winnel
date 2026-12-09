@@ -85,13 +85,46 @@ final class FixtureRecoveryTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor func testExplicitFixtureResetRemovesSavedArtifactsAndRetryDoesNotReseed() async throws {
+        @MainActor final class ResetHotKeyBackend: HotKeyBackend {
+            var registered: [UInt32: ShortcutSpec] = [:]
+            func register(_ shortcut: ShortcutSpec, id: UInt32) -> HotKeyRegistrationResult {
+                guard !registered.values.contains(shortcut) else { return .alreadyRegistered }
+                registered[id] = shortcut
+                return .registered
+            }
+            func unregister(id: UInt32) { registered.removeValue(forKey: id) }
+            func systemHotKeys() -> SystemHotKeySnapshot { .available([]) }
+        }
         let model = AppModel(fixtureMode: true, fixtureRecovery: true)
+        let backend = ResetHotKeyBackend()
+        let registry = ShortcutRegistry(backend: backend)
+        var openInvocations = 0
+        registry.onPalette = { openInvocations += 1 }
+        let reconcile: (Bool) -> Void = { revoke in
+            guard model.libraryReady else {
+                if revoke { registry.unregister() }
+                return
+            }
+            _ = registry.restore(palette: model.savedPaletteShortcut, next: model.savedNextShortcut, nextEnabled: false, revokeProvisionalOnFailure: revoke)
+        }
+        model.onSettingsChanged = { _ in
+            AppDelegate.handleSettingsChange(model: model, reconcileShortcuts: reconcile, refreshHUD: {})
+        }
+        model.onSettingsRollback = { _ in reconcile(true) }
+
         await model.start()
         let seed = try XCTUnwrap(model.fixtureRecoverySeed)
         let before = try ciphertext(seed.directory)
         XCTAssertNotNil(model.recoveryMessage)
+        XCTAssertFalse(model.libraryReady)
+        XCTAssertNil(registry.activePalette, "Open shortcut must stay unregistered while vault is unreadable")
         model.resetStorageAfterConfirmation()
         try await settle { model.recoveryMessage == nil && model.status == "All app content deleted. Capture is paused; resume when ready." }
+        XCTAssertTrue(model.libraryReady)
+        XCTAssertEqual(registry.activePalette, .palette, "Open shortcut must restore immediately after Erase Library before any later retry")
+        let openID = try XCTUnwrap(backend.registered.first { $0.value == .palette }?.key)
+        registry.invoke(id: openID)
+        XCTAssertEqual(openInvocations, 1)
         XCTAssertTrue(model.state.items.isEmpty)
         XCTAssertTrue(model.state.stacks.isEmpty)
         XCTAssertEqual(model.state.settings.capturePaused, true)
@@ -104,6 +137,7 @@ final class FixtureRecoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(model.state.items.isEmpty)
         XCTAssertTrue(model.state.stacks.isEmpty)
         XCTAssertEqual(try ciphertext(seed.directory), reset)
+        registry.shutdown()
         await model.shutdown()
         XCTAssertFalse(FileManager.default.fileExists(atPath: seed.directory.path))
         model.pasteboardService.pasteboard.releaseGlobally()

@@ -86,7 +86,9 @@ Check for Updates… from Winnel's menu bar menu.
 Capture is off until you turn it on. What Winnel keeps is encrypted on this
 Mac and stored separately from the app, so replacing the app keeps it.
 
-Press ⇧⌘Space in any app to find an earlier copy.
+Press ⌥⌘V in any app to find an earlier copy (default on new installs; existing
+installs keep their saved shortcut — check the Winnel menu bar item for your
+active shortcut, or change it in Settings).
 README
 
 dmg="$scratch/$name"

@@ -24,6 +24,11 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("Synthetic schema fixture".utf8)), .init(type: "public.rtf", data: Data("{\\rtf1 Synthetic schema fixture}".utf8))])
         let item = ClipboardItem(copiedAt: Date(timeIntervalSince1970: 1_700_000_000), source: .init(bundleIdentifier: "synthetic.schema", name: "Synthetic Source", confidence: .inferred), kind: .richText, textPreview: "Synthetic schema fixture", payloadByteCount: payload.byteCount, fingerprint: payload.fingerprint, isPinned: true, isRecent: false)
         var settings = Settings()
+        // Pin shipped v0.1.0–v0.1.2 default shortcuts so compatibility tests continue exercising legacy manifests.
+        settings.paletteShortcutKeyCode = 49
+        settings.paletteShortcutModifiers = 768
+        settings.nextShortcutKeyCode = 45
+        settings.nextShortcutModifiers = 768
         settings.captureEnabled = true
         settings.capturePaused = true
         settings.excludedBundleIdentifiers = ["synthetic.excluded"]

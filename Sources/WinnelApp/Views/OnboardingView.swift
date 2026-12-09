@@ -12,6 +12,8 @@ struct OnboardingView: View {
     @State private var launchAtLogin = false
     @State private var updates = false
     @State private var practiced = false
+    @State private var shortcutFeedback = ""
+    @State private var feedbackFromModelError: String?
     init(model: AppModel, initialStep: Int = 0) {
         self.model = model
         _step = State(initialValue: initialStep)
@@ -40,7 +42,17 @@ struct OnboardingView: View {
         }
         .frame(minWidth: 540, minHeight: 600)
         .tint(WinnelStyle.accent)
-        .onAppear { capture = model.settings.captureEnabled; model.refreshClipboardAccessStatus() }
+        .onAppear {
+            capture = model.settings.captureEnabled
+            directPaste = model.settings.directPasteEnabled
+            launchAtLogin = model.settings.launchAtLogin
+            updates = model.settings.updateChecksEnabled
+            model.refreshClipboardAccessStatus()
+        }
+        .onChange(of: model.state.settings.captureEnabled) { _, enabled in capture = enabled }
+        .onChange(of: model.state.settings.directPasteEnabled) { _, enabled in directPaste = enabled }
+        .onChange(of: model.state.settings.launchAtLogin) { _, enabled in launchAtLogin = enabled }
+        .onChange(of: model.state.settings.updateChecksEnabled) { _, enabled in updates = enabled }
     }
 
     private var welcome: some View {
@@ -94,21 +106,77 @@ struct OnboardingView: View {
 
     private var shortcutStep: some View {
         VStack(alignment: .leading, spacing: 18) {
-            if let shortcut = model.activePaletteShortcut {
+            if let spec = model.activePaletteSpec {
                 HStack(spacing: 8) {
-                    ForEach(Array(shortcut.split(separator: "–").enumerated()), id: \.offset) { _, key in
-                        Text(String(key)).font(.system(size: 15, weight: .medium)).padding(.horizontal, 14).frame(minWidth: 52, minHeight: 52)
+                    ForEach(Array(spec.keycapTokens.enumerated()), id: \.offset) { _, key in
+                        Text(key).font(.system(size: 18, weight: .medium)).padding(.horizontal, 14).frame(minWidth: 52, minHeight: 52)
                             .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(WinnelStyle.paperEdge))
                             .shadow(color: .black.opacity(0.12), radius: 0, y: 2)
                     }
-                }.accessibilityElement().accessibilityLabel(shortcut)
+                }.accessibilityElement().accessibilityLabel(spec.displayName)
             }
             Text(String(localized: "Open Winnel from anywhere", bundle: L10n.bundle)).font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
-            Text(model.activePaletteShortcut == nil
-                 ? String(localized: "The shortcut is unavailable right now. Use Open Winnel in the menu bar, or choose another shortcut in Settings.", bundle: L10n.bundle)
+            Text(model.activePaletteSpec == nil
+                 ? String(localized: "The shortcut is unavailable right now. Use Open Winnel in the menu bar, or choose another shortcut below.", bundle: L10n.bundle)
                  : String(localized: "Press the shortcut in any app. Type a few words, press Return to copy, then paste with Command-V as usual. Winnel never changes how Command-V works.", bundle: L10n.bundle))
                 .font(.system(size: 14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(ShortcutSpec.openPresets.prefix(3), id: \.self) { preset in
+                        let taken = model.systemHotKeys.contains(preset)
+                        let selected = model.activePaletteSpec == preset
+                        Button(preset.symbolDisplayName) {
+                            if model.applyOpenShortcut(preset) {
+                                shortcutFeedback = ""
+                                feedbackFromModelError = nil
+                            } else {
+                                shortcutFeedback = model.status
+                                feedbackFromModelError = model.lastShortcutErrorMessage == model.status ? model.status : nil
+                            }
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .tint(selected ? WinnelStyle.accent : nil)
+                        .disabled(taken || !model.shortcutEditsAllowed)
+                        .accessibilityLabel(preset.displayName)
+                        .accessibilityHint(taken
+                                           ? String(localized: "Unavailable because this shortcut is used by macOS.", bundle: L10n.bundle)
+                                           : String(localized: "Use \(preset.displayName) to open Winnel.", bundle: L10n.bundle))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                    Spacer(minLength: 4)
+                    Button(String(localized: "Customize…", bundle: L10n.bundle)) {
+                        model.onShowShortcutsSettings?()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderless)
+                    .disabled(model.editsLocked)
+                }
+                if let advisory = model.activePaletteSpec?.advisoryNote {
+                    Text(advisory).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if let displayedFeedback = model.shortcutValidationMessage ?? (shortcutFeedback.isEmpty ? nil : shortcutFeedback) {
+                    Text(displayedFeedback).font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .onAppear { model.refreshSystemHotKeys() }
+            .onChange(of: model.savedPaletteShortcut) { _, _ in
+                shortcutFeedback = ""
+                feedbackFromModelError = nil
+            }
+            .onChange(of: model.lastShortcutErrorMessage) { _, latest in
+                if let tracked = feedbackFromModelError, shortcutFeedback == tracked, latest != tracked {
+                    shortcutFeedback = ""
+                    feedbackFromModelError = nil
+                }
+            }
+            .onChange(of: model.recoveryMessage) { _, msg in
+                if msg != nil {
+                    shortcutFeedback = ""
+                    feedbackFromModelError = nil
+                }
+            }
             // Natural height, so larger text never clips a choice.
             VStack(alignment: .leading, spacing: 12) {
                 if model.directPasteAvailable {
@@ -154,6 +222,7 @@ struct OnboardingView: View {
         }.accessibilityElement(children: .combine)
     }
     private func finish() {
-        model.finishOnboarding(capture: capture, directPaste: directPaste, launchAtLogin: launchAtLogin, updates: updates)
+        // Passing nil for capture preserves the latest FIFO capture choice from Step 2, Settings, or the menu bar.
+        model.finishOnboarding(capture: nil, directPaste: directPaste, launchAtLogin: launchAtLogin, updates: updates)
     }
 }

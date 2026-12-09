@@ -203,7 +203,11 @@ private struct QueueHUDContent: View {
                          ? String(localized: "Queue complete", bundle: L10n.bundle)
                          : String(localized: "Queue \(min(queue.position + 1, queue.entries.count)) of \(queue.entries.count)", bundle: L10n.bundle))
                         .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                    if let next = model.activeNextShortcut, !queue.isComplete {
+                    if let next = model.activeNextSpec, !queue.isComplete {
+                        Text(String(localized: "Next: \(next.symbolDisplayName)", bundle: L10n.bundle))
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            .accessibilityLabel(String(localized: "Next: \(next.displayName)", bundle: L10n.bundle))
+                    } else if let next = model.activeNextShortcut, !queue.isComplete {
                         Text(String(localized: "Next: \(next)", bundle: L10n.bundle))
                             .font(.system(size: 10.5)).foregroundStyle(.secondary)
                     } else {

@@ -48,7 +48,7 @@ actor LibraryRepository {
     private var locked = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     static let ramBudget = 64 * 1024 * 1024
-    init(directory: URL, provider: any VaultKeyProvider, vaultLimits: VaultLimits = .init(), beforePayloadRead: (@Sendable (UUID) async -> Void)? = nil, beforeMutation: (@Sendable () async -> Void)? = nil) throws { vault = try EncryptedVault(directory: directory, keyProvider: provider, limits: vaultLimits); self.beforePayloadRead = beforePayloadRead; self.beforeMutation = beforeMutation }
+    init(directory: URL, provider: any VaultKeyProvider, vaultLimits: VaultLimits = .init(), vaultFailureInjector: (@Sendable (VaultCommitStage) throws -> Void)? = nil, beforePayloadRead: (@Sendable (UUID) async -> Void)? = nil, beforeMutation: (@Sendable () async -> Void)? = nil) throws { vault = try EncryptedVault(directory: directory, keyProvider: provider, limits: vaultLimits, failureInjector: vaultFailureInjector); self.beforePayloadRead = beforePayloadRead; self.beforeMutation = beforeMutation }
     private func acquire() async {
         if !locked { locked = true; return }
         await withCheckedContinuation { waiters.append($0) }

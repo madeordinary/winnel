@@ -31,6 +31,7 @@ final class PalettePanel: NSPanel {
     private var quitting = false
     private var recoveryPresented = false
     private var placingPalette = false
+    private var pendingShortcutReconcile = false
     private var subscriptions = Set<AnyCancellable>()
     init(fixtureMode: Bool, fixtureRecovery: Bool = false) { model = AppModel(fixtureMode: fixtureMode || fixtureRecovery, fixtureRecovery: fixtureRecovery); super.init() }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,7 +40,6 @@ final class PalettePanel: NSPanel {
         model.onDismissPalette = { [weak self] in self?.dismissPalette(cancelPendingCopy: false) }
         // The palette opens before setup hides, so Winnel is never left without a visible window.
         model.onDismissOnboarding = { [weak self] in self?.showPalette(); self?.onboarding?.orderOut(nil) }
-        model.onTestShortcuts = { [weak self] in self?.showPalette() }
         // @Published emits before the new value is stored; refresh on the next main-queue turn.
         model.$captureState.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
         model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
@@ -74,30 +74,90 @@ final class PalettePanel: NSPanel {
         model.onShowLibrary = { [weak self] in self?.showLibrary() }
         model.onShowSettings = { [weak self] in self?.showSettings() }
         model.onShowStorageSettings = { [weak self] in self?.showSettings(.storage) }
+        model.onShowShortcutsSettings = { [weak self] in self?.showSettings(.shortcuts) }
         shortcuts.onPalette = { [weak self] in self?.togglePalette() }
         shortcuts.onNext = { [weak self] in self?.model.nextInQueue() }
         shortcuts.onRecordedShortcut = { NotificationCenter.default.post(name: .winnelRecordedShortcut, object: $0) }
-        model.onShortcutRecording = { [weak self] in self?.shortcuts.recording = $0 }
+        shortcuts.onTestedShortcut = { action, spec in
+            NotificationCenter.default.post(name: .winnelTestedShortcut, object: ShortcutTestHit(action: action, spec: spec))
+        }
+        model.onShortcutModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.shortcuts.mode = mode
+            if mode == .active, self.pendingShortcutReconcile {
+                self.pendingShortcutReconcile = false
+                self.shortcuts.removeDisallowedBindings()
+                self.configureShortcuts()
+            }
+        }
         model.onApplyShortcuts = { [weak self] palette, next in
             guard let self else { return false }
             let applied = self.shortcuts.configure(palette: palette, next: next)
-            if let error = self.shortcuts.error { self.model.status = error }
-            self.updateShortcutLabels()
+            if let error = self.shortcuts.error { self.model.recordShortcutStatus(error, action: self.shortcuts.errorAction) }
+            self.updateShortcutLabels(); self.refreshMenu()
             return applied
         }
-        configureShortcuts()
+        model.onApplyOpenShortcut = { [weak self] palette in
+            guard let self else { return false }
+            let applied = self.shortcuts.configureOpen(palette, savedNext: self.model.savedNextShortcut)
+            if self.shortcuts.nextIssue == nil { self.model.clearShortcutStatusIfMatching(action: .next) }
+            if let error = self.shortcuts.error { self.model.recordShortcutStatus(error, action: self.shortcuts.errorAction) }
+            self.updateShortcutLabels(); self.refreshMenu()
+            return applied
+        }
+        model.onApplyNextShortcut = { [weak self] next in
+            guard let self else { return false }
+            let applied = self.shortcuts.configureNext(next, savedOpen: self.model.savedPaletteShortcut)
+            if self.shortcuts.paletteIssue?.isError != true {
+                self.model.clearShortcutStatusIfMatching(action: .palette)
+            }
+            if let error = self.shortcuts.error { self.model.recordShortcutStatus(error, action: self.shortcuts.errorAction) }
+            self.updateShortcutLabels(); self.refreshMenu()
+            return applied
+        }
+        model.onRefreshSystemHotKeys = { [weak self] in
+            guard let self, self.shortcuts.mode == .active else { return }
+            self.configureShortcuts()
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.imagePosition = .imageLeading
         statusItem = item; refreshMenu()
-        model.onSettingsChanged = { [weak self] settings in
-            _ = settings; self?.configureShortcuts(); self?.refreshMenu(); self?.refreshQueueHUD()
+        model.onSettingsChanged = { [weak self] _ in
+            guard let self else { return }
+            Self.handleSettingsChange(
+                model: self.model,
+                reconcileShortcuts: { self.configureShortcuts(revokeProvisionalOnFailure: $0) },
+                refreshHUD: { self.refreshQueueHUD() }
+            )
+        }
+        model.onSettingsRollback = { [weak self] settings in
+            _ = settings
+            self?.configureShortcuts(revokeProvisionalOnFailure: true)
+            self?.refreshQueueHUD()
         }
         model.onUpdatePreference = { [weak self] in self?.updater.apply(automaticChecks: $0) }
         model.onCheckForUpdates = { [weak self] in self?.updater.checkNow() }
         model.onFeedback = { [weak self] in self?.feedback.show($0) }
         setupLifecycle()
         observers.append(DistributedNotificationCenter.default.addObserver(forName: .init(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.shortcuts.removeDisallowedBindings(); self?.configureShortcuts() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.shortcuts.mode == .recording {
+                    self.pendingShortcutReconcile = true
+                    return
+                }
+                self.shortcuts.removeDisallowedBindings(); self.configureShortcuts()
+            }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.model.libraryReady else { return }
+                if self.shortcuts.mode != .active {
+                    self.pendingShortcutReconcile = true
+                    return
+                }
+                self.configureShortcuts()
+            }
         })
         localKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let keyCode = event.keyCode
@@ -106,7 +166,7 @@ final class PalettePanel: NSPanel {
                 guard let self else { return false }
                 let hasMarkedText = (self.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
                 if self.panel?.isKeyWindow == true, self.panel?.attachedSheet == nil,
-                   !self.model.palettePopoverActive, !self.shortcuts.recording, !self.model.editsLocked {
+                   !self.model.palettePopoverActive, self.shortcuts.mode == .active, !self.model.editsLocked {
                     if PaletteKeyboard.copiesPlainText(keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
                         self.model.copyVisibleSelected(asPlainText: true)
                         return true
@@ -136,7 +196,6 @@ final class PalettePanel: NSPanel {
             else if !model.state.settings.onboardingComplete { showOnboarding() }
             else if reopenWhenReady { handleReopen() }
             reopenWhenReady = false
-            configureShortcuts(); refreshMenu()
         }
     }
     /// The menu bar stays hidden for this accessory app, but text fields rely on these
@@ -159,24 +218,57 @@ final class PalettePanel: NSPanel {
         submenu(String(localized: "Window", bundle: L10n.bundle), [item(String(localized: "Close", bundle: L10n.bundle), #selector(NSWindow.performClose(_:)), "w")])
         return main
     }
-    private func configureShortcuts() {
+    /// Shared settings-change handler used by production wiring and tests.
+    static func handleSettingsChange(model: AppModel, reconcileShortcuts: (_ revokeProvisionalOnFailure: Bool) -> Void, refreshHUD: () -> Void) {
+        if !model.lastSettingsChangeWasShortcutEdit {
+            reconcileShortcuts(model.lastSettingsChangeShouldRevokeProvisionalShortcuts)
+        }
+        refreshHUD()
+    }
+
+    private func configureShortcuts(revokeProvisionalOnFailure: Bool = false) {
         guard !quitting else { return }
+        guard model.libraryReady else {
+            if revokeProvisionalOnFailure { shortcuts.unregister() }
+            updateShortcutLabels(); refreshMenu(); return
+        }
         let configuration = model.state.settings
         let palette = ShortcutSpec(keyCode: configuration.paletteShortcutKeyCode, modifiers: configuration.paletteShortcutModifiers)
         let next = ShortcutSpec(keyCode: configuration.nextShortcutKeyCode, modifiers: configuration.nextShortcutModifiers)
-        // Saved bindings restore per action; only an interactive edit validates the pair as a unit.
+        let nextActive = model.queue?.current != nil && !model.lifecycleSuspended
+        // Saved bindings restore per action; only an interactive pair edit validates both as a unit.
         // A shortcut message never replaces a recovery explanation.
-        if !shortcuts.restore(palette: palette, next: next), let error = shortcuts.error, model.recoveryMessage == nil { model.status = error }
-        updateQueueShortcut(); updateShortcutLabels(); refreshMenu()
+        if shortcuts.restore(palette: palette, next: next, nextEnabled: nextActive, revokeProvisionalOnFailure: revokeProvisionalOnFailure) {
+            model.clearShortcutStatusIfMatching()
+        } else if let error = shortcuts.error, model.recoveryMessage == nil {
+            model.recordShortcutStatus(error, action: shortcuts.errorAction)
+        }
+        updateShortcutLabels(); refreshMenu()
     }
     private func updateShortcutLabels() {
+        model.activePaletteSpec = shortcuts.activePalette
+        model.activeNextSpec = shortcuts.activeNext
         model.activePaletteShortcut = shortcuts.activePalette?.displayName
         model.activeNextShortcut = shortcuts.activeNext?.displayName
+        model.paletteShortcutIssue = shortcuts.paletteIssue
+        model.nextShortcutIssue = shortcuts.nextIssue
+        model.systemHotKeys = shortcuts.knownSystemHotKeys
+        model.systemHotKeyCheckUnavailable = shortcuts.lastSystemHotKeys.isUnavailable
     }
     private func updateQueueShortcut() {
         guard !quitting else { return }
-        if !shortcuts.setNextEnabled(model.queue?.current != nil && !model.lifecycleSuspended), let error = shortcuts.error { model.status = error }
-        updateShortcutLabels()
+        guard model.libraryReady else {
+            shortcuts.unregister()
+            updateShortcutLabels(); refreshMenu(); return
+        }
+        let ok = shortcuts.setNextEnabled(model.queue?.current != nil && !model.lifecycleSuspended)
+        if shortcuts.paletteIssue?.isError != true { model.clearShortcutStatusIfMatching(action: .palette) }
+        if ok {
+            model.clearShortcutStatusIfMatching(action: .next)
+        } else if let error = shortcuts.error, model.recoveryMessage == nil {
+            model.recordShortcutStatus(error, action: shortcuts.errorAction)
+        }
+        updateShortcutLabels(); refreshMenu()
     }
     func refreshMenu() {
         let menu = statusItem?.menu ?? NSMenu()
@@ -207,15 +299,17 @@ final class PalettePanel: NSPanel {
         }
         if let queue = model.queue {
             let count = queue.entries.count, position = min(queue.position + 1, count)
-            let next = model.activeNextShortcut.map { " (\($0))" } ?? ""
             // Position only: the menu bar never shows clipboard content (it can be visible while sharing).
             info(queue.isComplete ? (queue.mode == .copy ? String(localized: "Queue complete: \(count) items copied", bundle: L10n.bundle) : String(localized: "Queue complete: \(count) paste requests sent", bundle: L10n.bundle)) : String(localized: "Queue \(position) of \(count)", bundle: L10n.bundle), to: menu)
-            add(queue.mode == .copy ? String(localized: "Copy Next Item", bundle: L10n.bundle) + next : String(localized: "Paste Next Item", bundle: L10n.bundle) + next, action: #selector(queueNext), to: menu, symbol: "forward.fill").isEnabled = queue.current != nil
+            let nextTitle = queue.mode == .copy ? String(localized: "Copy Next Item", bundle: L10n.bundle) : String(localized: "Paste Next Item", bundle: L10n.bundle)
+            let nextItem = addShortcutItem(nextTitle, spec: model.activeNextSpec, action: #selector(queueNext), to: menu, symbol: "forward.fill")
+            nextItem.isEnabled = queue.current != nil
             add(String(localized: "Back", bundle: L10n.bundle), action: #selector(queueBack), to: menu, symbol: "backward.fill").isEnabled = queue.position > 0
             add(String(localized: "Cancel Queue", bundle: L10n.bundle), action: #selector(queueCancel), to: menu, symbol: "xmark")
             menu.addItem(.separator())
         }
-        add(String(localized: "Open Winnel", bundle: L10n.bundle) + (model.activePaletteShortcut.map { " (\($0))" } ?? ""), action: #selector(openPalette), to: menu, symbol: "magnifyingglass")
+        // Status-bar menu equivalents apply only while the status menu itself is open, never during Settings test mode.
+        _ = addShortcutItem(String(localized: "Open Winnel", bundle: L10n.bundle), spec: model.activePaletteSpec, action: #selector(openPalette), to: menu, symbol: "magnifyingglass")
         add(String(localized: "Saved Stacks…", bundle: L10n.bundle), action: #selector(openLibrary), to: menu, symbol: "square.stack")
         menu.addItem(.separator())
         if model.lifecycleSuspended { add(String(localized: "Resume After Lock or Sleep", bundle: L10n.bundle), action: #selector(resumeFromSuspension), to: menu, symbol: "play.fill") }
@@ -252,6 +346,18 @@ final class PalettePanel: NSPanel {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self
         if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         menu.addItem(item); return item
+    }
+    @discardableResult private func addShortcutItem(_ title: String, spec: ShortcutSpec?, action: Selector, to menu: NSMenu, symbol: String) -> NSMenuItem {
+        if let spec, let equiv = spec.menuKeyEquivalent {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: equiv.key)
+            item.keyEquivalentModifierMask = equiv.modifiers
+            item.target = self
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            menu.addItem(item)
+            return item
+        }
+        let suffix = spec.map { " (\($0.symbolDisplayName))" } ?? ""
+        return add(title + suffix, action: action, to: menu, symbol: symbol)
     }
     private func info(_ title: String, to menu: NSMenu) { let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; menu.addItem(item) }
     @objc private func queueNext() { model.nextInQueue() }
