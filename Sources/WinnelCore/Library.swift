@@ -1,6 +1,9 @@
 import Foundation
 
-public enum LibraryError: Error, Equatable { case captureTooLarge, captureKindFiltered, savedStorageFull, missingItem, missingStack, invalidOrder }
+public enum LibraryError: Error, Equatable, Sendable {
+    case captureTooLarge, captureKindFiltered, savedStorageFull, missingItem, missingStack, invalidOrder
+    case invalidAnnotation, annotationConflict, missingSnippet, invalidSnippet, snippetLimitReached, manifestTooLarge
+}
 public struct IngestResult: Equatable, Sendable {
     public let itemID: UUID
     public let inserted: Bool
@@ -12,9 +15,41 @@ public struct LibraryState: Codable, Equatable, Sendable {
     public var items: [ClipboardItem]
     public var stacks: [SavedStack]
     public var settings: Settings
+    // Optional field preserves decoding of existing v1 manifests without rewriting unchanged ciphertext.
+    public var snippets: [SavedSnippet]?
     // Latest actual user copy, including saved items. Viewing and app writes never update this.
     public var lastUserCopyID: UUID?
-    public init(schemaVersion: Int = currentSchemaVersion, items: [ClipboardItem] = [], stacks: [SavedStack] = [], settings: Settings = .init(), lastUserCopyID: UUID? = nil) { self.schemaVersion = schemaVersion; self.items = items; self.stacks = stacks; self.settings = settings; self.lastUserCopyID = lastUserCopyID }
+    public init(schemaVersion: Int = currentSchemaVersion, items: [ClipboardItem] = [], stacks: [SavedStack] = [], settings: Settings = .init(), snippets: [SavedSnippet]? = nil, lastUserCopyID: UUID? = nil) { self.schemaVersion = schemaVersion; self.items = items; self.stacks = stacks; self.settings = settings; self.snippets = snippets; self.lastUserCopyID = lastUserCopyID }
+    public var effectiveSnippets: [SavedSnippet] { snippets ?? [] }
+    public var allTags: [String] { Array(Set(items.flatMap(\.effectiveTags))).sorted() }
+    public var wave1MetadataBytes: Int {
+        var total = 0
+        for item in items {
+            if let note = item.note { total += note.utf8.count + 16 }
+            if let tags = item.tags, !tags.isEmpty {
+                total += 16 + tags.reduce(0) { $0 + $1.utf8.count + 4 }
+            }
+        }
+        if let snippets {
+            for snippet in snippets {
+                total += snippet.title.utf8.count + snippet.body.utf8.count + 128
+            }
+        }
+        return total
+    }
+    public func hasValidWave1Metadata() -> Bool {
+        guard items.allSatisfy({ ClipboardAnnotationPolicy.isValidStoredNote($0.note) && ClipboardAnnotationPolicy.isValidStoredTags($0.tags) }) else {
+            return false
+        }
+        if let snippets {
+            guard snippets.count <= ClipboardAnnotationPolicy.maxSnippets,
+                  Set(snippets.map(\.id)).count == snippets.count,
+                  snippets.allSatisfy({ ClipboardAnnotationPolicy.isValidStoredSnippet($0) }) else {
+                return false
+            }
+        }
+        return wave1MetadataBytes <= ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes
+    }
     public func isSaved(_ id: UUID) -> Bool { items.contains { $0.id == id && $0.isPinned } || stacks.contains { $0.memberships.contains { $0.itemID == id } } }
     public var managedPayloadBytes: Int { items.reduce(0) { $0 + $1.payloadByteCount } }
     public var recentItems: [ClipboardItem] { items.filter(\.isRecent).sorted { $0.copiedAt > $1.copiedAt } }
@@ -22,8 +57,112 @@ public struct LibraryState: Codable, Equatable, Sendable {
     public func search(_ query: String) -> [ClipboardItem] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty { return recentItems }
+        if let exactTag = ClipboardAnnotationPolicy.exactTagQuery(from: query) {
+            return items.filter { $0.effectiveTags.contains(exactTag) }.sorted { $0.copiedAt > $1.copiedAt }
+        }
         let stackIDs = Set(stacks.filter { $0.name.localizedCaseInsensitiveContains(query) }.flatMap { $0.memberships.map(\.itemID) })
-        return items.filter { stackIDs.contains($0.id) || $0.searchText.localizedCaseInsensitiveContains(query) || ($0.source.name ?? "").localizedCaseInsensitiveContains(query) || ($0.source.bundleIdentifier ?? "").localizedCaseInsensitiveContains(query) || $0.kind.rawValue.localizedCaseInsensitiveContains(query) }.sorted { $0.copiedAt > $1.copiedAt }
+        return items.filter {
+            stackIDs.contains($0.id)
+                || $0.searchText.localizedCaseInsensitiveContains(query)
+                || ($0.note ?? "").localizedCaseInsensitiveContains(query)
+                || $0.effectiveTags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                || ($0.source.name ?? "").localizedCaseInsensitiveContains(query)
+                || ($0.source.bundleIdentifier ?? "").localizedCaseInsensitiveContains(query)
+                || $0.kind.rawValue.localizedCaseInsensitiveContains(query)
+        }.sorted { $0.copiedAt > $1.copiedAt }
+    }
+    public func searchSnippets(_ query: String) -> [SavedSnippet] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matching: [SavedSnippet]
+        if trimmed.isEmpty {
+            matching = effectiveSnippets
+        } else {
+            matching = effectiveSnippets.filter {
+                $0.title.localizedCaseInsensitiveContains(trimmed) || $0.body.localizedCaseInsensitiveContains(trimmed)
+            }
+        }
+        return matching.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            let order = $0.title.localizedCaseInsensitiveCompare($1.title)
+            if order != .orderedSame { return order == .orderedAscending }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+    public mutating func updateAnnotations(
+        _ id: UUID,
+        note: String?,
+        tags: [String]?,
+        expectedNote: String? = nil,
+        expectedTags: [String]? = nil,
+        enforceBaseline: Bool = false
+    ) throws {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { throw LibraryError.missingItem }
+        if enforceBaseline {
+            guard items[index].note == expectedNote && items[index].tags == expectedTags else {
+                throw LibraryError.annotationConflict
+            }
+        }
+        let normalizedNote = try ClipboardAnnotationPolicy.normalizeNote(note)
+        let normalizedTags = try ClipboardAnnotationPolicy.normalizeTags(tags ?? [])
+        var candidate = self
+        candidate.items[index].note = normalizedNote
+        candidate.items[index].tags = normalizedTags
+        if candidate.wave1MetadataBytes > wave1MetadataBytes,
+           candidate.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+            throw LibraryError.manifestTooLarge
+        }
+        self = candidate
+    }
+    @discardableResult public mutating func createSnippet(id: UUID = UUID(), title: String, body: String, now: Date) throws -> SavedSnippet {
+        let existing = effectiveSnippets
+        guard existing.count < ClipboardAnnotationPolicy.maxSnippets else { throw LibraryError.snippetLimitReached }
+        guard !existing.contains(where: { $0.id == id }) else { throw LibraryError.invalidSnippet }
+        let normalized = try ClipboardAnnotationPolicy.normalizeSnippet(title: title, body: body)
+        let snippet = SavedSnippet(id: id, title: normalized.title, body: normalized.body, createdAt: now, updatedAt: now)
+        var candidate = self
+        var next = existing
+        next.append(snippet)
+        candidate.snippets = next
+        if candidate.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+            throw LibraryError.manifestTooLarge
+        }
+        self = candidate
+        return snippet
+    }
+    @discardableResult public mutating func updateSnippet(
+        _ id: UUID,
+        title: String,
+        body: String,
+        now: Date,
+        expectedUpdatedAt: Date? = nil
+    ) throws -> SavedSnippet {
+        var next = effectiveSnippets
+        guard let index = next.firstIndex(where: { $0.id == id }) else { throw LibraryError.missingSnippet }
+        if let expectedUpdatedAt, next[index].updatedAt != expectedUpdatedAt {
+            throw LibraryError.annotationConflict
+        }
+        let normalized = try ClipboardAnnotationPolicy.normalizeSnippet(title: title, body: body)
+        next[index].title = normalized.title
+        next[index].body = normalized.body
+        next[index].updatedAt = now
+        var candidate = self
+        candidate.snippets = next
+        if candidate.wave1MetadataBytes > wave1MetadataBytes,
+           candidate.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+            throw LibraryError.manifestTooLarge
+        }
+        let updated = next[index]
+        self = candidate
+        return updated
+    }
+    public mutating func deleteSnippet(_ id: UUID, expectedUpdatedAt: Date? = nil) throws {
+        var next = effectiveSnippets
+        guard let index = next.firstIndex(where: { $0.id == id }) else { throw LibraryError.missingSnippet }
+        if let expectedUpdatedAt, next[index].updatedAt != expectedUpdatedAt {
+            throw LibraryError.annotationConflict
+        }
+        next.remove(at: index)
+        snippets = next.isEmpty ? nil : next
     }
     public mutating func ingest(_ incoming: ClipboardItem, now: Date, sessionRetainedIDs: Set<UUID> = []) throws -> IngestResult {
         guard incoming.payloadByteCount <= settings.captureByteLimit else { throw LibraryError.captureTooLarge }
@@ -158,7 +297,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
     public mutating func deleteEverywhere(_ id: UUID) {
         items.removeAll { $0.id == id }; for index in stacks.indices { stacks[index].memberships.removeAll { $0.itemID == id } }; if lastUserCopyID == id { lastUserCopyID = nil }
     }
-    @discardableResult public mutating func deleteAll() -> Set<UUID> { let ids = Set(items.map(\.id)); items.removeAll(); stacks.removeAll(); lastUserCopyID = nil; return ids }
+    @discardableResult public mutating func deleteAll() -> Set<UUID> { let ids = Set(items.map(\.id)); items.removeAll(); stacks.removeAll(); snippets = nil; lastUserCopyID = nil; return ids }
     public func persistentSnapshot() -> LibraryState {
         var snapshot = self
         if settings.retention == .ramOnly { snapshot.items = items.filter { isSaved($0.id) }; for index in snapshot.items.indices { snapshot.items[index].isRecent = false }; snapshot.lastUserCopyID = nil }

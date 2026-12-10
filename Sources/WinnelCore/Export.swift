@@ -20,9 +20,9 @@ public enum ExportBuilder {
     private struct JSONDocument: Encodable { let schemaVersion: Int; let title: String; let items: [JSONItem] }
     private struct JSONItem: Encodable {
         let id: UUID; let kind: ClipKind; let copiedAt: Date; let source: SourceApplication
-        let text: String?; let associatedURL: String?; let files: [FileReference]; let imageAsset: String?
+        let text: String?; let note: String?; let tags: [String]?; let associatedURL: String?; let files: [FileReference]; let imageAsset: String?
     }
-    public static func make(entries: [ExportEntry], title: String, format: ExportFormat, includeImages: Bool = false) throws -> ExportDocument {
+    public static func make(entries: [ExportEntry], title: String, format: ExportFormat, includeImages: Bool = false, includeAnnotations: Bool = true) throws -> ExportDocument {
         try Task.checkCancellation()
         guard !entries.isEmpty else { throw ExportError.emptySelection }
         var assets: [String: Data] = [:]
@@ -37,12 +37,16 @@ public enum ExportBuilder {
                 let name = entry.item.id.uuidString.lowercased() + "." + choice.1
                 assets[name] = data; imageAsset = "assets/" + name
             }
+            let note = includeAnnotations ? entry.item.note.flatMap { $0.isEmpty ? nil : $0 } : nil
+            let tags = includeAnnotations ? entry.item.tags.flatMap { $0.isEmpty ? nil : $0 } : nil
             jsonItems.append(.init(id: entry.item.id, kind: entry.item.kind, copiedAt: entry.item.copiedAt, source: entry.item.source,
-                                   text: entry.payload.plainText, associatedURL: entry.associatedURL, files: entry.payload.fileReferences, imageAsset: imageAsset))
+                                   text: entry.payload.plainText, note: note, tags: tags, associatedURL: entry.associatedURL, files: entry.payload.fileReferences, imageAsset: imageAsset))
             if let text = entry.payload.plainText { markdown += text + "\n\n" }
             else if entry.item.kind == .richText { markdown += "Rich text (no plain-text representation)\n\n" }
             if let imageAsset { markdown += "![Saved image](" + imageAsset + ")\n\n" }
             else if entry.item.kind == .image { markdown += "Image (asset not included)\n\n" }
+            if let note { markdown += "Note: " + note + "\n\n" }
+            if let tags { markdown += "Tags: " + tags.map { "#" + $0 }.joined(separator: ", ") + "\n\n" }
             if let link = entry.associatedURL { markdown += "Associated URL: " + link + "\n\n" }
             for file in entry.payload.fileReferences {
                 markdown += "- File reference: `" + file.urlString.replacingOccurrences(of: "`", with: "\\`").replacingOccurrences(of: "\n", with: "\\n") + "` — " + file.availability.rawValue + "; contents not included\n"

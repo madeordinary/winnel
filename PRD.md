@@ -2,13 +2,13 @@
 
 | Field | Value |
 |---|---|
-| Version | 1.4 — optional updates through Sparkle (owner decision 2026-12-02); 1.3 retrieval conveniences and all safety and release gates retained |
-| Readiness | Ready for Phase 0 feasibility and implementation planning; technical release gates are unverified |
+| Version | 1.5 — v0.2 Local Expansion roadmap (Waves 1–4, owner decision 2026-12-09); optional updates through Sparkle (1.4) and all v0.1 safety, encryption and release gates retained |
+| Readiness | v0.1 shipped (signed/notarized through v0.1.3); Wave 1 (`v0.2.0`) approved for implementation, Waves 2–4 planned |
 | Owner | Made Ordinary |
 | Public name | Winnel by Made Ordinary — approved 2026-10-01. Final naming checks remain outstanding; see [naming review](docs/naming-review.md). |
 | Platform | Apple silicon Mac; deployment target macOS 14.0 |
 | Technology | Native Swift, SwiftUI and AppKit |
-| Release | Free, open-source v0.1; direct signed/notarized download |
+| Release | Free, open-source v0.1 / v0.2; direct signed/notarized download |
 | Supersedes | 2026-09-26 Stack discussion draft (historical; this document is canonical) |
 
 ## 1. Product and audience
@@ -53,6 +53,8 @@ A freshly opened palette appears on the display containing the pointer, falling 
 
 Outside v0.1: OCR, browser extensions, automatic source-page discovery, text expansion/templates, cloud or iCloud sync, shared libraries, generative AI, audio/video storage, automatic form filling, automatic submission and a notch surface. No calendar, microphone or screen recording access is required. Intel builds and an App Store edition are later decisions.
 
+Selected local-only items from that v0.1 exclusion list enter the **v0.2 Local Expansion** roadmap below under strict privacy and permission boundaries: explicit-copy local templates/snippets (Wave 1, never global auto-typing or keystroke monitoring), on-device Vision OCR (Wave 2, on-demand plus an opt-in background toggle off by default), an ephemeral floating drop shelf (Wave 3), and an opt-in top-edge/notch pill surface (Wave 4, off by default). Cloud or iCloud sync, accounts, telemetry, remote AI/inference, browser extensions, automatic source-page scraping, global text-expansion keylogging, audio/video storage, automatic form filling, automatic submission, and default Input Monitoring or Screen Recording permissions remain out of scope across v0.2.
+
 Direct paste remains part of the release requirements for a documented supported-app set. A per-app manual fallback is normal. Failure to demonstrate a viable supported-app set blocks that release claim and requires a scope revision; it is not permission to silently remove the feature.
 
 ## 4. Native interface and everyday flows
@@ -87,7 +89,7 @@ Settings records key combinations for Open and Next, with reset defaults and fee
 | C-04 Provenance | Store copy time and source-app attribution when reasonably established; label inferred attribution and use Unknown when uncertain. Ordinary copied text often has no page URL: never invent one, scrape a browser tab, or infer a citation from nearby clips. A user can explicitly associate a copied URL with a stack item. |
 | C-05 Exclusions | Match applications using stable identity. Check foreground/source evidence conservatively; uncertain attribution during an excluded-app transition is skipped. Exclusions and source inference are best-effort boundaries; Pause is the clear option when the user needs all capture stopped. No blanket promise to skip every password. |
 | C-06 Deduplication | Consecutive identical user copies may share payload storage but record the latest actual copy time. Search, viewing or app-generated paste does not renew expiration. Rich representations and file identities are part of equality. |
-| C-07 Search | Search captured text, stack names and known metadata locally. No image OCR or semantic inference. Highlight matching text and show content type and timestamp. Indexes/previews obey the same encryption and deletion rules as payloads. |
+| C-07 Search | Search captured text, item notes, item tags (`#tag` exact tag matching and general queries), stack names and known metadata locally. No semantic inference or remote indexing; Wave 2 adds optional on-device Vision OCR text indexing (off by default). Highlight matching text and show content type and timestamp. Indexes/previews obey the same encryption and deletion rules as payloads. |
 | C-08 Saved stacks | Create, rename, reorder, pin, remove membership and delete. An item may belong to several stacks without duplicating its payload. Removing a membership affects only that stack. Global deletion states all affected locations. |
 | C-09 Limits | Expire eligible recent entries by age, count and storage budget, oldest first. Pins/saved items are never silently evicted. If saved data fills the budget, capture pauses with a management action. Enforce the 20 MiB serialized input-payload limit before content decoding, indexing and persistence. Clipboard-provider retrieval may allocate data before its size is known; perform retrieval off the UI thread, serialize it, discard oversized results and document that OS/provider boundary. Derived text/file metadata must also fit the final 20 MiB serialized retained-payload limit before indexing and persistence. Establish independent decoded-image limits and preview-cache budgets. See the approved [C-09 decision](docs/decisions/002-capture-allocation-feasibility.md). |
 | C-10 Direct paste | Optional, compatible-app-only behavior as specified below. Permission loss immediately falls back to explicit Copy. No automatic retries into a different target and no form submission. |
@@ -106,10 +108,10 @@ Selecting Copy or Paste deliberately replaces the system clipboard. v0.1 does no
 
 ### Retention and deletion contract
 
-- Retention choices are 1 hour, 24 hours, 7 days, or clear-on-quit (RAM-only recent history). Count/storage caps still apply. Saved stacks and pins are deliberate persistent exceptions.
-- Clear Recent clears the recent view and releases content not retained by pins or stacks. It leaves saved content intact and says so.
-- Removing a final saved reference returns an item to recent storage only if its actual copy timestamp remains within the configured retention window; otherwise it is purged.
-- Delete Everywhere removes the selected item and all references from app-managed data after stating the affected stacks. Delete All Data clears content, indexes, previews and pending queues; settings may remain. Key handling must account for the active store and later recapture.
+- Retention choices are 1 hour, 24 hours, 7 days, or clear-on-quit (RAM-only recent history). Count/storage caps still apply. Saved stacks, pins and saved snippets are deliberate persistent exceptions. Adding a note or tag to an unsaved recent item does not implicitly pin it; the UI notes expiry and offers one-click pinning.
+- Clear Recent clears the recent view and releases content not retained by pins or stacks. It leaves saved content and saved snippets intact and says so.
+- Removing a final saved reference returns an item to recent storage only if its actual copy timestamp remains within the configured retention window; otherwise it is purged along with its notes and tags.
+- Delete Everywhere removes the selected item and all references from app-managed data after stating the affected stacks. Delete All Data clears content, notes, tags, saved snippets, indexes, previews and pending queues; settings may remain. Key handling must account for the active store and later recapture.
 - Startup/wake enforces expiration before showing search results. Crashes and reboot cannot revive expired recent entries.
 - Clearing app history does not erase the system clipboard, previous exports, backups or original files. A separate explicit Clear System Clipboard action is available; it must not clear a newer clipboard change than the user approved.
 - Deletion means removal from active app-managed storage and its journal/cache lifecycle. No forensic erasure guarantee is made for SSDs, OS snapshots or backups. Key deletion is not a promise that existing exported plaintext becomes inaccessible.
@@ -131,7 +133,7 @@ Optional update checks may contact documented release infrastructure; manual che
 - SwiftUI: onboarding, settings, saved-stack library and reusable views.
 - AppKit: NSPasteboard integration, menu-bar item, panel lifecycle, shortcuts, focus restoration and compatible paste dispatch.
 - A single app process, with capture, storage, search, export and presentation separated into testable components. Expensive work runs off the main thread. The only exception is Sparkle's bundled installer helper, which runs during an update the user confirmed and then exits; it is not a daemon.
-- Entities: ClipboardItem (typed payload, timestamps, provenance), Stack, ordered StackMembership, Pin, ephemeral PasteQueue and Settings. Persisted schema is versioned and migrations are recoverable.
+- Entities: ClipboardItem (typed payload, timestamps, provenance, optional encrypted note and tags), SavedSnippet (explicit-copy local template), Stack, ordered StackMembership, Pin, ephemeral PasteQueue and Settings. Persisted schema is versioned and migrations are recoverable. Additive optional v0.2 fields within schema v1 decode existing v0.1 manifests without rewriting unchanged ciphertext; once Wave 1 metadata (`note`, `tags`, `snippets`) is saved, compatibility is upgrade-only (older v0.1 writers omit unknown fields on their next save).
 - Select an established local encrypted-storage implementation in Phase 0. Record the exact dependency versions, license and key/backup behavior before persisting real user content.
 - Swift 6 language/concurrency direction with a pinned supported Xcode/SDK version in the project. Runtime APIs remain availability-checked against macOS 14. No embedded Python, Node, Electron or required inference runtime.
 - Original source uses MIT. Reusing permissive projects requires preserving notices; copyleft dependencies cannot be casually relabeled MIT. Maintain dependency/license inventory and build instructions. Each app gets its own repository and storage keys; no shared permissions or content store with Within.
@@ -153,18 +155,30 @@ Initial product budgets are targets to measure, not existing benchmark results. 
 
 Product validation uses voluntary dogfood feedback rather than installed analytics: a new user retrieves an earlier copy within three minutes, and repeated users find saved groups useful during at least one real weekly workflow. Record actual research results before making adoption claims.
 
-## 9. Delivery plan and feasibility decisions
+## 9. v0.2 Local Expansion roadmap
+
+Every wave of the v0.2 Local Expansion keeps all user content and expansion features **100% local and offline-only** using native macOS frameworks and Winnel's existing AES-GCM encrypted local vault. Optional Sparkle update checks (off by default, user-confirmed download/install) remain the sole optional network path. Zero cloud, accounts, telemetry, remote AI, global keylogging / Input Monitoring, or default Screen Recording permissions are added.
+
+| Wave | Target release | Scope and local-only boundary |
+|---|---|---|
+| Wave 1 | `v0.2.0` | **Power Clipboard Actions, Notes/Tags, Quick Snippets & Atomic Copy & Pin.** Expanded deterministic local text transforms (grouped case/whitespace, line sort/dedupe, JSON pretty/minify, tracking-parameter URL cleaning, URL-to-Markdown link, Markdown stripping) with bounded inputs and untouched clipboard on failure. Optional encrypted per-item notes and `#tags` with explicit Save, tag filtering, exact `#tag` search, and optional inclusion in exports. Explicit-copy-only local Snippets/Templates supporting single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` (no global auto-typing; `{{clipboard}}` enforces strict plain-text-only reading, capture permission, all-item blocked-marker checks, settled non-excluded provenance when exclusions exist, and pre-write race recheck). Atomic Copy & Pin inside one FIFO repository transaction. |
+| Wave 2 | `v0.2.1` | **On-Device Vision OCR.** Apple `VNRecognizeTextRequest` (local on-device only, no model downloads). Always available on demand per image clip ("Extract Text" / "Copy Text from Image"), plus an opt-in background OCR indexing toggle (off by default) to protect idle CPU/battery budgets. Extracted OCR text obeys the same encryption, storage budget, and deletion rules as clip payloads. |
+| Wave 3 | `v0.2.2` | **Floating Drop Shelf / File Basket.** Ephemeral drag-and-drop staging shelf for files, images, and text clips kept in RAM by default (clears automatically on quit, lock, sleep, or user switch). Includes explicit one-click "Save to Stack" to persist staged references/items into the encrypted vault, plus local file-reference/drag-out ergonomics without reading arbitrary file contents into storage unless explicitly staged within capture limits. |
+| Wave 4 | `v0.2.3` | **Optional Notch / Top-Edge Pill Surface.** Opt-in compact top-edge / notch trigger and drop target (off by default) for built-in MacBook displays with notch geometry, respecting multi-display layouts, Reduce Motion, Increase Contrast, keyboard access, and VoiceOver. Never requires Screen Recording or Input Monitoring. |
+
+## 10. Delivery plan and feasibility decisions
 
 1. **Phase 0 — prove platform behavior.** Validate clipboard consent on each supported OS; capture/source/exclusion limits; multi-type/file behavior; focus-safe paste and queue dispatch; encrypted storage/key recovery; shortcuts and VoiceOver. Produce a tested compatibility matrix, dependency decision and performance baseline. Use synthetic data. No feature is declared reliable merely because an API exists.
 2. **Core alpha.** Capture, history, search, pins, pause, exclusions and manual Copy. Demonstrate expiration and encrypted persistence before regular private-data dogfooding.
 3. **Workflow beta.** Saved stacks, combine/export, direct paste and explicit queue; complete the lifecycle and accessibility tests. Dogfood for two weeks with voluntary reports.
 4. **Public v0.1.** Close release gates, complete final naming checks for Winnel, sign/notarize and publish source/builds. Domain/branding choices must not reshape stable data IDs after beta.
+5. **v0.2 Local Expansion (Waves 1–4).** Ship each wave sequentially with full offline verification, privacy/permission invariants, independent diff review, and signed/notarized builds before enabling the next wave.
 
-Feasibility failures are recorded with evidence and a proposed PRD amendment. They do not silently authorize remote processing, expanded permissions or dropping launch functionality. Future options include OCR, explicit local-model transforms, private sync and an iOS share extension. They require their own scope decision.
+Feasibility failures are recorded with evidence and a proposed PRD amendment. They do not silently authorize remote processing, expanded permissions or dropping launch functionality. Beyond v0.2, future options such as explicit local-model transforms, private sync or an iOS share extension require their own scope decision.
 
-## 10. Sources and decision record
+## 11. Sources and decision record
 
-Finalized decisions: recent recovery plus deliberate saved stacks; 24-hour/200-item recent limit; optional Accessibility offered during onboarding; saved stacks, deterministic combine, direct paste and explicit sequential use in launch scope; English/Apple silicon first; no generative AI or sync in v0.1. The product name is Winnel. Final naming checks remain a release task, not an unresolved product boundary.
+Finalized decisions: recent recovery plus deliberate saved stacks; 24-hour/200-item recent limit; optional Accessibility offered during onboarding; saved stacks, deterministic combine, direct paste and explicit sequential use in launch scope; English/Apple silicon first; no generative AI or cloud sync; v0.2 Local Expansion (Waves 1–4) approved 2026-12-09 with strict 100% local/offline user-content boundaries (Sparkle retained as the sole optional user-authorized update path). The product name is Winnel. Final naming checks remain a release task, not an unresolved product boundary.
 
 C-09 retains the single-process architecture with an explicit boundary: provider retrieval can allocate an oversized item before its size is available. This accepted technical limitation does not establish OS compatibility or change the direct-paste and accessibility gates. See ADR 002.
 

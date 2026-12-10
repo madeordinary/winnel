@@ -96,6 +96,11 @@ import WinnelCore
         conflictModel.paletteShortcutIssue = .fallbackActive(saved: .legacyPalette, active: .palette)
         conflictModel.systemHotKeys = [.legacyPalette]
         conflictModel.markLibraryReadyForDiagnostics()
+        let snippetsModel = AppModel(fixtureMode: true)
+        snippetsModel.state = model.state
+        snippetsModel.markLibraryReadyForDiagnostics()
+        snippetsModel.libraryScope = .snippets
+        snippetsModel.selectedSnippetID = snippetsModel.state.effectiveSnippets.first?.id
         // A full library keeps its management tools; an unreadable one locks edits.
         let fullModel = AppModel(fixtureMode: true)
         fullModel.state = model.state
@@ -114,7 +119,11 @@ import WinnelCore
                 ("palette", .init(width: 780, height: 540), AnyView(PaletteView(model: model, initialPresentation: .cards))),
                 ("palette-preview", .init(width: 820, height: 540), AnyView(PaletteView(model: previewModel, initialPresentation: .cards))),
                 ("palette-list", .init(width: 780, height: 540), AnyView(PaletteView(model: model, initialPresentation: .list))),
+                ("palette-snippets", .init(width: 780, height: 540), AnyView(PaletteView(model: snippetsModel, initialPresentation: .cards))),
+                ("annotation-editor", .init(width: 490, height: 480), AnyView(AnnotationEditorSheet(model: model, itemID: item.id))),
+                ("snippet-editor", .init(width: 540, height: 500), AnyView(SnippetEditorSheet(model: snippetsModel, target: .create))),
                 ("library", .init(width: 1080, height: 700), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id, initialMemberID: member.id))),
+                ("library-snippets", .init(width: 1080, height: 700), AnyView(LibraryView(model: snippetsModel, initialScope: .snippets))),
                 ("library-cards", .init(width: 1080, height: 700), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id))),
                 ("library-list", .init(width: 900, height: 500), AnyView(LibraryView(model: libraryModel, initialStackID: stack.id, initialMemberID: member.id, initialPresentation: .list))),
                 ("library-empty", .init(width: 900, height: 500), AnyView(LibraryView(model: emptyLibraryModel))),
@@ -256,9 +265,16 @@ import WinnelCore
             else if kind == .image { text = "PNG image · 1600 × \(900 + index)" }
             else if index % 12 == 4 { text = sampleColors[(index / 12) % sampleColors.count] }
             else { text = "Synthetic entry \(index): A small example excerpt for local search and saved stacks." }
-            items.append(.init(copiedAt: now.addingTimeInterval(-Double(index) * 10), source: .init(bundleIdentifier: "org.madeordinary.winnel.fixture", name: "Winnel Synthetic Fixture", confidence: .inferred), kind: kind, textPreview: text, payloadByteCount: 256, fingerprint: "synthetic-\(index)", isRecent: index < 200))
+            let note: String? = index == 3 ? "Synthetic review note for Wave 1 diagnostics" : nil
+            let tags: [String]? = index == 3 ? ["swift", "release"] : (index == 2 ? ["docs"] : nil)
+            items.append(.init(copiedAt: now.addingTimeInterval(-Double(index) * 10), source: .init(bundleIdentifier: "org.madeordinary.winnel.fixture", name: "Winnel Synthetic Fixture", confidence: .inferred), kind: kind, textPreview: text, payloadByteCount: 256, fingerprint: "synthetic-\(index)", isRecent: index < 200, note: note, tags: tags))
         }
         let stacks = stride(from: 200, to: 1200, by: 50).map { start in SavedStack(name: "Synthetic collection \((start - 200) / 50 + 1)", memberships: items[start..<start + 50].map { .init(itemID: $0.id) }) }
-        return LibraryState(items: items, stacks: stacks, settings: settings)
+        let snippets = [
+            SavedSnippet(title: "Daily Standup Note", body: "## {{date}}\n- Yesterday:\n- Today:\n- Blockers:", createdAt: now.addingTimeInterval(-3600), updatedAt: now.addingTimeInterval(-600)),
+            SavedSnippet(title: "Quote Clipboard", body: "> {{clipboard}}\n— Noted {{datetime}}", createdAt: now.addingTimeInterval(-7200), updatedAt: now.addingTimeInterval(-1200)),
+            SavedSnippet(title: "Local Timestamp", body: "[{{date}} {{time}}]", createdAt: now.addingTimeInterval(-10800), updatedAt: now.addingTimeInterval(-1800))
+        ]
+        return LibraryState(items: items, stacks: stacks, settings: settings, snippets: snippets)
     }
 }

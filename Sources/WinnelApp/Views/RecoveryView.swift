@@ -18,7 +18,7 @@ struct RecoveryView: View {
     private var summary: String {
         switch kind {
         case .unreadable: String(localized: "Your saved items haven’t been changed. Capture, settings and edits are paused until the library opens, so nothing can overwrite it.", bundle: L10n.bundle)
-        case .storageFull: String(localized: "Pins and stacks are safe. Capture is paused until there is room. Clear recent history or remove saved items you no longer need, then try again.", bundle: L10n.bundle)
+        case .storageFull: String(localized: "Pins, stacks and saved snippets are safe. Capture is paused until there is room. Clear recent history or remove saved items you no longer need, then try again.", bundle: L10n.bundle)
         case .cleanupFailed, .actionFailed: model.recoveryMessage ?? String(localized: "Existing content is preserved. Try again.", bundle: L10n.bundle)
         }
     }
@@ -80,7 +80,7 @@ struct RecoveryView: View {
             Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}
             Button(String(localized: "Erase Library", bundle: L10n.bundle), role: .destructive) { model.resetStorageAfterConfirmation() }
         } message: {
-            Text(String(localized: "This removes existing app-managed data, including saved stacks and pins. Export an encrypted copy first if you might need it. No existing Keychain credentials are changed without this explicit reset.", bundle: L10n.bundle))
+            Text(String(localized: "This removes existing app-managed data, including saved stacks, pins and saved snippets. Export an encrypted copy first if you might need it. No existing Keychain credentials are changed without this explicit reset.", bundle: L10n.bundle))
         }
     }
 }

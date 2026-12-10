@@ -5,8 +5,8 @@ import WinnelCore
 /// Saved Stacks through one clean top pill bar, with full-width visual cards, drag-to-reorder,
 /// drag-onto-stack-pill filing, toolbar search/filters, and a collapsible right-hand inspector.
 struct LibraryView: View {
-    private struct StackSheetTarget: Identifiable, Equatable { let id: UUID }
-    private struct AssociationTarget: Identifiable, Equatable {
+    struct StackSheetTarget: Identifiable, Equatable { let id: UUID }
+    struct AssociationTarget: Identifiable, Equatable {
         let stackID: UUID
         let itemID: UUID
         var id: String { "\(stackID.uuidString)-\(itemID.uuidString)" }
@@ -17,9 +17,13 @@ struct LibraryView: View {
     @State private var memberID: UUID?
     @State private var kindFilter: ClipKind?
     @State private var appFilter: String?
+    @State private var tagFilter: String?
     @State private var create = false
     @State private var renameTarget: StackSheetTarget?
     @State private var associationTarget: AssociationTarget?
+    @State private var annotateTarget: ItemSheetTarget?
+    @State private var snippetEditorTarget: SnippetSheetTarget?
+    @State private var deleteSnippetTarget: SavedSnippet?
     @State private var deleteStackTarget: StackSheetTarget?
     @State private var deleteTargetItem: ClipboardItem?
     @State private var unpinTargetItem: ClipboardItem?
@@ -37,9 +41,11 @@ struct LibraryView: View {
         var label: String { self == .cards ? String(localized: "Cards", bundle: L10n.bundle) : String(localized: "List", bundle: L10n.bundle) }
     }
 
-    init(model: AppModel, initialStackID: UUID? = nil, initialMemberID: UUID? = nil, initialPresentation: MemberPresentation = .cards) {
+    init(model: AppModel, initialScope: LibraryScope? = nil, initialStackID: UUID? = nil, initialMemberID: UUID? = nil, initialPresentation: MemberPresentation = .cards) {
         self.model = model
-        if let initialStackID {
+        if let initialScope {
+            _scope = State(initialValue: initialScope)
+        } else if let initialStackID {
             _scope = State(initialValue: .stack(initialStackID))
         } else if let firstStack = model.state.stacks.first?.id {
             _scope = State(initialValue: .stack(firstStack))
@@ -64,6 +70,7 @@ struct LibraryView: View {
         case .recent: return model.state.recentItems
         case .pinned: return model.state.items.filter(\.isPinned).sorted { $0.copiedAt > $1.copiedAt }
         case .all: return model.state.items.sorted { $0.copiedAt > $1.copiedAt }
+        case .snippets: return []
         case .stack(let id):
             guard let stack = model.state.stacks.first(where: { $0.id == id }) else { return [] }
             return stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
@@ -78,7 +85,15 @@ struct LibraryView: View {
         }
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
         if let appFilter { items = items.filter { $0.source.bundleIdentifier == appFilter } }
+        if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
         return items
+    }
+    private var displayedSnippets: [SavedSnippet] {
+        model.state.searchSnippets(model.librarySearchQuery)
+    }
+    private var selectedSnippet: SavedSnippet? {
+        guard let id = model.librarySelectedSnippetID else { return nil }
+        return displayedSnippets.first { $0.id == id }
     }
     private var stackCanCombine: Bool {
         guard let stack else { return false }
@@ -94,132 +109,123 @@ struct LibraryView: View {
         case .recent: String(localized: "History", bundle: L10n.bundle)
         case .pinned: String(localized: "Pinned", bundle: L10n.bundle)
         case .all: String(localized: "All Clips", bundle: L10n.bundle)
+        case .snippets: String(localized: "Snippets", bundle: L10n.bundle)
         case .stack: stack?.name ?? String(localized: "Library", bundle: L10n.bundle)
         }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topCollectionBar
-            Divider().opacity(0.6)
-            HStack(spacing: 0) {
-                detailContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if inspectorVisible {
-                    Divider().opacity(0.6)
-                    memberDetail
-                        .frame(width: 312)
-                        .frame(maxHeight: .infinity)
+        libraryBase
+            .modifier(libraryObservers)
+            .modifier(librarySheets)
+            .modifier(libraryAlerts)
+    }
+
+    private var isUnreadableRecovery: Bool {
+        model.editsLocked && model.recoveryMessage != nil
+    }
+
+    private var libraryBase: some View {
+        Group {
+            if isUnreadableRecovery {
+                ScrollView {
+                    RecoveryView(model: model)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            } else {
+                VStack(spacing: 0) {
+                    topCollectionBar
+                    Divider().opacity(0.6)
+                    HStack(spacing: 0) {
+                        detailContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if inspectorVisible {
+                            Divider().opacity(0.6)
+                            if scope == .snippets {
+                                snippetDetail
+                                    .frame(width: 312)
+                                    .frame(maxHeight: .infinity)
+                            } else {
+                                memberDetail
+                                    .frame(width: 312)
+                                    .frame(maxHeight: .infinity)
+                            }
+                        }
+                    }
+                }
+                .disabled(model.editsLocked)
             }
         }
         .background(WinnelStyle.panelSurface(for: scheme))
-        .navigationTitle(headerTitle)
-        .navigationSubtitle(L10n.itemCount(displayedItems.count))
-        .toolbar { toolbarContent }
+        .navigationTitle(isUnreadableRecovery ? String(localized: "Recovery", bundle: L10n.bundle) : headerTitle)
+        .navigationSubtitle(isUnreadableRecovery ? "" : (scope == .snippets ? String(localized: "\(displayedSnippets.count) snippets", bundle: L10n.bundle) : L10n.itemCount(displayedItems.count)))
+        .toolbar {
+            if !isUnreadableRecovery {
+                toolbarContent
+            }
+        }
         .background(reorderShortcuts)
-        .disabled(model.editsLocked)
         .frame(minWidth: 780, minHeight: 500).tint(WinnelStyle.accent)
-        .onAppear { syncInspectedItem() }
-        .onDisappear {
-            model.libraryInspectedItemID = nil
-            model.librarySearchQuery = ""
+    }
+
+    private var libraryObservers: some ViewModifier {
+        LibraryObserversModifier(
+            model: model,
+            scope: $scope,
+            memberID: $memberID,
+            tagFilter: $tagFilter,
+            inspectorVisible: $inspectorVisible,
+            displayedItemIDs: displayedItems.map(\.id),
+            displayedSnippetIDs: displayedSnippets.map(\.id),
+            combineTarget: $combineTarget,
+            exportTarget: $exportTarget,
+            renameTarget: $renameTarget,
+            associationTarget: $associationTarget,
+            deleteStackTarget: $deleteStackTarget,
+            annotateTarget: $annotateTarget,
+            snippetEditorTarget: $snippetEditorTarget,
+            deleteSnippetTarget: $deleteSnippetTarget,
+            syncInspectedItem: syncInspectedItem
+        )
+    }
+
+    private var librarySheets: some ViewModifier {
+        LibrarySheetsModifier(
+            model: model,
+            create: $create,
+            renameTarget: $renameTarget,
+            associationTarget: $associationTarget,
+            annotateTarget: $annotateTarget,
+            snippetEditorTarget: $snippetEditorTarget,
+            combineTarget: $combineTarget,
+            exportTarget: $exportTarget
+        )
+    }
+
+    private var libraryAlerts: some ViewModifier {
+        LibraryAlertsModifier(
+            model: model,
+            scope: $scope,
+            memberID: $memberID,
+            deleteSnippetTarget: $deleteSnippetTarget,
+            deleteStackTarget: $deleteStackTarget,
+            unpinTargetItem: $unpinTargetItem,
+            confirmRemoveMember: $confirmRemoveMember,
+            deleteTargetItem: $deleteTargetItem,
+            removeSelectedMember: removeSelectedMember
+        )
+    }
+
+    private func selectScope(_ next: LibraryScope) {
+        guard scope != next else { return }
+        if scope == .snippets {
+            model.librarySelectedSnippetID = nil
+            model.libraryViewingSnippets = false
+            model.cancelPendingClipboardAction()
+        } else if next == .snippets {
+            model.libraryViewingSnippets = true
         }
-        .onChange(of: inspectorVisible) { _, _ in syncInspectedItem() }
-        .onChange(of: displayedItems.map(\.id)) { _, ids in
-            if let current = memberID, !ids.contains(current) {
-                memberID = nil
-                model.clearSelectionIfMatching(current)
-            }
-            syncInspectedItem()
-        }
-        .onChange(of: model.state.stacks.map(\.id)) { _, ids in
-            if let target = combineTarget, let stackID = target.stackID, !ids.contains(stackID) { combineTarget = nil }
-            if let target = exportTarget, !ids.contains(target.id) { exportTarget = nil }
-            if let target = renameTarget, !ids.contains(target.id) { renameTarget = nil }
-            if let target = associationTarget, !ids.contains(target.stackID) { associationTarget = nil }
-            if let target = deleteStackTarget, !ids.contains(target.id) { deleteStackTarget = nil }
-            if case .stack(let current) = scope, !ids.contains(current) {
-                scope = ids.first.map { .stack($0) } ?? .recent
-            }
-        }
-        .onChange(of: memberID) { _, id in
-            guard let id, let item = displayedItems.first(where: { $0.id == id }) else {
-                syncInspectedItem()
-                return
-            }
-            model.selectedIDs = [item.id]; model.selectionOrder = [item.id]
-            inspectorVisible = true
-            model.libraryInspectedItemID = item.id
-            model.loadPreview(item.id)
-        }
-        .onChange(of: model.selectedIDs) { _, ids in
-            if let memberID, ids != [memberID] { self.memberID = nil }
-            syncInspectedItem()
-        }
-        .onChange(of: scope) { _, _ in
-            if let current = memberID {
-                memberID = nil
-                model.clearSelectionIfMatching(current)
-            }
-            syncInspectedItem()
-        }
-        .sheet(isPresented: $create) {
-            NamedTextSheet(title: String(localized: "New saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { name in
-                model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name)
-            }
-        }
-        .sheet(item: $renameTarget) { target in
-            NamedTextSheet(title: String(localized: "Rename stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Save", bundle: L10n.bundle), initialValue: model.state.stacks.first(where: { $0.id == target.id })?.name ?? "") {
-                model.renameStack(target.id, name: $0)
-            }
-        }
-        .sheet(item: $associationTarget) { target in
-            AssociationSheet(model: model, stackID: target.stackID, itemID: target.itemID)
-        }
-        .sheet(item: $combineTarget) { target in
-            CombinationSheet(model: model, initialToken: target.id, stackID: target.stackID)
-        }
-        .sheet(item: $exportTarget) { target in
-            ExportOptionsSheet(model: model, stackID: target.id)
-        }
-        .alert(String(localized: "Delete this stack?", bundle: L10n.bundle), isPresented: Binding(get: { deleteStackTarget != nil }, set: { if !$0 { deleteStackTarget = nil } })) {
-            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteStackTarget = nil }
-            Button(String(localized: "Delete stack", bundle: L10n.bundle), role: .destructive) {
-                if let target = deleteStackTarget {
-                    model.deleteStack(target.id)
-                    if case .stack(let current) = scope, current == target.id { scope = .recent }
-                }
-                deleteStackTarget = nil
-            }
-        } message: {
-            let removed = deleteStackTarget.map { model.itemsRemovedByDeletingStack($0.id) } ?? 0
-            Text(String(localized: "Only this stack is removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle) + (removed > 0 ? String(localized: " Items with no remaining saved reference or eligible recent copy will also be removed from Winnel. Items to remove: \(removed).", bundle: L10n.bundle) : ""))
-        }
-        .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: Binding(get: { unpinTargetItem != nil }, set: { if !$0 { unpinTargetItem = nil } })) {
-            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { unpinTargetItem = nil }
-            Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) {
-                if let item = unpinTargetItem { model.togglePin(item.id) }
-                unpinTargetItem = nil
-            }
-        } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }
-        .alert(String(localized: "Remove from stack and delete?", bundle: L10n.bundle), isPresented: $confirmRemoveMember) {
-            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}
-            Button(String(localized: "Remove", bundle: L10n.bundle), role: .destructive) { removeSelectedMember() }
-        } message: { Text(String(localized: "This is the item's last saved reference and it is no longer kept in recent history, so it will be removed from Winnel.", bundle: L10n.bundle)) }
-        .alert(String(localized: "Delete this item everywhere?", bundle: L10n.bundle), isPresented: Binding(get: { deleteTargetItem != nil }, set: { if !$0 { deleteTargetItem = nil } })) {
-            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteTargetItem = nil }
-            Button(String(localized: "Delete everywhere", bundle: L10n.bundle), role: .destructive) {
-                if let item = deleteTargetItem {
-                    if memberID == item.id { memberID = nil }
-                    model.deleteEverywhere(item.id)
-                }
-                deleteTargetItem = nil
-            }
-        } message: {
-            let names = deleteTargetItem.map { model.state.affectedStacks(for: $0.id).map(\.name).joined(separator: ", ") } ?? ""
-            Text(String(localized: "Remove from recent history, pins and all affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names). Original files and exports remain.", bundle: L10n.bundle))
-        }
+        scope = next
     }
 
     // MARK: Top Pill Bar
@@ -228,20 +234,24 @@ struct LibraryView: View {
         let pinnedCount = model.state.items.filter(\.isPinned).count
         let recentCount = model.state.recentItems.count
         let allCount = model.state.items.count
+        let snippetsCount = model.state.effectiveSnippets.count
         return HStack(spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     CollectionPillButton(title: "", count: pinnedCount > 0 ? pinnedCount : nil, symbol: "star.fill", isSelected: scope == .pinned) {
-                        scope = .pinned
+                        selectScope(.pinned)
                     }
                     .help(String(localized: "Pinned items", bundle: L10n.bundle))
                     .accessibilityLabel(String(localized: "Pinned, \(pinnedCount) items", bundle: L10n.bundle))
 
                     CollectionPillButton(title: String(localized: "History", bundle: L10n.bundle), count: recentCount, isSelected: scope == .recent) {
-                        scope = .recent
+                        selectScope(.recent)
                     }
                     CollectionPillButton(title: String(localized: "All", bundle: L10n.bundle), count: allCount, isSelected: scope == .all) {
-                        scope = .all
+                        selectScope(.all)
+                    }
+                    CollectionPillButton(title: String(localized: "Snippets", bundle: L10n.bundle), count: snippetsCount > 0 ? snippetsCount : nil, symbol: "doc.text", isSelected: scope == .snippets) {
+                        selectScope(.snippets)
                     }
                     ForEach(model.state.stacks) { saved in
                         CollectionPillButton(
@@ -250,7 +260,7 @@ struct LibraryView: View {
                             dotColor: saved.tint,
                             isSelected: scope == .stack(saved.id)
                         ) {
-                            scope = .stack(saved.id)
+                            selectScope(.stack(saved.id))
                         }
                         .contextMenu {
                             Button(String(localized: "Rename…", bundle: L10n.bundle)) { renameTarget = StackSheetTarget(id: saved.id) }
@@ -263,21 +273,25 @@ struct LibraryView: View {
                             return true
                         }
                     }
-                    Button { create = true } label: {
+                    Menu {
+                        Button(String(localized: "New Saved Stack…", bundle: L10n.bundle)) { create = true }
+                        Button(String(localized: "New Snippet…", bundle: L10n.bundle)) { snippetEditorTarget = .create }
+                    } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
                             .frame(width: 28, height: 28)
                             .background(WinnelStyle.inactivePill(for: scheme), in: Circle())
                     }
-                    .buttonStyle(.plain)
-                    .help(String(localized: "Create an empty named stack", bundle: L10n.bundle))
-                    .accessibilityLabel(String(localized: "New Stack", bundle: L10n.bundle))
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .tint(.secondary)
+                    .help(String(localized: "Create a saved stack or snippet", bundle: L10n.bundle))
+                    .accessibilityLabel(String(localized: "New stack or snippet", bundle: L10n.bundle))
                 }
                 .padding(.vertical, 8)
             }
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField(String(localized: "Filter…", bundle: L10n.bundle), text: $model.librarySearchQuery)
+                TextField(scope == .snippets ? String(localized: "Filter snippets…", bundle: L10n.bundle) : String(localized: "Filter or #tag…", bundle: L10n.bundle), text: $model.librarySearchQuery)
                     .textFieldStyle(.plain).font(.system(size: 12.5)).frame(width: 150)
                 if !model.librarySearchQuery.isEmpty {
                     Button { model.librarySearchQuery = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary) }
@@ -287,8 +301,11 @@ struct LibraryView: View {
             .padding(.horizontal, 10).frame(height: 28)
             .background(WinnelStyle.inactivePill(for: scheme), in: Capsule())
 
-            typeFilterMenu
-            appFilterMenu
+            if scope != .snippets {
+                typeFilterMenu
+                appFilterMenu
+                tagFilterMenu
+            }
         }
         .padding(.horizontal, 18)
         .frame(height: 46)
@@ -337,27 +354,147 @@ struct LibraryView: View {
         .accessibilityLabel(String(localized: "Filter by source app", bundle: L10n.bundle))
     }
 
+    private var tagFilterMenu: some View {
+        let tags = model.availableTags
+        return Menu {
+            Button { tagFilter = nil } label: { HStack { Text(String(localized: "All tags", bundle: L10n.bundle)); if tagFilter == nil { Image(systemName: "checkmark") } } }
+            if !tags.isEmpty {
+                Divider()
+                ForEach(tags, id: \.self) { tag in
+                    Button { tagFilter = tagFilter == tag ? nil : tag } label: { HStack { Text(verbatim: "#\(tag)"); if tagFilter == tag { Image(systemName: "checkmark") } } }
+                }
+            }
+        } label: {
+            Image(systemName: "tag")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(tagFilter != nil ? WinnelStyle.accent : .secondary)
+                .frame(width: 28, height: 28)
+                .background(tagFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .tint(tagFilter != nil ? WinnelStyle.accent : .secondary)
+        .help(tagFilter.map { String(localized: "Tag filter: #\($0)", bundle: L10n.bundle) } ?? String(localized: "Filter by tag", bundle: L10n.bundle))
+        .accessibilityLabel(String(localized: "Filter by tag", bundle: L10n.bundle))
+    }
+
     // MARK: Main Content Area
 
     @ViewBuilder private var detailContent: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let stack, !stack.memberships.isEmpty && !stackCanCombine {
-                Text(String(localized: "Combine supports text and links. This stack includes an unsupported item; you can still export the stack.", bundle: L10n.bundle))
-                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 10)
-            }
-            if displayedItems.isEmpty {
-                emptyContent
-            } else if presentation == .cards {
-                cardGrid
+            if scope == .snippets {
+                snippetsContent
             } else {
-                memberList
+                if let stack, !stack.memberships.isEmpty && !stackCanCombine {
+                    Text(String(localized: "Combine supports text and links. This stack includes an unsupported item; you can still export the stack.", bundle: L10n.bundle))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 10)
+                }
+                if displayedItems.isEmpty {
+                    emptyContent
+                } else if presentation == .cards {
+                    cardGrid
+                } else {
+                    memberList
+                }
             }
             if model.queue != nil { Divider().opacity(0.6); QueueStatusView(model: model).padding(12) }
         }
     }
 
+    @ViewBuilder private var snippetsContent: some View {
+        let snippets = displayedSnippets
+        if snippets.isEmpty {
+            VStack {
+                EmptyLibraryView(
+                    title: model.librarySearchQuery.isEmpty ? String(localized: "No snippets yet", bundle: L10n.bundle) : String(localized: "No matching snippets", bundle: L10n.bundle),
+                    description: model.librarySearchQuery.isEmpty
+                        ? String(localized: "Create reusable local templates with {{date}}, {{time}}, {{datetime}} or {{clipboard}}. Snippets stay encrypted on this Mac and expand only when copied.", bundle: L10n.bundle)
+                        : String(localized: "Try another title or body word.", bundle: L10n.bundle),
+                    symbol: model.librarySearchQuery.isEmpty ? "doc.text" : "magnifyingglass"
+                )
+                if model.librarySearchQuery.isEmpty {
+                    Button(String(localized: "New Snippet…", bundle: L10n.bundle)) { snippetEditorTarget = .create }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.bottom, 24)
+                }
+            }
+        } else {
+            GeometryReader { geo in
+                let cols = max(1, Int((geo.size.width - 40 + 14) / (210 + 14)))
+                let gridItems = Array(repeating: GridItem(.flexible(), spacing: 14), count: cols)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVGrid(columns: gridItems, spacing: 14) {
+                            ForEach(snippets) { snippet in
+                                SnippetCardView(
+                                    snippet: snippet,
+                                    query: model.librarySearchQuery,
+                                    isSelected: model.librarySelectedSnippetID == snippet.id,
+                                    isRecentlyCopied: model.lastCopiedSnippetID == snippet.id,
+                                    height: 148,
+                                    onSelect: {
+                                        model.librarySelectedSnippetID = snippet.id
+                                        inspectorVisible = true
+                                        gridFocused = true
+                                    },
+                                    onCopy: { model.copySnippet(snippet, dismissPalette: false) },
+                                    onEdit: { snippetEditorTarget = .edit(snippet.id) },
+                                    onDelete: { deleteSnippetTarget = snippet }
+                                )
+                                .id(snippet.id)
+                            }
+                        }
+                        .padding(20)
+                    }
+                    .focusable()
+                    .focused($gridFocused)
+                    .focusEffectDisabled()
+                    .onKeyPress(.leftArrow) {
+                        guard !model.editsLocked else { return .ignored }
+                        moveLibrarySnippetSelection(by: -1); return .handled
+                    }
+                    .onKeyPress(.rightArrow) {
+                        guard !model.editsLocked else { return .ignored }
+                        moveLibrarySnippetSelection(by: 1); return .handled
+                    }
+                    .onKeyPress(.upArrow) {
+                        guard !model.editsLocked else { return .ignored }
+                        moveLibrarySnippetSelection(by: -gridColumns); return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        guard !model.editsLocked else { return .ignored }
+                        moveLibrarySnippetSelection(by: gridColumns); return .handled
+                    }
+                    .onKeyPress(.space) {
+                        guard !model.editsLocked, !snippets.isEmpty else { return .ignored }
+                        if model.librarySelectedSnippetID == nil { model.librarySelectedSnippetID = snippets[0].id; inspectorVisible = true }
+                        else { inspectorVisible.toggle() }
+                        return .handled
+                    }
+                    .onKeyPress(.return) {
+                        guard !model.editsLocked else { return .ignored }
+                        if let current = model.librarySelectedSnippetID,
+                           let snippet = snippets.first(where: { $0.id == current }) {
+                            model.copySnippet(snippet, dismissPalette: false)
+                        } else if let first = snippets.first {
+                            model.librarySelectedSnippetID = first.id; inspectorVisible = true
+                        } else { return .ignored }
+                        return .handled
+                    }
+                    .accessibilityLabel(String(localized: "Saved local snippets", bundle: L10n.bundle))
+                    .accessibilityHint(String(localized: "Use arrow keys to select a snippet, Space to toggle the inspector, or Return to copy.", bundle: L10n.bundle))
+                    .onAppear {
+                        gridColumns = cols
+                        if let id = model.librarySelectedSnippetID { proxy.scrollTo(id, anchor: .center) }
+                    }
+                    .onChange(of: cols) { _, newCols in gridColumns = newCols }
+                    .onChange(of: model.librarySelectedSnippetID) { _, id in if let id { proxy.scrollTo(id, anchor: .center) } }
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var emptyContent: some View {
-        if !model.librarySearchQuery.isEmpty || kindFilter != nil || appFilter != nil {
+        if !model.librarySearchQuery.isEmpty || kindFilter != nil || appFilter != nil || tagFilter != nil {
             VStack {
                 EmptyLibraryView(
                     title: String(localized: "No matching items", bundle: L10n.bundle),
@@ -365,7 +502,7 @@ struct LibraryView: View {
                     symbol: "magnifyingglass"
                 )
                 Button(String(localized: "Clear filters", bundle: L10n.bundle)) {
-                    model.librarySearchQuery = ""; kindFilter = nil; appFilter = nil
+                    model.librarySearchQuery = ""; kindFilter = nil; appFilter = nil; tagFilter = nil
                 }.padding(.bottom, 24)
             }
         } else if case .stack = scope {
@@ -390,11 +527,20 @@ struct LibraryView: View {
     }
 
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
-            Picker(String(localized: "View", bundle: L10n.bundle), selection: $presentation) {
-                Label(MemberPresentation.cards.label, systemImage: "square.grid.2x2").tag(MemberPresentation.cards)
-                Label(MemberPresentation.list.label, systemImage: "list.bullet").tag(MemberPresentation.list)
-            }.pickerStyle(.segmented).help(String(localized: "Show items as cards or a list", bundle: L10n.bundle))
+        if scope == .snippets {
+            ToolbarItem(placement: .primaryAction) {
+                Button { snippetEditorTarget = .create } label: {
+                    Label(String(localized: "New Snippet…", bundle: L10n.bundle), systemImage: "plus")
+                }
+                .help(String(localized: "Create a new local snippet template", bundle: L10n.bundle))
+            }
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                Picker(String(localized: "View", bundle: L10n.bundle), selection: $presentation) {
+                    Label(MemberPresentation.cards.label, systemImage: "square.grid.2x2").tag(MemberPresentation.cards)
+                    Label(MemberPresentation.list.label, systemImage: "list.bullet").tag(MemberPresentation.list)
+                }.pickerStyle(.segmented).help(String(localized: "Show items as cards or a list", bundle: L10n.bundle))
+            }
         }
         if let stack {
             ToolbarItem(placement: .primaryAction) {
@@ -478,6 +624,8 @@ struct LibraryView: View {
                                 onDelete: { deleteTargetItem = item },
                                 onCopyPlainText: { model.copyItem(item.id, asPlainText: true, dismissPalette: false) },
                                 onCopyTransform: { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) },
+                                onCopyAndPin: { model.copyAndPinItem(item.id, dismissPalette: false) },
+                                onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
                                 stacks: model.state.stacks,
                                 onAddToStack: { targetStackID in model.addItems([item.id], toStack: targetStackID) }
                             )
@@ -557,6 +705,17 @@ struct LibraryView: View {
         }
         inspectorVisible = true
     }
+    private func moveLibrarySnippetSelection(by delta: Int) {
+        let snippets = displayedSnippets
+        guard !snippets.isEmpty else { return }
+        if let current = model.librarySelectedSnippetID, let idx = snippets.firstIndex(where: { $0.id == current }) {
+            let next = min(max(idx + delta, 0), snippets.count - 1)
+            model.librarySelectedSnippetID = snippets[next].id
+        } else {
+            model.librarySelectedSnippetID = delta >= 0 ? snippets[0].id : snippets[snippets.count - 1].id
+        }
+        inspectorVisible = true
+    }
 
     private var memberList: some View {
         let items = displayedItems
@@ -581,10 +740,15 @@ struct LibraryView: View {
                 .listRowSeparator(.hidden)
                 .contextMenu {
                     Button(String(localized: "Copy", bundle: L10n.bundle)) { model.copyItem(item.id, dismissPalette: false) }
+                    Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { model.copyAndPinItem(item.id, dismissPalette: false) }
                     if model.canCopyPlainText(item) {
                         Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
+                        Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
+                            GroupedTransformMenuItems { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) }
+                        }
                     }
                     Divider()
+                    Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { annotateTarget = ItemSheetTarget(id: item.id) }
                     Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { requestTogglePin(item) }
                     Button(String(localized: "Delete Everywhere…", bundle: L10n.bundle), role: .destructive) { deleteTargetItem = item }
                 }
@@ -661,6 +825,11 @@ struct LibraryView: View {
                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WinnelStyle.cardBorder(for: scheme), lineWidth: 0.75))
 
                         ItemMetadataView(item: item, keptLabel: keptLabel(item))
+                        HStack(spacing: 8) {
+                            Button { annotateTarget = ItemSheetTarget(id: item.id) } label: {
+                                Label(item.hasAnnotations ? String(localized: "Edit Note & Tags…", bundle: L10n.bundle) : String(localized: "Add Note or Tags…", bundle: L10n.bundle), systemImage: "tag")
+                            }.controlSize(.small)
+                        }
                         let others = model.state.affectedStacks(for: item.id).filter { $0.id != activeStackID }.map(\.name)
                         if !others.isEmpty {
                             Text(String(localized: "Also in \(others.joined(separator: ", "))", bundle: L10n.bundle))
@@ -707,10 +876,11 @@ struct LibraryView: View {
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     if model.canCopyPlainText(item) {
                         Menu {
+                            Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { model.copyAndPinItem(item.id, dismissPalette: false) }
                             Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
                             Divider()
-                            ForEach(TextTransform.allCases, id: \.self) { transform in
-                                Button(transform.label) { model.copyItem(item.id, transform: transform, dismissPalette: false) }
+                            GroupedTransformMenuItems { transform in
+                                model.copyItem(item.id, transform: transform, dismissPalette: false)
                             }
                         } label: {
                             Image(systemName: "chevron.down")
@@ -721,8 +891,18 @@ struct LibraryView: View {
                         }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .tint(.primary)
-                        .help(String(localized: "Copy as plain text or transformed", bundle: L10n.bundle))
+                        .help(String(localized: "Copy & Pin, plain text or transformed", bundle: L10n.bundle))
                         .accessibilityLabel(String(localized: "More copy options", bundle: L10n.bundle))
+                    } else {
+                        Button { model.copyAndPinItem(item.id, dismissPalette: false) } label: {
+                            Image(systemName: "pin")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .frame(width: 30, height: 28)
+                                .background(WinnelStyle.inactivePill(for: scheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "Copy & Pin", bundle: L10n.bundle))
+                        .accessibilityLabel(String(localized: "Copy & Pin", bundle: L10n.bundle))
                     }
                 }
                 .padding(14)
@@ -732,6 +912,65 @@ struct LibraryView: View {
                 title: String(localized: "Inspect an item", bundle: L10n.bundle),
                 description: String(localized: "Select any card to preview it, copy formats, pin it or organize it into stacks.", bundle: L10n.bundle),
                 symbol: "doc.text.magnifyingglass"
+            )
+        }
+    }
+
+    @ViewBuilder private var snippetDetail: some View {
+        if let snippet = selectedSnippet {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.text").font(.system(size: 13, weight: .semibold)).foregroundStyle(WinnelStyle.accent).accessibilityHidden(true)
+                    Text(snippet.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    Spacer()
+                    Button { snippetEditorTarget = .edit(snippet.id) } label: {
+                        Image(systemName: "pencil").font(.system(size: 12))
+                    }.buttonStyle(.borderless).accessibilityLabel(String(localized: "Edit Snippet…", bundle: L10n.bundle))
+                    Button { deleteSnippetTarget = snippet } label: {
+                        Image(systemName: "trash").font(.system(size: 12))
+                    }.buttonStyle(.borderless).accessibilityLabel(String(localized: "Delete Snippet…", bundle: L10n.bundle))
+                    Button { inspectorVisible = false } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                    }.buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel(String(localized: "Close inspector", bundle: L10n.bundle))
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                Divider().opacity(0.6)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(WinnelStyle.displayText(snippet.body))
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(WinnelStyle.cardSurface(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WinnelStyle.cardBorder(for: scheme), lineWidth: 0.75))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(localized: "UPDATED", bundle: L10n.bundle)).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(.secondary)
+                            Text(snippet.updatedAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 12))
+                        }
+                        if SnippetRenderer.containsClipboardPlaceholder(snippet.body) {
+                            Label(String(localized: "Uses {{clipboard}}: inserts plain text only and skips private or excluded copies.", bundle: L10n.bundle), systemImage: "shield")
+                                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }.padding(16)
+                }
+                Divider().opacity(0.6)
+                HStack(spacing: 8) {
+                    Button { model.copySnippet(snippet, dismissPalette: false) } label: {
+                        Label(String(localized: "Copy Snippet", bundle: L10n.bundle), systemImage: "doc.on.doc")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                }
+                .padding(14)
+            }
+        } else {
+            EmptyLibraryView(
+                title: String(localized: "Inspect a snippet", bundle: L10n.bundle),
+                description: String(localized: "Select a snippet to preview its template, edit it, or copy its rendered output.", bundle: L10n.bundle),
+                symbol: "doc.text"
             )
         }
     }
@@ -753,6 +992,201 @@ struct LibraryView: View {
     private func move(stackID: UUID, itemID: UUID, by offset: Int) {
         guard !model.editsLocked else { return }
         model.moveStackItem(stackID: stackID, itemID: itemID, by: offset)
+    }
+}
+
+private struct LibraryObserversModifier: ViewModifier {
+    @ObservedObject var model: AppModel
+    @Binding var scope: LibraryScope
+    @Binding var memberID: UUID?
+    @Binding var tagFilter: String?
+    @Binding var inspectorVisible: Bool
+    let displayedItemIDs: [UUID]
+    let displayedSnippetIDs: [UUID]
+    @Binding var combineTarget: CombineSheetTarget?
+    @Binding var exportTarget: LibraryView.StackSheetTarget?
+    @Binding var renameTarget: LibraryView.StackSheetTarget?
+    @Binding var associationTarget: LibraryView.AssociationTarget?
+    @Binding var deleteStackTarget: LibraryView.StackSheetTarget?
+    @Binding var annotateTarget: ItemSheetTarget?
+    @Binding var snippetEditorTarget: SnippetSheetTarget?
+    @Binding var deleteSnippetTarget: SavedSnippet?
+    let syncInspectedItem: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                model.libraryViewingSnippets = (scope == .snippets)
+                syncInspectedItem()
+            }
+            .onChange(of: model.libraryOpenCount) { _, _ in
+                model.libraryViewingSnippets = (scope == .snippets)
+                syncInspectedItem()
+            }
+            .onDisappear {
+                model.handleLibraryWindowClosed()
+            }
+            .onChange(of: inspectorVisible) { _, _ in syncInspectedItem() }
+            .onChange(of: displayedItemIDs) { _, ids in
+                if let current = memberID, !ids.contains(current) {
+                    memberID = nil
+                    model.clearSelectionIfMatching(current)
+                }
+                syncInspectedItem()
+            }
+            .onChange(of: displayedSnippetIDs) { _, ids in
+                if let current = model.librarySelectedSnippetID, !ids.contains(current) {
+                    model.librarySelectedSnippetID = nil
+                }
+            }
+            .onChange(of: model.state.stacks.map(\.id)) { _, ids in
+                if let target = combineTarget, let stackID = target.stackID, !ids.contains(stackID) { combineTarget = nil }
+                if let target = exportTarget, !ids.contains(target.id) { exportTarget = nil }
+                if let target = renameTarget, !ids.contains(target.id) { renameTarget = nil }
+                if let target = associationTarget, !ids.contains(target.stackID) { associationTarget = nil }
+                if let target = deleteStackTarget, !ids.contains(target.id) { deleteStackTarget = nil }
+                if case .stack(let current) = scope, !ids.contains(current) {
+                    scope = ids.first.map { .stack($0) } ?? .recent
+                }
+            }
+            .onChange(of: memberID) { _, id in
+                guard let id, displayedItemIDs.contains(id) else {
+                    syncInspectedItem()
+                    return
+                }
+                model.selectedIDs = [id]; model.selectionOrder = [id]
+                inspectorVisible = true
+                model.libraryInspectedItemID = id
+                model.loadPreview(id)
+            }
+            .onChange(of: model.selectedIDs) { _, ids in
+                if let memberID, ids != [memberID] { self.memberID = nil }
+                syncInspectedItem()
+            }
+            .onChange(of: scope) { _, newScope in
+                model.libraryViewingSnippets = (newScope == .snippets)
+                if let current = memberID {
+                    memberID = nil
+                    model.clearSelectionIfMatching(current)
+                }
+                if newScope != .snippets { model.librarySelectedSnippetID = nil }
+                syncInspectedItem()
+            }
+            .onChange(of: model.availableTags) { _, tags in
+                if let current = tagFilter, !tags.contains(current) { tagFilter = nil }
+            }
+            .onChange(of: model.editorInvalidationGeneration) { _, _ in
+                annotateTarget = nil
+                snippetEditorTarget = nil
+                deleteSnippetTarget = nil
+            }
+    }
+}
+
+private struct LibrarySheetsModifier: ViewModifier {
+    @ObservedObject var model: AppModel
+    @Binding var create: Bool
+    @Binding var renameTarget: LibraryView.StackSheetTarget?
+    @Binding var associationTarget: LibraryView.AssociationTarget?
+    @Binding var annotateTarget: ItemSheetTarget?
+    @Binding var snippetEditorTarget: SnippetSheetTarget?
+    @Binding var combineTarget: CombineSheetTarget?
+    @Binding var exportTarget: LibraryView.StackSheetTarget?
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $create) {
+                NamedTextSheet(title: String(localized: "New saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { name in
+                    model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name)
+                }
+            }
+            .sheet(item: $renameTarget) { target in
+                NamedTextSheet(title: String(localized: "Rename stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Save", bundle: L10n.bundle), initialValue: model.state.stacks.first(where: { $0.id == target.id })?.name ?? "") {
+                    model.renameStack(target.id, name: $0)
+                }
+            }
+            .sheet(item: $associationTarget) { target in
+                AssociationSheet(model: model, stackID: target.stackID, itemID: target.itemID)
+            }
+            .sheet(item: $annotateTarget) { target in
+                AnnotationEditorSheet(model: model, itemID: target.id)
+            }
+            .sheet(item: $snippetEditorTarget) { target in
+                SnippetEditorSheet(model: model, target: target)
+            }
+            .sheet(item: $combineTarget) { target in
+                CombinationSheet(model: model, initialToken: target.id, stackID: target.stackID)
+            }
+            .sheet(item: $exportTarget) { target in
+                ExportOptionsSheet(model: model, stackID: target.id)
+            }
+    }
+}
+
+private struct LibraryAlertsModifier: ViewModifier {
+    @ObservedObject var model: AppModel
+    @Binding var scope: LibraryScope
+    @Binding var memberID: UUID?
+    @Binding var deleteSnippetTarget: SavedSnippet?
+    @Binding var deleteStackTarget: LibraryView.StackSheetTarget?
+    @Binding var unpinTargetItem: ClipboardItem?
+    @Binding var confirmRemoveMember: Bool
+    @Binding var deleteTargetItem: ClipboardItem?
+    let removeSelectedMember: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .alert(String(localized: "Delete this snippet?", bundle: L10n.bundle), isPresented: Binding(get: { deleteSnippetTarget != nil }, set: { if !$0 { deleteSnippetTarget = nil } })) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteSnippetTarget = nil }
+                Button(String(localized: "Delete Snippet", bundle: L10n.bundle), role: .destructive) {
+                    if let snippet = deleteSnippetTarget {
+                        if model.librarySelectedSnippetID == snippet.id { model.librarySelectedSnippetID = nil }
+                        model.deleteSnippet(snippet.id, expectedUpdatedAt: snippet.updatedAt)
+                    }
+                    deleteSnippetTarget = nil
+                }
+            } message: {
+                if let snippet = deleteSnippetTarget {
+                    Text(String(localized: "Remove “\(snippet.title)” from your saved local snippets.", bundle: L10n.bundle))
+                }
+            }
+            .alert(String(localized: "Delete this stack?", bundle: L10n.bundle), isPresented: Binding(get: { deleteStackTarget != nil }, set: { if !$0 { deleteStackTarget = nil } })) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteStackTarget = nil }
+                Button(String(localized: "Delete stack", bundle: L10n.bundle), role: .destructive) {
+                    if let target = deleteStackTarget {
+                        model.deleteStack(target.id)
+                        if case .stack(let current) = scope, current == target.id { scope = .recent }
+                    }
+                    deleteStackTarget = nil
+                }
+            } message: {
+                let removed = deleteStackTarget.map { model.itemsRemovedByDeletingStack($0.id) } ?? 0
+                Text(String(localized: "Only this stack is removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle) + (removed > 0 ? String(localized: " Items with no remaining saved reference or eligible recent copy will also be removed from Winnel. Items to remove: \(removed).", bundle: L10n.bundle) : ""))
+            }
+            .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: Binding(get: { unpinTargetItem != nil }, set: { if !$0 { unpinTargetItem = nil } })) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { unpinTargetItem = nil }
+                Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) {
+                    if let item = unpinTargetItem { model.togglePin(item.id) }
+                    unpinTargetItem = nil
+                }
+            } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }
+            .alert(String(localized: "Remove from stack and delete?", bundle: L10n.bundle), isPresented: $confirmRemoveMember) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {}
+                Button(String(localized: "Remove", bundle: L10n.bundle), role: .destructive) { removeSelectedMember() }
+            } message: { Text(String(localized: "This is the item's last saved reference and it is no longer kept in recent history, so it will be removed from Winnel.", bundle: L10n.bundle)) }
+            .alert(String(localized: "Delete this item everywhere?", bundle: L10n.bundle), isPresented: Binding(get: { deleteTargetItem != nil }, set: { if !$0 { deleteTargetItem = nil } })) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteTargetItem = nil }
+                Button(String(localized: "Delete everywhere", bundle: L10n.bundle), role: .destructive) {
+                    if let item = deleteTargetItem {
+                        if memberID == item.id { memberID = nil }
+                        model.deleteEverywhere(item.id)
+                    }
+                    deleteTargetItem = nil
+                }
+            } message: {
+                let names = deleteTargetItem.map { model.state.affectedStacks(for: $0.id).map(\.name).joined(separator: ", ") } ?? ""
+                Text(String(localized: "Remove from recent history, pins and all affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names). Original files and exports remain.", bundle: L10n.bundle))
+            }
     }
 }
 

@@ -114,6 +114,312 @@ public struct ClipPayload: Codable, Equatable, Sendable {
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 }
+public enum ClipboardAnnotationPolicy {
+    public static let maxNoteUTF8Bytes = 2_000
+    public static let maxTagsPerItem = 16
+    public static let maxTagUTF8Bytes = 48
+    public static let maxSnippets = 500
+    public static let maxSnippetTitleUTF8Bytes = 120
+    public static let maxSnippetBodyUTF8Bytes = 16_384
+    public static let maxAggregateMetadataUTF8Bytes = 4 * 1024 * 1024
+
+    public static func normalizeNote(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.utf8.count <= maxNoteUTF8Bytes else { throw LibraryError.invalidAnnotation }
+        return trimmed
+    }
+
+    public static func isValidStoredNote(_ note: String?) -> Bool {
+        guard let note else { return true }
+        return note.utf8.count <= maxNoteUTF8Bytes
+    }
+
+    public static func normalizeTag(_ raw: String) -> String? {
+        normalizeTag(raw[...])
+    }
+
+    public static func normalizeTag(_ raw: Substring) -> String? {
+        let scalars = raw.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end && CharacterSet.whitespacesAndNewlines.contains(scalars[start]) {
+            scalars.formIndex(after: &start)
+        }
+        while end > start {
+            let prev = scalars.index(before: end)
+            if CharacterSet.whitespacesAndNewlines.contains(scalars[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        while start < end && scalars[start] == "#" {
+            scalars.formIndex(after: &start)
+        }
+        while start < end && CharacterSet.whitespacesAndNewlines.contains(scalars[start]) {
+            scalars.formIndex(after: &start)
+        }
+        guard start < end else { return nil }
+        var normalized = ""
+        normalized.reserveCapacity(maxTagUTF8Bytes)
+        var previousWasSpace = false
+        var idx = start
+        while idx < end {
+            let scalar = scalars[idx]
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !previousWasSpace {
+                    normalized.append("-")
+                    previousWasSpace = true
+                }
+            } else if CharacterSet.controlCharacters.contains(scalar) || scalar == "#" || scalar == "," {
+                return nil
+            } else {
+                normalized.unicodeScalars.append(scalar)
+                previousWasSpace = false
+            }
+            // Stop early on huge pasted runs before allocating or lowercasing unbounded input.
+            if normalized.utf8.count > maxTagUTF8Bytes * 2 { return nil }
+            scalars.formIndex(after: &idx)
+        }
+        normalized = normalized.lowercased()
+        guard !normalized.isEmpty, normalized.utf8.count <= maxTagUTF8Bytes else { return nil }
+        return normalized
+    }
+
+    public static func isValidStoredTag(_ tag: String) -> Bool {
+        guard !tag.isEmpty, tag.utf8.count <= maxTagUTF8Bytes else { return false }
+        return normalizeTag(tag) == tag
+    }
+
+    public static func normalizeTags(_ rawTags: [String]) throws -> [String]? {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in rawTags {
+            let slice = trimmedSlice(raw[...])
+            if slice.isEmpty { continue }
+            guard let normalized = normalizeTag(slice) else { throw LibraryError.invalidAnnotation }
+            if seen.insert(normalized).inserted {
+                guard result.count < maxTagsPerItem else { throw LibraryError.invalidAnnotation }
+                result.append(normalized)
+            }
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static func trimmedSlice(_ raw: Substring) -> Substring {
+        var start = raw.startIndex
+        var end = raw.endIndex
+        while start < end && (raw[start].isWhitespace || raw[start].isNewline) {
+            raw.formIndex(after: &start)
+        }
+        while end > start {
+            let prev = raw.index(before: end)
+            if raw[prev].isWhitespace || raw[prev].isNewline {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return raw[start..<end]
+    }
+
+    /// Incrementally streams comma-, newline-, or space-separated `#tag` input in a single pass
+    /// without materializing intermediate arrays or scanning past the first invalid/excess tag.
+    public static func parseTagInput(_ raw: String) throws -> [String]? {
+        var result: [String] = []
+        result.reserveCapacity(maxTagsPerItem)
+        var seen = Set<String>()
+        seen.reserveCapacity(maxTagsPerItem)
+
+        func recordNormalized(_ normalized: String?) throws {
+            guard let normalized else { throw LibraryError.invalidAnnotation }
+            if seen.insert(normalized).inserted {
+                guard result.count < maxTagsPerItem else { throw LibraryError.invalidAnnotation }
+                result.append(normalized)
+            }
+        }
+
+        let scalars = raw.unicodeScalars
+        let end = scalars.endIndex
+        var cursor = scalars.startIndex
+
+        func isChunkDelimiter(_ s: Unicode.Scalar) -> Bool {
+            s == "," || CharacterSet.newlines.contains(s)
+        }
+        func isHorizontalSpace(_ s: Unicode.Scalar) -> Bool {
+            CharacterSet.whitespaces.contains(s)
+        }
+
+        /// Streams a single tag from `start` until a chunk delimiter (`,` or newline) or end,
+        /// updating `cursor` past the delimiter and failing immediately past the byte limit.
+        func consumeSingleTag(from start: String.UnicodeScalarView.Index) throws {
+            var idx = start
+            while idx < end && scalars[idx] == "#" {
+                scalars.formIndex(after: &idx)
+            }
+            while idx < end && isHorizontalSpace(scalars[idx]) {
+                scalars.formIndex(after: &idx)
+            }
+            var normalized = ""
+            normalized.reserveCapacity(maxTagUTF8Bytes)
+            var pendingHyphen = false
+            while idx < end && !isChunkDelimiter(scalars[idx]) {
+                let scalar = scalars[idx]
+                if isHorizontalSpace(scalar) {
+                    if !normalized.isEmpty { pendingHyphen = true }
+                } else if CharacterSet.controlCharacters.contains(scalar) || scalar == "#" {
+                    throw LibraryError.invalidAnnotation
+                } else {
+                    if pendingHyphen {
+                        normalized.append("-")
+                        pendingHyphen = false
+                    }
+                    normalized.unicodeScalars.append(scalar)
+                    if normalized.utf8.count > maxTagUTF8Bytes * 2 {
+                        throw LibraryError.invalidAnnotation
+                    }
+                }
+                scalars.formIndex(after: &idx)
+            }
+            cursor = idx < end ? scalars.index(after: idx) : end
+            normalized = normalized.lowercased()
+            guard !normalized.isEmpty, normalized.utf8.count <= maxTagUTF8Bytes else {
+                throw LibraryError.invalidAnnotation
+            }
+            try recordNormalized(normalized)
+        }
+
+        while cursor < end {
+            // Skip empty chunks, delimiters, and leading whitespace.
+            while cursor < end && (isChunkDelimiter(scalars[cursor]) || isHorizontalSpace(scalars[cursor])) {
+                scalars.formIndex(after: &cursor)
+            }
+            guard cursor < end else { break }
+
+            let chunkStart = cursor
+            if scalars[chunkStart] != "#" {
+                try consumeSingleTag(from: chunkStart)
+                continue
+            }
+
+            // Chunk starts with `#`: scan the first whitespace-delimited token only.
+            var tok1End = chunkStart
+            var tok1ContentBytes = 0
+            var pastHashes = false
+            while tok1End < end && !isChunkDelimiter(scalars[tok1End]) && !isHorizontalSpace(scalars[tok1End]) {
+                let s = scalars[tok1End]
+                if pastHashes {
+                    tok1ContentBytes += UTF8.width(s)
+                    if tok1ContentBytes > maxTagUTF8Bytes * 2 { throw LibraryError.invalidAnnotation }
+                } else if s != "#" {
+                    pastHashes = true
+                    tok1ContentBytes += UTF8.width(s)
+                }
+                scalars.formIndex(after: &tok1End)
+            }
+
+            var nextStart = tok1End
+            while nextStart < end && isHorizontalSpace(scalars[nextStart]) {
+                scalars.formIndex(after: &nextStart)
+            }
+
+            if nextStart == end || isChunkDelimiter(scalars[nextStart]) {
+                // Single `#tag` token in this chunk.
+                try recordNormalized(normalizeTag(Substring(scalars[chunkStart..<tok1End])))
+                cursor = nextStart < end ? scalars.index(after: nextStart) : end
+            } else if scalars[nextStart] != "#" {
+                // Multi-word tag beginning with `#` (e.g. `#release notes`).
+                try consumeSingleTag(from: chunkStart)
+            } else {
+                // Space-separated `#tag1 #tag2 ...`: stream token-by-token until chunk delimiter.
+                try recordNormalized(normalizeTag(Substring(scalars[chunkStart..<tok1End])))
+                var tokStart = nextStart
+                while tokStart < end && !isChunkDelimiter(scalars[tokStart]) {
+                    guard scalars[tokStart] == "#" else { throw LibraryError.invalidAnnotation }
+                    var tokEnd = tokStart
+                    var bodyBytes = 0
+                    var seenNonHash = false
+                    while tokEnd < end && !isChunkDelimiter(scalars[tokEnd]) && !isHorizontalSpace(scalars[tokEnd]) {
+                        let s = scalars[tokEnd]
+                        if seenNonHash {
+                            bodyBytes += UTF8.width(s)
+                            if bodyBytes > maxTagUTF8Bytes * 2 { throw LibraryError.invalidAnnotation }
+                        } else if s != "#" {
+                            seenNonHash = true
+                            bodyBytes += UTF8.width(s)
+                        }
+                        scalars.formIndex(after: &tokEnd)
+                    }
+                    try recordNormalized(normalizeTag(Substring(scalars[tokStart..<tokEnd])))
+                    tokStart = tokEnd
+                    while tokStart < end && isHorizontalSpace(scalars[tokStart]) {
+                        scalars.formIndex(after: &tokStart)
+                    }
+                }
+                cursor = tokStart < end ? scalars.index(after: tokStart) : end
+            }
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    public static func isValidStoredTags(_ tags: [String]?) -> Bool {
+        guard let tags else { return true }
+        guard tags.count <= maxTagsPerItem else { return false }
+        var seen = Set<String>()
+        for tag in tags {
+            guard isValidStoredTag(tag), seen.insert(tag).inserted else { return false }
+        }
+        return true
+    }
+
+    /// Parses an exact `#tag` search query (e.g. `#swift`, `#work-notes`).
+    public static func exactTagQuery(from rawQuery: String) -> String? {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("#"), trimmed.count > 1 else { return nil }
+        let body = String(trimmed.dropFirst())
+        guard !body.contains(where: { $0.isWhitespace || $0 == "#" || $0 == "," }) else { return nil }
+        return normalizeTag(body)
+    }
+
+    public static func normalizeSnippet(title: String, body: String) throws -> (title: String, body: String) {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, trimmedTitle.utf8.count <= maxSnippetTitleUTF8Bytes else {
+            throw LibraryError.invalidSnippet
+        }
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              body.utf8.count <= maxSnippetBodyUTF8Bytes else {
+            throw LibraryError.invalidSnippet
+        }
+        return (trimmedTitle, body)
+    }
+
+    public static func isValidStoredSnippet(_ snippet: SavedSnippet) -> Bool {
+        let trimmedTitle = snippet.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, trimmedTitle == snippet.title,
+              snippet.title.utf8.count <= maxSnippetTitleUTF8Bytes else { return false }
+        guard !snippet.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              snippet.body.utf8.count <= maxSnippetBodyUTF8Bytes else { return false }
+        return true
+    }
+}
+
+public struct SavedSnippet: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var title: String
+    public var body: String
+    public var createdAt: Date
+    public var updatedAt: Date
+    public init(id: UUID = UUID(), title: String, body: String, createdAt: Date, updatedAt: Date? = nil) {
+        self.id = id
+        self.title = title
+        self.body = body
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+}
+
 public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID
     public var copiedAt: Date
@@ -125,8 +431,13 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     public var fingerprint: String
     public var isPinned: Bool
     public var isRecent: Bool
-    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true) {
-        self.id = id; self.copiedAt = copiedAt; self.source = source; self.kind = kind; self.textPreview = String(textPreview.prefix(512)); self.searchText = String((searchText ?? textPreview).prefix(16_384)); self.payloadByteCount = max(0, payloadByteCount); self.fingerprint = fingerprint; self.isPinned = isPinned; self.isRecent = isRecent
+    // Optional fields preserve decoding of existing v1 manifests without rewriting unchanged ciphertext.
+    public var note: String?
+    public var tags: [String]?
+    public var effectiveTags: [String] { tags ?? [] }
+    public var hasAnnotations: Bool { (note?.isEmpty == false) || !(tags?.isEmpty ?? true) }
+    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, note: String? = nil, tags: [String]? = nil) {
+        self.id = id; self.copiedAt = copiedAt; self.source = source; self.kind = kind; self.textPreview = String(textPreview.prefix(512)); self.searchText = String((searchText ?? textPreview).prefix(16_384)); self.payloadByteCount = max(0, payloadByteCount); self.fingerprint = fingerprint; self.isPinned = isPinned; self.isRecent = isRecent; self.note = note; self.tags = tags
     }
 }
 public struct StackMembership: Codable, Equatable, Sendable {

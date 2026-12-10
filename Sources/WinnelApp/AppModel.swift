@@ -6,7 +6,7 @@ import WinnelCore
 import WinnelPlatform
 import WinnelStorage
 
-enum LibraryScope: Hashable { case recent, pinned, all, stack(UUID) }
+enum LibraryScope: Hashable { case recent, pinned, all, snippets, stack(UUID) }
 /// Precomputed validated link action for the preview panel so SwiftUI body avoids parsing full URLs.
 enum PreviewLinkAction: Equatable, Sendable { case browser, mail }
 /// Why capture stopped. Only an unreadable library locks settings and library edits; a full or
@@ -31,14 +31,96 @@ private enum ShortcutSettingsError: Error, Equatable {
         didSet {
             guard searchQuery != oldValue else { return }
             reconcileVisibleSelection(allowedIDs: [], reset: true)
+            clearDisplayedPaletteSnippets()
             searchResults = []
             autoSelectPending = true
+            if libraryScope == .snippets {
+                selectedSnippetID = visibleSnippets.first?.id
+            }
             refreshSearch()
         }
     }
-    @Published var libraryScope: LibraryScope = .recent { didSet { if libraryScope != oldValue { reconcileVisibleSelection() } } }
+    @Published var libraryScope: LibraryScope = .recent {
+        didSet {
+            if libraryScope != oldValue {
+                clearDisplayedPaletteSnippets()
+                if libraryScope == .snippets {
+                    reconcileVisibleSelection(allowedIDs: [], reset: true)
+                    searchTask?.cancel()
+                    searchResults = []
+                    selectedSnippetID = visibleSnippets.first?.id
+                } else {
+                    selectedSnippetID = nil
+                    if oldValue == .snippets {
+                        cancelPendingClipboardAction()
+                    }
+                    reconcileVisibleSelection()
+                    if oldValue == .snippets && !searchQuery.isEmpty {
+                        refreshSearch()
+                    }
+                }
+            }
+        }
+    }
+    /// True while the Library window is viewing Snippets so typing in Library search does not
+    /// trigger unrelated clip payload decryption searches.
+    @Published var libraryViewingSnippets = false {
+        didSet {
+            if libraryViewingSnippets != oldValue {
+                if !libraryViewingSnippets {
+                    librarySelectedSnippetID = nil
+                    cancelPendingClipboardAction()
+                }
+                refreshLibrarySearch()
+            }
+        }
+    }
+    @Published var librarySelectedSnippetID: UUID? {
+        didSet {
+            if librarySelectedSnippetID != oldValue {
+                cancelPendingClipboardAction()
+            }
+        }
+    }
+    /// Incremented whenever displayed Palette snippet snapshots are invalidated (e.g. storage
+    /// recovery, scope/query change, dismissal) so SwiftUI re-publishes the rendered snapshot even
+    /// when identical snippets reload under the same scope, query, and open count.
+    @Published private(set) var displayedPaletteSnippetsRevision = 0
+    /// Exact ordered snapshot of snippets and highlighted selection last displayed by `PaletteView`,
+    /// binding Return and ⌘1–9 to what the user actually saw before any unrendered edit or deletion.
+    private(set) var displayedPaletteSnippets: [SavedSnippet] = []
+    private(set) var displayedPaletteSelectedSnippetID: UUID? = nil
+    func recordDisplayedPaletteSnippets(_ snippets: [SavedSnippet], selectedID: UUID? = nil) {
+        displayedPaletteSnippets = snippets
+        displayedPaletteSelectedSnippetID = selectedID
+    }
+    func clearDisplayedPaletteSnippets() {
+        displayedPaletteSnippets = []
+        displayedPaletteSelectedSnippetID = nil
+        displayedPaletteSnippetsRevision += 1
+    }
+    /// Synchronously revokes Library snippet/inspector state and any in-flight clipboard copy
+    /// on native window close or view disappearance without waiting for SwiftUI callbacks.
+    func handleLibraryWindowClosed() {
+        libraryInspectedItemID = nil
+        librarySelectedSnippetID = nil
+        libraryViewingSnippets = false
+        librarySearchQuery = ""
+        cancelPendingClipboardAction()
+    }
     @Published var kindFilter: ClipKind? { didSet { if kindFilter != oldValue { reconcileVisibleSelection() } } }
     @Published var sourceAppFilter: String? { didSet { if sourceAppFilter != oldValue { reconcileVisibleSelection() } } }
+    @Published var tagFilter: String? { didSet { if tagFilter != oldValue { reconcileVisibleSelection() } } }
+    @Published var selectedSnippetID: UUID? {
+        didSet {
+            if selectedSnippetID != oldValue {
+                cancelPendingClipboardAction()
+            }
+        }
+    }
+    @Published private(set) var lastCopiedSnippetID: UUID?
+    /// Incremented whenever lifecycle suspension, reset, recovery, or shutdown invalidates open editor drafts.
+    @Published private(set) var editorInvalidationGeneration = 0
     /// Controls on-demand preview inside the card-first palette; false avoids eager payload reads
     /// and file-availability probes while browsing cards.
     @Published var palettePreviewVisible = false {
@@ -66,6 +148,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     @Published private(set) var lastCopiedItemID: UUID?
     @Published var palettePopoverActive = false
     private var copiedBadgeTask: Task<Void, Never>?
+    private var copiedSnippetBadgeTask: Task<Void, Never>?
     @Published var selectedIDs: Set<UUID> = [] {
         didSet {
             if selectedIDs != oldValue {
@@ -129,6 +212,13 @@ private enum ShortcutSettingsError: Error, Equatable {
     @Published var librarySearchQuery = "" {
         didSet {
             guard librarySearchQuery != oldValue else { return }
+            if libraryViewingSnippets {
+                cancelPendingClipboardAction()
+                if let current = librarySelectedSnippetID,
+                   !state.searchSnippets(librarySearchQuery).contains(where: { $0.id == current }) {
+                    librarySelectedSnippetID = nil
+                }
+            }
             librarySearchMatchIDs = []
             refreshLibrarySearch()
         }
@@ -137,6 +227,9 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var librarySearchTask: Task<Void, Never>?
     /// Incremented each time the palette opens so its view can focus search.
     @Published private(set) var paletteOpenCount = 0
+    /// Incremented each time the retained Library window is presented so view state re-syncs.
+    @Published private(set) var libraryOpenCount = 0
+    func prepareLibraryPresentation() { libraryOpenCount += 1 }
     let fixtureMode: Bool
     let fixtureRecovery: Bool
     private(set) var fixtureRecoverySeed: FixtureRecoverySeed?
@@ -172,6 +265,13 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var previewGeneration = 0
     private var captureControlGeneration = 0
     private var contentGeneration = 0
+    private var mutationAuthorizationGeneration = 0
+    private var nonShutdownLifecycleGeneration = 0
+    private var mutationTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingConfirmedRemovalTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingSettingsWriteTasks: [UUID: Task<Void, Never>] = [:]
+    private let monitorPermissionStatus: (() -> ClipboardAccessStatus)?
+    private let monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))?
     private var selectionRevision = 0
     private var queueGeneration = 0
     private var queueDispatchPending = false
@@ -238,6 +338,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// Every clipboard write claims a token when the user invokes it; an older pending write
     /// that finds a newer token never writes, dispatches, advances a queue or reports success.
     private var clipboardOwner = 0
+    private var clipboardCancellationGeneration = 0
     private func claimClipboard() -> Int { clipboardOwner += 1; return clipboardOwner }
     private func ownsClipboard(_ token: Int) -> Bool { token == clipboardOwner }
     private var queueExpiryTimer: Timer?
@@ -248,6 +349,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         if new == .suspended {
             self?.lifecycleSuspended = true
             self?.captureControlGeneration += 1
+            self?.invalidateOpenEditorsForLifecycle()
             self?.invalidateContentOperations()
         }
     }, onCaptureFailure: { [weak self] reason in
@@ -255,14 +357,16 @@ private enum ShortcutSettingsError: Error, Equatable {
         self.refreshClipboardAccessStatus()
         if reason == .permissionDenied { self.status = String(localized: "Capture paused: clipboard access is denied in macOS. Review access in Settings.", bundle: L10n.bundle) }
         else if reason == .permissionRequired { self.status = String(localized: "Capture paused: clipboard access needs your choice. Request access in Settings.", bundle: L10n.bundle) }
-    }, onCaptureSkipped: { [weak self] reason in self?.captureSkipped(reason) })
-    init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false) {
+    }, onCaptureSkipped: { [weak self] reason in self?.captureSkipped(reason) }, permissionStatus: monitorPermissionStatus, frontmostApplicationProvider: monitorFrontmostApplicationProvider)
+    init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false, monitorPermissionStatus: (() -> ClipboardAccessStatus)? = nil, monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))? = nil) {
         precondition(performanceFixture == nil || (fixtureMode && pasteboard?.name.rawValue.hasPrefix("org.madeordinary.winnel.performance.") == true), "Performance data requires its isolated named pasteboard")
         precondition(!fixtureRecovery || (fixtureMode && repository == nil && pasteboard == nil && performanceFixture == nil), "Recovery testing requires its generated temporary vault and named pasteboard")
         self.performanceFixture = performanceFixture
         self.fixtureMode = fixtureMode
         self.fixtureRecovery = fixtureRecovery
         self.repository = repository
+        self.monitorPermissionStatus = monitorPermissionStatus
+        self.monitorFrontmostApplicationProvider = monitorFrontmostApplicationProvider
         self.startupComplete = repository != nil
         self.libraryReady = repository != nil
         let fixtureBoard = fixtureRecovery ? "org.madeordinary.winnel.fixture.recovery." + UUID().uuidString : "org.madeordinary.winnel.fixture"
@@ -270,6 +374,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         clipboardAccessStatus = pasteboardService.permissionStatus
     }
     var visibleItems: [ClipboardItem] {
+        if libraryScope == .snippets { return [] }
         var items: [ClipboardItem]
         let hasQuery = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if hasQuery {
@@ -284,6 +389,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             case .recent: items = state.recentItems
             case .pinned: items = state.items.filter(\.isPinned).sorted { $0.copiedAt > $1.copiedAt }
             case .all: items = state.items.sorted { $0.copiedAt > $1.copiedAt }
+            case .snippets: items = []
             case .stack(let stackID):
                 if let stack = state.stacks.first(where: { $0.id == stackID }) {
                     items = stackItems(stack)
@@ -294,8 +400,12 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
         if let sourceAppFilter { items = items.filter { $0.source.bundleIdentifier == sourceAppFilter } }
+        if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
         return items
     }
+    var visibleSnippets: [SavedSnippet] { state.searchSnippets(searchQuery) }
+    var selectedSnippet: SavedSnippet? { visibleSnippets.first(where: { $0.id == selectedSnippetID }) }
+    var availableTags: [String] { state.allTags }
     /// Distinct known source applications across the current library for the local App filter menu.
     var availableSourceApps: [(id: String, name: String)] {
         var byID: [String: String] = [:]
@@ -369,6 +479,16 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard fixtureMode, performanceFixture != nil, let repository else { throw FixturePerformance.Failure.invalidFixture }
         return try await repository.search(query).count
     }
+    /// Global lifecycle suspension, unreadable recovery, full erase or shutdown dismisses open editor drafts
+    /// and revokes in-flight mutations. Confirmed deletions/clears track `nonShutdownLifecycleGeneration` so
+    /// quitting lets already-confirmed removals finish before shutdown maintenance.
+    private func invalidateOpenEditorsForLifecycle(forShutdown: Bool = false) {
+        editorInvalidationGeneration += 1
+        mutationAuthorizationGeneration += 1
+        if !forShutdown {
+            nonShutdownLifecycleGeneration += 1
+        }
+    }
     /// A deletion, recovery, lock or shutdown revokes every pending plaintext operation.
     private func invalidateContentOperations() {
         contentGeneration += 1; queueGeneration += 1; queueDispatchPending = false
@@ -379,11 +499,16 @@ private enum ShortcutSettingsError: Error, Equatable {
         activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll()
         activeExportStackID = nil; activeExportItemIDs.removeAll()
         for task in contentTasks.values { task.cancel() }
+        clipboardCancellationGeneration += 1
         selectedIDs.removeAll(); selectionOrder.removeAll()
+        selectedSnippetID = nil
+        librarySelectedSnippetID = nil
+        clearDisplayedPaletteSnippets()
         queue?.cancel(); queue = nil
         previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; combinationPreview = ""
         clearCardThumbnails()
         copiedBadgeTask?.cancel(); lastCopiedItemID = nil
+        copiedSnippetBadgeTask?.cancel(); lastCopiedSnippetID = nil
         searchTask?.cancel(); searchResults = []; autoSelectPending = false; previewTargetID = nil
         librarySearchTask?.cancel(); librarySearchMatchIDs = []
     }
@@ -446,7 +571,27 @@ private enum ShortcutSettingsError: Error, Equatable {
         let tasks = Array(contentTasks.values)
         for task in tasks { await task.value }
     }
-    func waitForSettingsWrite() async { await settingsWriteTask?.value }
+    func waitForPendingMutations() async {
+        let tasks = Array(mutationTasks.values)
+        for task in tasks { await task.value }
+    }
+    private func trackMutationTask(confirmedRemoval: Bool = false, _ body: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        let task = Task { [weak self] in
+            defer {
+                self?.mutationTasks.removeValue(forKey: id)
+                if confirmedRemoval { self?.pendingConfirmedRemovalTasks.removeValue(forKey: id) }
+            }
+            await body()
+        }
+        mutationTasks[id] = task
+        if confirmedRemoval { pendingConfirmedRemovalTasks[id] = task }
+    }
+    func waitForSettingsWrite() async {
+        let tasks = Array(pendingSettingsWriteTasks.values)
+        for task in tasks { await task.value }
+        await settingsWriteTask?.value
+    }
     func waitForCapture() async { await captureTask?.value }
     var queueExpiryDeadline: Date? { queueExpiryTimer?.isValid == true ? queueExpiryTimer?.fireDate : nil }
     /// Synthetic tests drive the recovery classification without corrupting a real vault.
@@ -508,6 +653,16 @@ private enum ShortcutSettingsError: Error, Equatable {
         if let appID = sourceAppFilter, !state.items.contains(where: { $0.source.bundleIdentifier == appID }) {
             sourceAppFilter = nil
         }
+        if let activeTag = tagFilter, !state.allTags.contains(activeTag) {
+            tagFilter = nil
+        }
+        if let snippetID = selectedSnippetID, !visibleSnippets.contains(where: { $0.id == snippetID }) {
+            selectedSnippetID = libraryScope == .snippets ? visibleSnippets.first?.id : nil
+        }
+        if let libSnippetID = librarySelectedSnippetID,
+           !state.searchSnippets(librarySearchQuery).contains(where: { $0.id == libSnippetID }) {
+            librarySelectedSnippetID = nil
+        }
         if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
         refreshSearch()
         refreshLibrarySearch()
@@ -548,7 +703,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     private func fail(_ error: Error) {
         captureControlGeneration += 1
         recoveryDiagnostic = Self.diagnosticText(for: error)
-        if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull {
+        if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull || (error as? LibraryError) == .manifestTooLarge {
             recoveryKind = .storageFull
             recoveryMessage = String(localized: "The managed storage budget is full, including encrypted metadata and transaction space. Pins and stacks have been preserved. Open Settings to clear recent history or Saved Stacks to remove items you no longer need, then retry capture.", bundle: L10n.bundle)
         } else if (error as? VaultError) == .garbageCollectionFailed {
@@ -557,7 +712,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         } else {
             let unreadable = Self.makesLibraryUnreadable(error)
             recoveryKind = unreadable ? .unreadable : .actionFailed
-            if unreadable { libraryReady = false }
+            if unreadable { libraryReady = false; invalidateOpenEditorsForLifecycle() }
             recoveryMessage = unreadable ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
         }
         invalidateContentOperations()
@@ -604,6 +759,9 @@ private enum ShortcutSettingsError: Error, Equatable {
         Task {
             guard let repository else { status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
             do { let snapshot = try await repository.mutate(change); apply(snapshot); if !snapshot.warning, let success { status = success } }
+            catch LibraryError.manifestTooLarge {
+                status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+            }
             catch { fail(error) }
         }
     }
@@ -637,6 +795,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     private func refreshSearch() {
         searchTask?.cancel()
+        guard libraryScope != .snippets else { searchResults = []; autoSelectPending = false; return }
         let query = searchQuery
         guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; autoSelectPending = false; return }
         guard !query.isEmpty, let repository else {
@@ -647,7 +806,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         searchTask = Task {
             do {
                 let result = try await repository.search(query)
-                guard !Task.isCancelled, searchQuery == query else { return }
+                guard !Task.isCancelled, searchQuery == query, libraryScope != .snippets else { return }
                 searchResults = result
                 autoSelectFirstIfPending()
             }
@@ -656,6 +815,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     private func refreshLibrarySearch() {
         librarySearchTask?.cancel()
+        guard !libraryViewingSnippets else { librarySearchMatchIDs = []; return }
         let query = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, !lifecycleSuspended, !shuttingDown, !editsLocked else {
             librarySearchMatchIDs = []
@@ -668,7 +828,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         librarySearchTask = Task {
             do {
                 let result = try await repository.search(query)
-                guard !Task.isCancelled, librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+                guard !Task.isCancelled, !libraryViewingSnippets, librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
                 librarySearchMatchIDs = Set(result.map(\.id))
             } catch {
                 guard !Task.isCancelled else { return }
@@ -700,6 +860,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         palettePreviewVisible = false
         reconcileVisibleSelection(allowedIDs: [], reset: true)
         if searchQuery.isEmpty { autoSelectPending = true; refreshSearch() } else { searchQuery = "" }
+        if libraryScope == .snippets { selectedSnippetID = visibleSnippets.first?.id }
         paletteOpenCount += 1
     }
     /// Brings an already open palette forward without touching its query or selection.
@@ -709,6 +870,14 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     /// Arrow keys from the search field move a single selection through the visible results.
     func moveVisibleSelection(by offset: Int) {
+        if libraryScope == .snippets {
+            let snippets = visibleSnippets
+            guard !snippets.isEmpty else { selectedSnippetID = nil; return }
+            let current = selectedSnippetID.flatMap { id in snippets.firstIndex { $0.id == id } }
+            let index = current.map { min(max($0 + offset, 0), snippets.count - 1) } ?? (offset > 0 ? 0 : snippets.count - 1)
+            selectedSnippetID = snippets[index].id
+            return
+        }
         let items = visibleItems
         guard !items.isEmpty else { return }
         let current = selectedItems.first.flatMap { selected in items.firstIndex { $0.id == selected.id } }
@@ -740,6 +909,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 contentSlots[.queuePreparation]?.task.cancel()
             }
             contentSlots[.clipboard]?.task.cancel()
+            clipboardCancellationGeneration += 1
         }
         guard reset || previousFirst != selectedItems.first?.id else { return }
         previewGeneration += 1
@@ -855,10 +1025,16 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func updateSettings(_ requested: Settings, isShortcutEdit: Bool = false) {
         guard !editsLocked else { status = String(localized: "Settings are locked until Winnel can open your library.", bundle: L10n.bundle); return }
+        let baseline = state.settings
+        let promotesRAM = (lastCommittedSettings.retention == .ramOnly || baseline.retention == .ramOnly) && requested.retention != .ramOnly
+        if promotesRAM && (lifecycleSuspended || shuttingDown) {
+            status = String(localized: "Resume after lock or sleep before switching from RAM-only retention.", bundle: L10n.bundle)
+            return
+        }
         settingsGeneration += 1; let settingsWrite = settingsGeneration
+        let lifecycleGen = editorInvalidationGeneration
         // Withdrawing update consent takes effect at once, before the write commits.
         if !requested.updateChecksEnabled { onUpdatePreference?(false) }
-        let baseline = state.settings
         var settings = requested
         settings.launchAtLogin = loginChoice(requested.launchAtLogin, previous: state.settings.launchAtLogin)
         let committedSettings = settings
@@ -876,10 +1052,39 @@ private enum ShortcutSettingsError: Error, Equatable {
             generation = captureControlGeneration
             if lifecycleSuspended { monitor.suspend() } else { monitor.pause() }
         }
-        settingsWriteTask = Task {
-            guard let repository else { return }
+        let settingsTaskID = UUID()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.pendingSettingsWriteTasks.removeValue(forKey: settingsTaskID) }
+            guard let repository = self.repository else { return }
             do {
-                let snapshot = try await repository.mutate { state in
+                let snapshot = try await repository.mutate(
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            guard !self.editsLocked else { return false }
+                            if promotesRAM {
+                                return !self.shuttingDown && !self.lifecycleSuspended && self.editorInvalidationGeneration == lifecycleGen
+                            }
+                            return true
+                        }
+                    },
+                    isCommitAuthorized: { [weak self] previousState, nextState in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            guard !self.editsLocked else { return false }
+                            // Classify RAM-to-disk promotion against the authoritative FIFO state so
+                            // queued retention sequences (e.g. .oneDay -> .ramOnly -> .oneDay -> .sevenDays)
+                            // cannot bypass shutdown/lock revocation when an earlier .ramOnly commits.
+                            let authoritativePromotesRAM = promotesRAM
+                                || (previousState.settings.retention == .ramOnly && nextState.settings.retention != .ramOnly)
+                            if authoritativePromotesRAM {
+                                return !self.shuttingDown && !self.lifecycleSuspended && self.editorInvalidationGeneration == lifecycleGen
+                            }
+                            return true
+                        }
+                    }
+                ) { state in
                     let previous = state.settings.retention
                     let merged = Self.mergeSettings(requested: committedSettings, baseline: baseline, current: state.settings)
                     let shortcutsChanged = merged.paletteShortcutKeyCode != state.settings.paletteShortcutKeyCode
@@ -922,6 +1127,14 @@ private enum ShortcutSettingsError: Error, Equatable {
                     lastSettingsChangeShouldRevokeProvisionalShortcuts = false
                 }
                 onSettingsChanged?(state.settings); if let generation, generation == captureControlGeneration { resumeIfPermitted() }
+            } catch is CancellationError {
+                guard settingsWrite == settingsGeneration else { return }
+                pendingSettings = nil
+                pendingSettingsTouchesCapture = false
+                pendingSettingsPausedMonitor = false
+                state.settings = lastCommittedSettings
+                syncCapturePolicy()
+                if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
             } catch is ShortcutSettingsError {
                 guard settingsWrite == settingsGeneration else { return }
                 pendingSettings = nil
@@ -939,6 +1152,8 @@ private enum ShortcutSettingsError: Error, Equatable {
                 if settingsWrite == settingsGeneration || Self.makesLibraryUnreadable(error) { fail(error) }
             }
         }
+        pendingSettingsWriteTasks[settingsTaskID] = task
+        settingsWriteTask = task
     }
     nonisolated static func mergeSettings(requested: Settings, baseline: Settings, current: Settings) -> Settings {
         var result = current
@@ -1156,16 +1371,53 @@ private enum ShortcutSettingsError: Error, Equatable {
             self.lastCopiedItemID = nil
         }
     }
+    private func markRecentlyCopiedSnippet(_ id: UUID) {
+        copiedSnippetBadgeTask?.cancel()
+        lastCopiedSnippetID = id
+        copiedSnippetBadgeTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self, self.lastCopiedSnippetID == id else { return }
+            self.lastCopiedSnippetID = nil
+        }
+    }
     var canCopyPlainText: Bool { selectedItems.count == 1 && [.text, .richText, .url].contains(selectedItems[0].kind) }
     func canCopyPlainText(_ item: ClipboardItem) -> Bool { [.text, .richText, .url].contains(item.kind) }
-    func cancelPendingClipboardAction() { contentSlots[.clipboard]?.task.cancel() }
+    func cancelPendingClipboardAction() {
+        clipboardCancellationGeneration += 1
+        contentSlots[.clipboard]?.task.cancel()
+    }
+    private func revokePendingClipboardAndQueueOwnership() {
+        cancelPendingClipboardAction()
+        _ = claimClipboard()
+    }
     func copySelected(asPlainText: Bool = false) { useSelected(paste: false, plainText: asPlainText) }
+    /// Primary Return action in the Palette: copies the selected snippet bound to the last
+    /// displayed Palette snapshot and highlighted ID when Snippets is active, or invokes the
+    /// configured default Copy/Paste action for the selected clip.
+    func invokePrimaryPaletteAction() {
+        if libraryScope == .snippets {
+            guard let liveID = selectedSnippetID,
+                  let displayedID = displayedPaletteSelectedSnippetID,
+                  liveID == displayedID,
+                  let displayed = displayedPaletteSnippets.first(where: { $0.id == displayedID }) else {
+                revokePendingClipboardAndQueueOwnership()
+                return
+            }
+            copySnippet(displayed)
+            return
+        }
+        if effectiveDefaultAction == .paste { pasteSelected() } else { copySelected() }
+    }
     /// Palette command entry point (e.g. Shift-Return): reconciles against currently visible Palette
     /// results so a newly hidden item cannot be copied before SwiftUI updates.
     func copyVisibleSelected(asPlainText: Bool = false) {
+        guard libraryScope != .snippets else { return }
         reconcilePaletteSelectionToVisible()
         let visibleIDs = Set(visibleItems.map(\.id))
-        guard selectedItems.count == 1, let item = selectedItems.first, visibleIDs.contains(item.id) else { return }
+        guard selectedItems.count == 1, let item = selectedItems.first, visibleIDs.contains(item.id) else {
+            revokePendingClipboardAndQueueOwnership()
+            return
+        }
         useSelected(paste: false, plainText: asPlainText)
     }
     func pasteSelected() { useSelected(paste: true) }
@@ -1178,14 +1430,26 @@ private enum ShortcutSettingsError: Error, Equatable {
         useItem(id, paste: true, plainText: false, transform: nil, requireSelectionMatch: false, dismissPalette: true)
     }
     func quickInvokeVisibleItem(at index: Int) {
+        if libraryScope == .snippets {
+            guard displayedPaletteSnippets.indices.contains(index) else {
+                revokePendingClipboardAndQueueOwnership()
+                return
+            }
+            copySnippet(displayedPaletteSnippets[index])
+            return
+        }
         let items = visibleItems
-        guard items.indices.contains(index) else { return }
+        guard items.indices.contains(index) else {
+            revokePendingClipboardAndQueueOwnership()
+            return
+        }
         let id = items[index].id
         if effectiveDefaultAction == .paste { pasteItem(id) } else { copyItem(id) }
     }
     func copyColorFormat(_ id: UUID, format: ColorFormat, dismissPalette: Bool = false) {
-        guard let item = state.items.first(where: { $0.id == id }), [.text, .richText].contains(item.kind) else { return }
+        cancelPendingClipboardAction()
         let token = claimClipboard()
+        guard let item = state.items.first(where: { $0.id == id }), [.text, .richText].contains(item.kind) else { return }
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
                 guard let payload = try await repository?.payloadIfLive(id) else { return }
@@ -1230,34 +1494,87 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     private func useSelected(paste: Bool, plainText: Bool = false) {
-        guard selectedItems.count == 1, let item = selectedItems.first else { return }
+        guard selectedItems.count == 1, let item = selectedItems.first else {
+            revokePendingClipboardAndQueueOwnership()
+            return
+        }
         useItem(item.id, paste: paste, plainText: plainText, transform: nil, requireSelectionMatch: true, dismissPalette: true)
     }
+    private enum TransformAttempt: Sendable {
+        case payload(ClipPayload)
+        case noPlainText
+        case transformFailed(TextTransformError)
+        case outboundTooLarge
+    }
     private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool, transform: TextTransform?, requireSelectionMatch: Bool, dismissPalette: Bool) {
+        cancelPendingClipboardAction()
+        let token = claimClipboard()
         guard let item = state.items.first(where: { $0.id == itemID }) else { return }
         let needsText = plainText || transform != nil
         guard !needsText || canCopyPlainText(item) else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
+        let itemKind = item.kind
         let selection = selectionRevision
         let expected = paletteTarget
-        let token = claimClipboard()
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
                 guard var payload = try await repository?.payloadIfLive(itemID) else { return }
                 if needsText {
                     let original = payload
-                    guard let converted = try await detachedContent({
-                        guard original.fileReferences.isEmpty, let text = original.plainText else { return Optional<ClipPayload>.none }
-                        let finalText = transform?.apply(text) ?? text
+                    let attempt: TransformAttempt = try await detachedContent {
+                        guard original.fileReferences.isEmpty else { return .noPlainText }
+                        let baseText = original.plainText
+                        let explicitURL = original.explicitURLString
+                        let finalText: String
+                        if let transform {
+                            let sourceText: String
+                            if let baseText {
+                                sourceText = baseText
+                            } else if itemKind == .url, let explicitURL {
+                                sourceText = explicitURL
+                            } else {
+                                return .noPlainText
+                            }
+                            do {
+                                finalText = try transform.applyStrict(sourceText, explicitURL: explicitURL, isURLClip: itemKind == .url)
+                            } catch let err as TextTransformError {
+                                return .transformFailed(err)
+                            }
+                        } else {
+                            guard let baseText else { return .noPlainText }
+                            finalText = baseText
+                        }
                         let result = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(finalText.utf8))])
-                        guard let size = CapturePolicy().serializedSize(result), size <= PasteboardService.maxOutboundBytes else { return Optional<ClipPayload>.none }
-                        return result
-                    }) else {
+                        guard let size = CapturePolicy().serializedSize(result), size <= PasteboardService.maxOutboundBytes else { return .outboundTooLarge }
+                        return .payload(result)
+                    }
+                    switch attempt {
+                    case .payload(let converted):
+                        payload = converted
+                    case .noPlainText:
                         if contentOperationIsCurrent(operation), (!requireSelectionMatch || selectionRevision == selection) {
                             status = String(localized: "This item has no supported plain-text representation.", bundle: L10n.bundle)
                         }
                         return
+                    case .transformFailed(let err):
+                        if contentOperationIsCurrent(operation), (!requireSelectionMatch || selectionRevision == selection) {
+                            switch err {
+                            case .inputTooLarge:
+                                status = String(localized: "This item exceeds the 4 MiB limit for that transform.", bundle: L10n.bundle)
+                            case .outputTooLarge:
+                                status = String(localized: "Transformed text exceeds the 8 MiB transform output limit.", bundle: L10n.bundle)
+                            case .invalidJSON:
+                                status = String(localized: "This item is not a valid JSON object or array.", bundle: L10n.bundle)
+                            case .invalidURL:
+                                status = String(localized: "This item is not a valid HTTP or HTTPS URL.", bundle: L10n.bundle)
+                            }
+                        }
+                        return
+                    case .outboundTooLarge:
+                        if contentOperationIsCurrent(operation), (!requireSelectionMatch || selectionRevision == selection) {
+                            status = String(localized: "Transformed text exceeds the 20 MiB clipboard limit.", bundle: L10n.bundle)
+                        }
+                        return
                     }
-                    payload = converted
                 }
                 let selectionValid = !requireSelectionMatch || (selectionRevision == selection && selectedIDs == [itemID])
                 guard contentOperationIsCurrent(operation), selectionValid, state.items.contains(where: { $0.id == itemID }), ownsClipboard(token) else { return }
@@ -1281,26 +1598,604 @@ private enum ShortcutSettingsError: Error, Equatable {
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
     }
-    func togglePin(_ id: UUID) { perform({ state in guard let item = state.items.first(where: { $0.id == id }) else { return }; _ = try state.setPinned(id, !item.isPinned, now: Date()) }) }
+    /// Atomically pins an item (idempotently, including RAM-to-disk promotion) and loads its
+    /// payload in one FIFO repository transaction, then writes to the clipboard only if this
+    /// invocation still owns the clipboard token. Always adopts a committed snapshot first.
+    func copyAndPinItem(_ id: UUID, dismissPalette: Bool = true) {
+        guard !shuttingDown else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        cancelPendingClipboardAction()
+        let token = claimClipboard()
+        guard state.items.contains(where: { $0.id == id }) else {
+            status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+            return
+        }
+        let cancelGen = clipboardCancellationGeneration
+        let mutationGen = mutationAuthorizationGeneration
+        let opGen = contentGeneration
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                return
+            }
+            do {
+                let result = try await repository.pinAndLoadPayload(id, now: Date(), isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                })
+                self.apply(result.snapshot)
+                guard !self.shuttingDown, !self.lifecycleSuspended, self.contentOperationIsCurrent(opGen),
+                      self.ownsClipboard(token), self.clipboardCancellationGeneration == cancelGen else {
+                    if !result.snapshot.warning, !self.shuttingDown, !self.lifecycleSuspended, self.mutationAuthorizationGeneration == mutationGen {
+                        self.status = String(localized: "Item pinned. Clipboard write was canceled or superseded.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard self.pasteboardService.write(result.payload) else {
+                    if !result.snapshot.warning {
+                        self.status = String(localized: "Item pinned, but the clipboard write failed.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                self.markRecentlyCopied(id)
+                if dismissPalette { self.onDismissPalette?() }
+                if !result.snapshot.warning {
+                    self.status = String(localized: "Copied and pinned.", bundle: L10n.bundle)
+                    self.onFeedback?(.copied)
+                }
+            } catch LibraryError.missingItem {
+                if self.mutationAuthorizationGeneration == mutationGen {
+                    self.status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+                }
+            } catch LibraryError.manifestTooLarge {
+                if self.mutationAuthorizationGeneration == mutationGen {
+                    self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Remove older items or shorten notes/snippets first.", bundle: L10n.bundle)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
+    }
+    /// Explicitly saves normalized `note` and `tags` to an item by UUID inside the FIFO transaction,
+    /// checking the opening baseline so concurrent edits never overwrite each other silently.
+    func updateItemAnnotations(
+        itemID: UUID,
+        note: String?,
+        rawTagInput: String,
+        expectedNote: String?,
+        expectedTags: [String]?,
+        onResult: (@MainActor (Result<Void, Error>) -> Void)? = nil
+    ) {
+        guard !shuttingDown else { onResult?(.failure(CancellationError())); return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            onResult?(.failure(RepositoryWriteRefused()))
+            return
+        }
+        let parsedNote: String?
+        let parsedTags: [String]?
+        do {
+            parsedNote = try ClipboardAnnotationPolicy.normalizeNote(note)
+            parsedTags = try ClipboardAnnotationPolicy.parseTagInput(rawTagInput)
+        } catch {
+            status = String(localized: "Notes must be 2,000 bytes or less, and items can have up to 16 tags (48 bytes each, no # or commas).", bundle: L10n.bundle)
+            onResult?(.failure(error))
+            return
+        }
+        let isClearingAnnotations = (parsedNote == nil && parsedTags == nil)
+        let mutationGen = mutationAuthorizationGeneration
+        let removalGen = nonShutdownLifecycleGeneration
+        trackMutationTask(confirmedRemoval: isClearingAnnotations) { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                onResult?(.failure(RepositoryWriteRefused()))
+                return
+            }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        if isClearingAnnotations {
+                            return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
+                        }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
+                    try state.updateAnnotations(
+                        itemID,
+                        note: parsedNote,
+                        tags: parsedTags,
+                        expectedNote: expectedNote,
+                        expectedTags: expectedTags,
+                        enforceBaseline: true
+                    )
+                }
+                self.apply(snapshot)
+                if !snapshot.warning {
+                    self.status = String(localized: "Note and tags saved.", bundle: L10n.bundle)
+                }
+                onResult?(.success(()))
+            } catch LibraryError.missingItem {
+                self.status = String(localized: "This item expired or was deleted before your changes were saved.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.missingItem))
+            } catch LibraryError.annotationConflict {
+                self.status = String(localized: "This item's note or tags changed elsewhere. Reopen the editor to review before saving.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.annotationConflict))
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.manifestTooLarge))
+            } catch VaultError.storageLimit {
+                self.status = String(localized: "Storage budget is full. Remove older items or shorten notes/snippets before saving.", bundle: L10n.bundle)
+                onResult?(.failure(VaultError.storageLimit))
+            } catch is CancellationError {
+                onResult?(.failure(CancellationError()))
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+                onResult?(.failure(error))
+            }
+        }
+    }
+    func createSnippet(title: String, body: String, onResult: (@MainActor (Result<SavedSnippet, Error>) -> Void)? = nil) {
+        guard !shuttingDown else { onResult?(.failure(CancellationError())); return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            onResult?(.failure(RepositoryWriteRefused()))
+            return
+        }
+        let normalized: (title: String, body: String)
+        do {
+            normalized = try ClipboardAnnotationPolicy.normalizeSnippet(title: title, body: body)
+        } catch {
+            status = String(localized: "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).", bundle: L10n.bundle)
+            onResult?(.failure(error))
+            return
+        }
+        let mutationGen = mutationAuthorizationGeneration
+        let newID = UUID()
+        let now = Date()
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                onResult?(.failure(RepositoryWriteRefused()))
+                return
+            }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
+                    _ = try state.createSnippet(id: newID, title: normalized.title, body: normalized.body, now: now)
+                }
+                self.apply(snapshot)
+                if let created = self.state.effectiveSnippets.first(where: { $0.id == newID }) {
+                    if self.libraryScope == .snippets,
+                       self.visibleSnippets.contains(where: { $0.id == created.id }) {
+                        self.selectedSnippetID = created.id
+                    }
+                    if !snapshot.warning { self.status = String(localized: "Snippet saved.", bundle: L10n.bundle) }
+                    onResult?(.success(created))
+                } else {
+                    onResult?(.failure(LibraryError.missingSnippet))
+                }
+            } catch LibraryError.snippetLimitReached {
+                self.status = String(localized: "You have reached the 500-snippet limit. Delete a snippet before adding another.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.snippetLimitReached))
+            } catch LibraryError.invalidSnippet {
+                self.status = String(localized: "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.invalidSnippet))
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That snippet exceeds Winnel's encrypted metadata limit. Shorten or delete older snippets first.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.manifestTooLarge))
+            } catch VaultError.storageLimit {
+                self.status = String(localized: "Storage budget is full. Remove older items or shorten snippets before saving.", bundle: L10n.bundle)
+                onResult?(.failure(VaultError.storageLimit))
+            } catch is CancellationError {
+                onResult?(.failure(CancellationError()))
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+                onResult?(.failure(error))
+            }
+        }
+    }
+    func updateSnippet(
+        id: UUID,
+        title: String,
+        body: String,
+        expectedUpdatedAt: Date?,
+        onResult: (@MainActor (Result<SavedSnippet, Error>) -> Void)? = nil
+    ) {
+        guard !shuttingDown else { onResult?(.failure(CancellationError())); return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            onResult?(.failure(RepositoryWriteRefused()))
+            return
+        }
+        let normalized: (title: String, body: String)
+        do {
+            normalized = try ClipboardAnnotationPolicy.normalizeSnippet(title: title, body: body)
+        } catch {
+            status = String(localized: "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).", bundle: L10n.bundle)
+            onResult?(.failure(error))
+            return
+        }
+        let mutationGen = mutationAuthorizationGeneration
+        let now = Date()
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                onResult?(.failure(RepositoryWriteRefused()))
+                return
+            }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
+                    _ = try state.updateSnippet(id, title: normalized.title, body: normalized.body, now: now, expectedUpdatedAt: expectedUpdatedAt)
+                }
+                self.apply(snapshot)
+                if let updated = self.state.effectiveSnippets.first(where: { $0.id == id }) {
+                    if !snapshot.warning { self.status = String(localized: "Snippet updated.", bundle: L10n.bundle) }
+                    onResult?(.success(updated))
+                } else {
+                    onResult?(.failure(LibraryError.missingSnippet))
+                }
+            } catch LibraryError.missingSnippet {
+                self.status = String(localized: "That snippet was deleted before your changes were saved.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.missingSnippet))
+            } catch LibraryError.annotationConflict {
+                self.status = String(localized: "That snippet changed elsewhere. Reopen the editor to review before saving.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.annotationConflict))
+            } catch LibraryError.invalidSnippet {
+                self.status = String(localized: "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.invalidSnippet))
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten or delete older snippets first.", bundle: L10n.bundle)
+                onResult?(.failure(LibraryError.manifestTooLarge))
+            } catch VaultError.storageLimit {
+                self.status = String(localized: "Storage budget is full. Remove older items or shorten snippets before saving.", bundle: L10n.bundle)
+                onResult?(.failure(VaultError.storageLimit))
+            } catch is CancellationError {
+                onResult?(.failure(CancellationError()))
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+                onResult?(.failure(error))
+            }
+        }
+    }
+    func deleteSnippet(_ id: UUID, expectedUpdatedAt: Date? = nil) {
+        guard !shuttingDown else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        let removalGen = nonShutdownLifecycleGeneration
+        trackMutationTask(confirmedRemoval: true) { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else { return }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
+                    }
+                }) { state in
+                    guard state.effectiveSnippets.contains(where: { $0.id == id }) else { return }
+                    try state.deleteSnippet(id, expectedUpdatedAt: expectedUpdatedAt)
+                }
+                self.apply(snapshot)
+                if !snapshot.warning { self.status = String(localized: "Snippet deleted.", bundle: L10n.bundle) }
+            } catch LibraryError.annotationConflict {
+                self.status = String(localized: "That snippet was edited elsewhere. Review it before deleting.", bundle: L10n.bundle)
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.nonShutdownLifecycleGeneration == removalGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
+    }
+    private enum SnippetRenderAttempt: Sendable {
+        case payload(ClipPayload)
+        case renderFailed(SnippetRenderError)
+        case outboundTooLarge
+    }
+    /// Copies an explicit-copy local snippet bound to the exact reviewed version shown in UI.
+    func copySnippet(_ snippet: SavedSnippet, now: Date = Date(), dismissPalette: Bool = true) {
+        copySnippet(snippet.id, expectedSnippet: snippet, now: now, dismissPalette: dismissPalette)
+    }
+    /// Copies an explicit-copy local snippet to the system clipboard. Templates without
+    /// `{{clipboard}}` never read NSPasteboard; templates with `{{clipboard}}` capture the
+    /// clipboard generation at invocation, enforce capture's permission, all-item blocked-marker,
+    /// settled non-excluded provenance, native non-translated plain-text, reviewed snippet version,
+    /// cancellation generation, and pre-write race recheck gates.
+    func copySnippet(_ id: UUID, expectedSnippet: SavedSnippet? = nil, now: Date = Date(), dismissPalette: Bool = true) {
+        cancelPendingClipboardAction()
+        let token = claimClipboard()
+        guard let currentSnippet = state.effectiveSnippets.first(where: { $0.id == id }) else {
+            status = String(localized: "That snippet was deleted before it could be copied.", bundle: L10n.bundle)
+            return
+        }
+        if let expectedSnippet, currentSnippet != expectedSnippet {
+            status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+            return
+        }
+        let reviewedSnippet = expectedSnippet ?? currentSnippet
+        guard let tokens = try? SnippetRenderer.tokenize(reviewedSnippet.body) else { return }
+        let needsClipboard = tokens.contains(.clipboard)
+        let invocationChangeCount: Int? = needsClipboard ? pasteboardService.changeCount : nil
+        let cancelGen = clipboardCancellationGeneration
+        runContentOperation(kind: .clipboard) { [self] operation in
+            do {
+                guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
+                    status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                    return
+                }
+                var readChangeCount: Int? = nil
+                var clipboardText: String? = nil
+                if needsClipboard, let expectedCount = invocationChangeCount {
+                    if monitor.hasPendingRead && monitor.state == .active {
+                        await monitor.waitForPendingRead()
+                    }
+                    guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                    guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
+                        status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                        return
+                    }
+                    guard pasteboardService.changeCount == expectedCount else {
+                        status = String(localized: "Clipboard changed before snippet could read it. Try again.", bundle: L10n.bundle)
+                        return
+                    }
+                    guard monitor.permitsSnippetClipboard(changeCount: expectedCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
+                        status = String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
+                        return
+                    }
+                    let readResult = await monitor.readPlainTextForSnippet(
+                        expectedChangeCount: expectedCount,
+                        maxUTF8Bytes: SnippetRenderer.defaultMaxOutputUTF8Bytes
+                    )
+                    guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                    guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
+                        status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                        return
+                    }
+                    switch readResult {
+                    case let .text(text, changeCount):
+                        clipboardText = text
+                        readChangeCount = changeCount
+                    case .blockedMarker:
+                        status = String(localized: "Current clipboard is marked private or was just written by Winnel, so {{clipboard}} was not inserted.", bundle: L10n.bundle)
+                        return
+                    case .permissionDenied:
+                        refreshClipboardAccessStatus()
+                        status = String(localized: "Clipboard access is denied in macOS, so {{clipboard}} could not be read.", bundle: L10n.bundle)
+                        return
+                    case .permissionRequired:
+                        refreshClipboardAccessStatus()
+                        status = String(localized: "Clipboard access needs your permission in Settings before {{clipboard}} can be read.", bundle: L10n.bundle)
+                        return
+                    case .oversized:
+                        status = String(localized: "Current clipboard text is too large to insert into {{clipboard}}.", bundle: L10n.bundle)
+                        return
+                    case .changed:
+                        status = String(localized: "Clipboard changed while reading {{clipboard}}. Try again.", bundle: L10n.bundle)
+                        return
+                    case .unavailable:
+                        status = String(localized: "Current clipboard has no plain text to insert into {{clipboard}}.", bundle: L10n.bundle)
+                        return
+                    }
+                }
+                let capturedClipboard = clipboardText
+                let attempt: SnippetRenderAttempt = try await detachedContent {
+                    let rendered: String
+                    do {
+                        rendered = try SnippetRenderer.render(
+                            tokens: tokens,
+                            context: SnippetRenderContext(now: now, clipboardPlainText: capturedClipboard)
+                        )
+                    } catch let err as SnippetRenderError {
+                        return .renderFailed(err)
+                    }
+                    let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(rendered.utf8))])
+                    guard let size = CapturePolicy().serializedSize(payload), size <= PasteboardService.maxOutboundBytes else {
+                        return .outboundTooLarge
+                    }
+                    return .payload(payload)
+                }
+                guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
+                    status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                    return
+                }
+                let payload: ClipPayload
+                switch attempt {
+                case .payload(let built):
+                    payload = built
+                case .renderFailed(.outputTooLarge), .outboundTooLarge:
+                    status = String(localized: "Rendered snippet exceeds Winnel's output size limit.", bundle: L10n.bundle)
+                    return
+                case .renderFailed:
+                    status = String(localized: "Current clipboard could not be inserted into {{clipboard}}.", bundle: L10n.bundle)
+                    return
+                }
+                if let expectedWriteCount = readChangeCount {
+                    guard monitor.permitsSnippetClipboard(changeCount: expectedWriteCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
+                        status = String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
+                        return
+                    }
+                    switch pasteboardService.writeIfUnchanged(payload, expectedChangeCount: expectedWriteCount, permissionOverride: monitor.currentPermissionStatus()) {
+                    case .written: break
+                    case .changed:
+                        status = String(localized: "Clipboard changed before snippet could be copied. Try again.", bundle: L10n.bundle)
+                        return
+                    case .blockedMarker:
+                        status = String(localized: "Current clipboard is marked private or was just written by Winnel, so {{clipboard}} was not inserted.", bundle: L10n.bundle)
+                        return
+                    case .permissionDenied:
+                        refreshClipboardAccessStatus()
+                        status = String(localized: "Clipboard access is denied in macOS, so {{clipboard}} could not be read.", bundle: L10n.bundle)
+                        return
+                    case .permissionRequired:
+                        refreshClipboardAccessStatus()
+                        status = String(localized: "Clipboard access needs your permission in Settings before {{clipboard}} can be read.", bundle: L10n.bundle)
+                        return
+                    case .writeFailed:
+                        status = String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                        return
+                    }
+                } else {
+                    guard pasteboardService.write(payload) else {
+                        status = String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                        return
+                    }
+                }
+                markRecentlyCopiedSnippet(id)
+                if dismissPalette { onDismissPalette?() }
+                status = String(localized: "Copied snippet.", bundle: L10n.bundle)
+                onFeedback?(.copied)
+            } catch is CancellationError {
+                return
+            } catch {
+                if contentOperationIsCurrent(operation) { fail(error) }
+            }
+        }
+    }
+    /// Idempotently pins an item without ever unpinning if clicked twice or already pinned elsewhere,
+    /// gated by lifecycle and edit authorization so lock/sleep/reset cannot promote RAM-only clips.
+    func pinItem(_ id: UUID) {
+        guard !shuttingDown, !lifecycleSuspended else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        let mutationGen = mutationAuthorizationGeneration
+        let now = Date()
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                return
+            }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
+                    guard state.items.contains(where: { $0.id == id }) else { throw LibraryError.missingItem }
+                    _ = try state.setPinned(id, true, now: now)
+                }
+                self.apply(snapshot)
+                if !snapshot.warning, snapshot.state.items.first(where: { $0.id == id })?.isPinned == true {
+                    self.status = String(localized: "Item pinned.", bundle: L10n.bundle)
+                }
+            } catch LibraryError.missingItem {
+                self.status = String(localized: "This item expired or was deleted before it could be pinned.", bundle: L10n.bundle)
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
+    }
+    func togglePin(_ id: UUID) {
+        guard !shuttingDown, !lifecycleSuspended else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        let mutationGen = mutationAuthorizationGeneration
+        let now = Date()
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                return
+            }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
+                    guard let item = state.items.first(where: { $0.id == id }) else { return }
+                    _ = try state.setPinned(id, !item.isPinned, now: now)
+                }
+                self.apply(snapshot)
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
+    }
     func createStack(name: String) {
         let ids = selectedItems.map(\.id)
-        guard !shuttingDown else { return }
+        guard !shuttingDown, !lifecycleSuspended else { return }
         guard !editsLocked else { status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle); return }
-        Task {
-            guard let repository else { status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
+        let mutationGen = mutationAuthorizationGeneration
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else { self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
             do {
-                let snapshot = try await repository.mutate { state in
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
                     guard ids.allSatisfy({ id in state.items.contains(where: { $0.id == id }) }) else {
                         throw StaleSelectionError.expired
                     }
                     _ = try state.createStack(name: name, itemIDs: ids)
                 }
-                apply(snapshot)
-                if !snapshot.warning { status = String(localized: "Stack saved.", bundle: L10n.bundle) }
+                self.apply(snapshot)
+                if !snapshot.warning { self.status = String(localized: "Stack saved.", bundle: L10n.bundle) }
             } catch StaleSelectionError.expired {
-                status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                self.status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+            } catch is CancellationError {
+                return
             } catch {
-                fail(error)
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
             }
         }
     }
@@ -1330,15 +2225,45 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func addToStack(_ id: UUID) { addItems(selectedItems.map(\.id), toStack: id) }
     func addItems(_ ids: [UUID], toStack id: UUID) {
-        guard !ids.isEmpty else { return }
-        perform({ state in
-            guard let stack = state.stacks.first(where: { $0.id == id }) else { return }
-            var members = stack.memberships
-            for itemID in ids where state.items.contains(where: { $0.id == itemID }) && !members.contains(where: { $0.itemID == itemID }) {
-                members.append(.init(itemID: itemID))
+        guard !ids.isEmpty, !shuttingDown, !lifecycleSuspended else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        let mutationGen = mutationAuthorizationGeneration
+        let now = Date()
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else {
+                self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
+                return
             }
-            _ = try state.setMemberships(id, memberships: members, now: Date())
-        }, success: String(localized: "Added to stack.", bundle: L10n.bundle))
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) { state in
+                    guard let stack = state.stacks.first(where: { $0.id == id }) else { return }
+                    var members = stack.memberships
+                    for itemID in ids where state.items.contains(where: { $0.id == itemID }) && !members.contains(where: { $0.itemID == itemID }) {
+                        members.append(.init(itemID: itemID))
+                    }
+                    _ = try state.setMemberships(id, memberships: members, now: now)
+                }
+                self.apply(snapshot)
+                if !snapshot.warning { self.status = String(localized: "Added to stack.", bundle: L10n.bundle) }
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
     }
     func removeFromStack(_ id: UUID, itemID: UUID) { perform { state in guard let stack = state.stacks.first(where: { $0.id == id }) else { return }; _ = try state.setMemberships(id, memberships: stack.memberships.filter { $0.itemID != itemID }, now: Date()) } }
     func associateURL(stackID: UUID, itemID: UUID, url: String?) {
@@ -1393,7 +2318,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func resetStorageAfterConfirmation() { deleteAllData() }
     func deleteAllData() {
-        captureControlGeneration += 1; invalidateContentOperations(); monitor.pause()
+        captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.pause()
         Task { do {
             guard let repository else { status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
             let resetSnapshot = try await repository.reset()
@@ -1693,7 +2618,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         result.fileReferences = payload.fileReferences.map(FileReferenceMetadata.resolve)
         return result
     }
-    func exportSelection(format: ExportFormat, includeImages: Bool, stackID: UUID? = nil) {
+    func exportSelection(format: ExportFormat, includeImages: Bool, includeAnnotations: Bool = true, stackID: UUID? = nil) {
         let stack: SavedStack?
         if let stackID {
             guard let found = state.stacks.first(where: { $0.id == stackID }) else {
@@ -1724,7 +2649,8 @@ private enum ShortcutSettingsError: Error, Equatable {
             do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
             for item in items {
                 guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
-                bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Export selection exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
+                bytes += item.payloadByteCount + (includeAnnotations ? ((item.note?.utf8.count ?? 0) + item.effectiveTags.reduce(0, { $0 + $1.utf8.count + 4 })) : 0)
+                guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Export selection exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
                 guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
                     if contentOperationIsCurrent(operation), generation == exportGeneration { status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle) }
                     return
@@ -1736,7 +2662,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             let capturedEntries = entries
             let document = try await detachedContent {
                 let resolved = capturedEntries.map { entry in ExportEntry(item: entry.item, payload: Self.resolvingFileMetadata(entry.payload), associatedURL: entry.associatedURL) }
-                return try ExportBuilder.make(entries: resolved, title: title, format: format, includeImages: includeImages)
+                return try ExportBuilder.make(entries: resolved, title: title, format: format, includeImages: includeImages, includeAnnotations: includeAnnotations)
             }
             guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
             let url: URL?
@@ -1842,6 +2768,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         } catch { fail(error) } }
     }
     func retryStorage() {
+        mutationAuthorizationGeneration += 1
         invalidateContentOperations()
         Task { do {
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
@@ -1877,7 +2804,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func handleLifecycleSuspension(screenLocked locked: Bool = false) {
         if locked { screenLocked = true }
-        lifecycleSuspended = true; captureControlGeneration += 1; invalidateContentOperations(); monitor.suspend()
+        lifecycleSuspended = true; captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.suspend()
     }
     func handleScreenUnlocked() { screenLocked = false; resumeAfterWake() }
     /// Wake and session activation never end a suspension while the screen is known to be locked.
@@ -1900,7 +2827,13 @@ private enum ShortcutSettingsError: Error, Equatable {
         if let until = state.settings.pauseUntil, until <= now, recoveryMessage == nil { explicitPause = false; resumeCapture() }
     }
     func shutdown() async {
-        captureControlGeneration += 1; shuttingDown = true; invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
+        captureControlGeneration += 1; shuttingDown = true; invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
+        // Allow any already-confirmed non-RAM-promoting settings write (such as switching to
+        // RAM-only retention to clear recent history) and confirmed removals (snippet deletes,
+        // annotation clears) to complete before shutdown maintenance.
+        await waitForSettingsWrite()
+        let removals = Array(pendingConfirmedRemovalTasks.values)
+        for task in removals { await task.value }
         do { if let repository, !editsLocked { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
         if fixtureMode, let vaultDirectory { try? FileManager.default.removeItem(at: vaultDirectory) }
     }

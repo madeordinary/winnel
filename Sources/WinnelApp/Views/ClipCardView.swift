@@ -25,6 +25,8 @@ struct ClipCardView: View {
     var onDelete: () -> Void
     var onCopyPlainText: (() -> Void)? = nil
     var onCopyTransform: ((TextTransform) -> Void)? = nil
+    var onCopyAndPin: (() -> Void)? = nil
+    var onEditAnnotations: (() -> Void)? = nil
     var stacks: [SavedStack] = []
     var onAddToStack: ((UUID) -> Void)? = nil
 
@@ -80,8 +82,14 @@ struct ClipCardView: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityActions {
             Button(String(localized: "Copy", bundle: L10n.bundle)) { onActivate() }
+            if let onCopyAndPin {
+                Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { onCopyAndPin() }
+            }
             if let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
                 Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { onCopyPlainText() }
+            }
+            if let onEditAnnotations {
+                Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { onEditAnnotations() }
             }
             Button(String(localized: "Preview", bundle: L10n.bundle)) { onPreview() }
             if allowsMultiSelection {
@@ -151,6 +159,9 @@ struct ClipCardView: View {
                     .font(.system(size: 14, weight: .semibold, design: .monospaced))
                     .foregroundStyle(labelColor)
                     .lineLimit(1)
+                if item.hasAnnotations {
+                    ItemAnnotationChipsView(item: item, overDarkScrim: !darkText, maxTags: 2)
+                }
                 cardFooter(overDarkScrim: !darkText, secondaryTint: labelColor.opacity(0.75))
             }
             .padding(.horizontal, 11).padding(.bottom, 10).padding(.top, 16)
@@ -181,6 +192,9 @@ struct ClipCardView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(WinnelStyle.displayText(item.textPreview))
                         .font(.system(size: 11.5, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                    if item.hasAnnotations {
+                        ItemAnnotationChipsView(item: item, overDarkScrim: true, maxTags: 2)
+                    }
                     cardFooter(overDarkScrim: true, trailingDetail: WinnelStyle.bytes(item.payloadByteCount))
                 }
                 .padding(.horizontal, 10).padding(.bottom, 9).padding(.top, 22)
@@ -210,8 +224,11 @@ struct ClipCardView: View {
             Text(WinnelStyle.highlighted(WinnelStyle.displayText(info.displayPath.isEmpty ? item.textPreview : info.displayPath), query: query, font: .system(size: 11.5)))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(item.hasAnnotations ? 1 : 2)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if item.hasAnnotations {
+                ItemAnnotationChipsView(item: item, maxTags: 2)
+            }
             cardFooter(overDarkScrim: false)
         }
         .padding(.horizontal, 12).padding(.top, topContentInset).padding(.bottom, 9)
@@ -237,6 +254,9 @@ struct ClipCardView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if item.hasAnnotations {
+                ItemAnnotationChipsView(item: item, maxTags: 2)
+            }
             cardFooter(overDarkScrim: false, trailingDetail: WinnelStyle.bytes(item.payloadByteCount))
         }
         .padding(.horizontal, 12).padding(.top, topContentInset).padding(.bottom, 9)
@@ -248,8 +268,11 @@ struct ClipCardView: View {
                 .font(.system(size: 12.5))
                 .foregroundStyle(.primary)
                 .lineSpacing(2)
-                .lineLimit(height > 140 ? 4 : 3)
+                .lineLimit(item.hasAnnotations ? (height > 140 ? 3 : 2) : (height > 140 ? 4 : 3))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if item.hasAnnotations {
+                ItemAnnotationChipsView(item: item, maxTags: 2)
+            }
             cardFooter(overDarkScrim: false, trailingDetail: item.kind == .richText ? String(localized: "Rich", bundle: L10n.bundle) : nil)
         }
         .padding(.horizontal, 12).padding(.top, topContentInset).padding(.bottom, 9)
@@ -351,18 +374,22 @@ struct ClipCardView: View {
 
     @ViewBuilder private var contextMenuItems: some View {
         Button(String(localized: "Copy", bundle: L10n.bundle)) { onActivate() }
+        if let onCopyAndPin {
+            Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { onCopyAndPin() }
+        }
         if let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
             Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { onCopyPlainText() }
         }
         if let onCopyTransform, [.text, .richText, .url].contains(item.kind) {
             Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
-                ForEach(TextTransform.allCases, id: \.self) { transform in
-                    Button(transform.label) { onCopyTransform(transform) }
-                }
+                GroupedTransformMenuItems(onSelect: onCopyTransform)
             }
         }
         Button(String(localized: "Preview", bundle: L10n.bundle)) { onPreview() }
         Divider()
+        if let onEditAnnotations {
+            Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { onEditAnnotations() }
+        }
         Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { onTogglePin() }
         if let onAddToStack, !stacks.isEmpty {
             Menu(String(localized: "Add to Stack", bundle: L10n.bundle)) {
@@ -380,7 +407,9 @@ struct ClipCardView: View {
         let source = item.source.confidence == .inferred ? String(localized: "\(sourceName) (inferred)", bundle: L10n.bundle) : sourceName
         let prefix = stackPosition.map { String(localized: "Item \($0), ", bundle: L10n.bundle) } ?? ""
         let pinned = item.isPinned ? String(localized: ", Pinned", bundle: L10n.bundle) : ""
+        let notePart = item.note.flatMap { $0.isEmpty ? nil : String(localized: ", Note: \(WinnelStyle.displayText(String($0.prefix(120))))", bundle: L10n.bundle) } ?? ""
+        let tagsPart = item.effectiveTags.isEmpty ? "" : String(localized: ", Tags: \(item.effectiveTags.map { "#\($0)" }.joined(separator: ", "))", bundle: L10n.bundle)
         let preview = WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview)
-        return "\(prefix)\(item.kind.label): \(preview). \(source), \(WinnelStyle.age(item.copiedAt))\(pinned)"
+        return "\(prefix)\(item.kind.label): \(preview). \(source), \(WinnelStyle.age(item.copiedAt))\(pinned)\(notePart)\(tagsPart)"
     }
 }

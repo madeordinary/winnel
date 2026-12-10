@@ -103,4 +103,80 @@ final class ExportTests: XCTestCase {
         XCTAssertThrowsError(try ExportWriter.write(document: doc, to: root))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
     }
+
+    func testFixedExportByteFixturesWithoutAndWithAnnotations() throws {
+        let fixedID = try XCTUnwrap(UUID(uuidString: "11111111-2222-3333-4444-555555555555"))
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let source = SourceApplication(bundleIdentifier: "synthetic.export", name: "Notes", confidence: .established)
+        let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("Hello world".utf8))])
+
+        // Without annotations: exact byte-identical legacy JSON and Markdown format (no note/tags keys).
+        let plainItem = ClipboardItem(id: fixedID, copiedAt: fixedDate, source: source, kind: .text, textPreview: "Hello world", payloadByteCount: payload.byteCount, fingerprint: payload.fingerprint)
+        let plainJSON = try ExportBuilder.make(entries: [.init(item: plainItem, payload: payload)], title: "Sample", format: .json)
+        let expectedPlainJSON = """
+        {
+          "items" : [
+            {
+              "copiedAt" : "2023-11-14T22:13:20Z",
+              "files" : [
+
+              ],
+              "id" : "11111111-2222-3333-4444-555555555555",
+              "kind" : "text",
+              "source" : {
+                "bundleIdentifier" : "synthetic.export",
+                "confidence" : "established",
+                "name" : "Notes"
+              },
+              "text" : "Hello world"
+            }
+          ],
+          "schemaVersion" : 1,
+          "title" : "Sample"
+        }
+        """
+        XCTAssertEqual(plainJSON.preview, expectedPlainJSON)
+        let plainMD = try ExportBuilder.make(entries: [.init(item: plainItem, payload: payload)], title: "Sample", format: .markdown)
+        XCTAssertEqual(plainMD.preview, "# Sample\n\nHello world\n\n---\n\n")
+
+        // With annotations: exact JSON keys and Markdown lines appear deterministically.
+        let annotatedItem = ClipboardItem(id: fixedID, copiedAt: fixedDate, source: source, kind: .text, textPreview: "Hello world", payloadByteCount: payload.byteCount, fingerprint: payload.fingerprint, note: "Important excerpt", tags: ["swift", "release"])
+        let annotatedJSON = try ExportBuilder.make(entries: [.init(item: annotatedItem, payload: payload)], title: "Sample", format: .json)
+        let expectedAnnotatedJSON = """
+        {
+          "items" : [
+            {
+              "copiedAt" : "2023-11-14T22:13:20Z",
+              "files" : [
+
+              ],
+              "id" : "11111111-2222-3333-4444-555555555555",
+              "kind" : "text",
+              "note" : "Important excerpt",
+              "source" : {
+                "bundleIdentifier" : "synthetic.export",
+                "confidence" : "established",
+                "name" : "Notes"
+              },
+              "tags" : [
+                "swift",
+                "release"
+              ],
+              "text" : "Hello world"
+            }
+          ],
+          "schemaVersion" : 1,
+          "title" : "Sample"
+        }
+        """
+        XCTAssertEqual(annotatedJSON.preview, expectedAnnotatedJSON)
+        let annotatedMD = try ExportBuilder.make(entries: [.init(item: annotatedItem, payload: payload)], title: "Sample", format: .markdown)
+        XCTAssertEqual(annotatedMD.preview, "# Sample\n\nHello world\n\nNote: Important excerpt\n\nTags: #swift, #release\n\n---\n\n")
+
+        // Omitting annotations explicitly yields byte-identical legacy JSON and Markdown.
+        let omittedJSON = try ExportBuilder.make(entries: [.init(item: annotatedItem, payload: payload)], title: "Sample", format: .json, includeAnnotations: false)
+        XCTAssertEqual(omittedJSON.content, plainJSON.content)
+        let omittedMD = try ExportBuilder.make(entries: [.init(item: annotatedItem, payload: payload)], title: "Sample", format: .markdown, includeAnnotations: false)
+        XCTAssertEqual(omittedMD.content, plainMD.content)
+    }
 }

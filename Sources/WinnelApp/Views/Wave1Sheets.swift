@@ -1,0 +1,578 @@
+import SwiftUI
+import WinnelCore
+
+struct ItemSheetTarget: Identifiable, Equatable {
+    let id: UUID
+}
+
+enum SnippetSheetTarget: Identifiable, Equatable {
+    case create
+    case edit(UUID)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let uuid): return uuid.uuidString
+        }
+    }
+}
+
+/// Reusable grouped submenu items for deterministic Wave 1 plain-text transforms.
+struct GroupedTransformMenuItems: View {
+    let onSelect: (TextTransform) -> Void
+
+    var body: some View {
+        ForEach(TextTransformGroup.allCases, id: \.self) { group in
+            Menu(group.label) {
+                ForEach(TextTransform.transforms(in: group), id: \.self) { transform in
+                    Button(transform.label) { onSelect(transform) }
+                }
+            }
+        }
+    }
+}
+
+/// Compact read-only indicator strip for item notes and tags on cards and rows.
+struct ItemAnnotationChipsView: View {
+    let item: ClipboardItem
+    var overDarkScrim = false
+    var maxTags = 2
+
+    var body: some View {
+        if item.hasAnnotations {
+            HStack(spacing: 4) {
+                if let note = item.note, !note.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "note.text")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(WinnelStyle.displayText(note))
+                            .lineLimit(1)
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(overDarkScrim ? Color.white.opacity(0.92) : Color.secondary)
+                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                    .background(
+                        overDarkScrim ? Color.black.opacity(0.42) : Color.primary.opacity(0.065),
+                        in: Capsule()
+                    )
+                    .frame(maxWidth: 110, alignment: .leading)
+                }
+                let tags = item.effectiveTags
+                ForEach(Array(tags.prefix(maxTags)), id: \.self) { tag in
+                    Text(verbatim: "#\(tag)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(overDarkScrim ? Color.white : WinnelStyle.accent)
+                        .lineLimit(1)
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                        .background(
+                            overDarkScrim ? Color.black.opacity(0.45) : WinnelStyle.accent.opacity(0.13),
+                            in: Capsule()
+                        )
+                }
+                if tags.count > maxTags {
+                    Text(verbatim: "+\(tags.count - maxTags)")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(overDarkScrim ? Color.white.opacity(0.85) : Color.secondary)
+                }
+            }
+        }
+    }
+}
+
+/// Explicit-Save editor for an item's encrypted note and tags.
+/// Snapshots the opening baseline on appear, rejects stale concurrent overwrites,
+/// preserves retention semantics without silently pinning, and dismisses on lock/reset/shutdown.
+struct AnnotationEditorSheet: View {
+    @ObservedObject var model: AppModel
+    let itemID: UUID
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var noteText = ""
+    @State private var tagInput = ""
+    @State private var openingNote: String? = nil
+    @State private var openingTags: [String]? = nil
+    @State private var initialized = false
+    @State private var saving = false
+    @State private var errorMessage: String? = nil
+    @FocusState private var noteFocused: Bool
+
+    private var liveItem: ClipboardItem? {
+        model.state.items.first { $0.id == itemID }
+    }
+    private var noteByteCount: Int {
+        noteText.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+    }
+    private var parsedTagPreview: Result<[String], Error> {
+        do {
+            let parsed = try ClipboardAnnotationPolicy.parseTagInput(tagInput) ?? []
+            return .success(parsed)
+        } catch {
+            return .failure(error)
+        }
+    }
+    private var canSave: Bool {
+        guard liveItem != nil, !saving, !model.editsLocked else { return false }
+        guard noteByteCount <= ClipboardAnnotationPolicy.maxNoteUTF8Bytes else { return false }
+        if case .failure = parsedTagPreview { return false }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WinnelSectionHeader(
+                title: String(localized: "Edit Note & Tags", bundle: L10n.bundle),
+                subtitle: String(localized: "Notes and tags stay encrypted locally and are searchable with text or #tag.", bundle: L10n.bundle),
+                symbol: "tag"
+            )
+
+            if let item = liveItem {
+                if !model.state.isSaved(item.id) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(String(localized: "This recent item expires under your retention rules. Adding a note or tag does not pin it automatically.", bundle: L10n.bundle))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(String(localized: "Pin Item", bundle: L10n.bundle)) {
+                            model.pinItem(item.id)
+                        }
+                        .controlSize(.small)
+                        .disabled(saving)
+                    }
+                    .padding(10)
+                    .background(WinnelStyle.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(String(localized: "Note", bundle: L10n.bundle)).font(.headline)
+                        Spacer()
+                        Text(String(localized: "\(noteByteCount) / \(ClipboardAnnotationPolicy.maxNoteUTF8Bytes) bytes", bundle: L10n.bundle))
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(noteByteCount > ClipboardAnnotationPolicy.maxNoteUTF8Bytes ? .red : .secondary)
+                    }
+                    TextEditor(text: $noteText)
+                        .font(.body)
+                        .focused($noteFocused)
+                        .disabled(saving)
+                        .frame(minHeight: 96, maxHeight: 140)
+                        .padding(6)
+                        .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(WinnelStyle.paperEdge, lineWidth: 0.75))
+                        .accessibilityLabel(String(localized: "Item note", bundle: L10n.bundle))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(String(localized: "Tags", bundle: L10n.bundle)).font(.headline)
+                    TextField(
+                        text: $tagInput,
+                        prompt: Text(String(localized: "work, swift, release-notes", bundle: L10n.bundle))
+                    ) {
+                        Text(String(localized: "Tags", bundle: L10n.bundle))
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(saving)
+                    .accessibilityLabel(String(localized: "Item tags, comma separated", bundle: L10n.bundle))
+                    Text(String(localized: "Separate tags with commas. Up to 16 tags, 48 bytes each. Spaces become hyphens.", bundle: L10n.bundle))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    switch parsedTagPreview {
+                    case .success(let tags) where !tags.isEmpty:
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(tags, id: \.self) { tag in
+                                    Text(verbatim: "#\(tag)")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(WinnelStyle.accent)
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(WinnelStyle.accent.opacity(0.14), in: Capsule())
+                                }
+                            }
+                        }
+                    case .failure:
+                        Text(String(localized: "Tags must be 48 bytes or less, up to 16 total, without # inside a tag name.", bundle: L10n.bundle))
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    default:
+                        EmptyView()
+                    }
+                }
+            } else {
+                Label(
+                    String(localized: "This item expired or was deleted before changes were saved.", bundle: L10n.bundle),
+                    systemImage: "exclamationmark.triangle"
+                )
+                .foregroundStyle(.secondary)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                if liveItem?.hasAnnotations == true {
+                    Button(String(localized: "Clear Note & Tags", bundle: L10n.bundle)) {
+                        noteText = ""
+                        tagInput = ""
+                    }
+                    .disabled(saving)
+                }
+                Spacer()
+                Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
+                Button(String(localized: "Save", bundle: L10n.bundle)) { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 460, idealWidth: 490)
+        .background(WinnelStyle.canvas)
+        .tint(WinnelStyle.accent)
+        .interactiveDismissDisabled(saving)
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            if let item = liveItem {
+                openingNote = item.note
+                openingTags = item.tags
+                noteText = item.note ?? ""
+                tagInput = item.effectiveTags.joined(separator: ", ")
+            }
+            noteFocused = true
+        }
+        .onChange(of: model.editorInvalidationGeneration) { _, _ in
+            dismiss()
+        }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        saving = true
+        errorMessage = nil
+        model.updateItemAnnotations(
+            itemID: itemID,
+            note: noteText,
+            rawTagInput: tagInput,
+            expectedNote: openingNote,
+            expectedTags: openingTags
+        ) { result in
+            saving = false
+            switch result {
+            case .success:
+                dismiss()
+            case .failure:
+                errorMessage = model.status
+            }
+        }
+    }
+}
+
+/// Explicit-Save sheet for creating or editing a local quick snippet/template.
+struct SnippetEditorSheet: View {
+    @ObservedObject var model: AppModel
+    let target: SnippetSheetTarget
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title = ""
+    @State private var bodyText = ""
+    @State private var openingUpdatedAt: Date? = nil
+    @State private var initialized = false
+    @State private var saving = false
+    @State private var errorMessage: String? = nil
+    @FocusState private var titleFocused: Bool
+
+    private var editingID: UUID? {
+        if case .edit(let id) = target { return id }
+        return nil
+    }
+    private var existingSnippet: SavedSnippet? {
+        guard let editingID else { return nil }
+        return model.state.effectiveSnippets.first { $0.id == editingID }
+    }
+    private var titleBytes: Int {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+    }
+    private var bodyBytes: Int {
+        bodyText.utf8.count
+    }
+    private var canSave: Bool {
+        guard !saving, !model.editsLocked else { return false }
+        if editingID != nil && existingSnippet == nil { return false }
+        return titleBytes > 0
+            && titleBytes <= ClipboardAnnotationPolicy.maxSnippetTitleUTF8Bytes
+            && !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && bodyBytes <= ClipboardAnnotationPolicy.maxSnippetBodyUTF8Bytes
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WinnelSectionHeader(
+                title: editingID == nil ? String(localized: "New Snippet", bundle: L10n.bundle) : String(localized: "Edit Snippet", bundle: L10n.bundle),
+                subtitle: String(localized: "Reusable local templates that expand only when you explicitly copy them from Winnel.", bundle: L10n.bundle),
+                symbol: "doc.text"
+            )
+
+            if editingID != nil && existingSnippet == nil {
+                Label(
+                    String(localized: "This snippet was deleted before changes were saved.", bundle: L10n.bundle),
+                    systemImage: "exclamationmark.triangle"
+                )
+                .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(String(localized: "Title", bundle: L10n.bundle)).font(.headline)
+                        Spacer()
+                        Text(String(localized: "\(titleBytes) / \(ClipboardAnnotationPolicy.maxSnippetTitleUTF8Bytes) bytes", bundle: L10n.bundle))
+                            .font(.caption).monospacedDigit()
+                            .foregroundStyle(titleBytes > ClipboardAnnotationPolicy.maxSnippetTitleUTF8Bytes ? .red : .secondary)
+                    }
+                    TextField(
+                        text: $title,
+                        prompt: Text(String(localized: "e.g. Daily Standup Note", bundle: L10n.bundle))
+                    ) {
+                        Text(String(localized: "Snippet title", bundle: L10n.bundle))
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .focused($titleFocused)
+                    .disabled(saving)
+                    .accessibilityLabel(String(localized: "Snippet title", bundle: L10n.bundle))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(String(localized: "Template Body", bundle: L10n.bundle)).font(.headline)
+                        Spacer()
+                        Text(String(localized: "\(bodyBytes) / \(ClipboardAnnotationPolicy.maxSnippetBodyUTF8Bytes) bytes", bundle: L10n.bundle))
+                            .font(.caption).monospacedDigit()
+                            .foregroundStyle(bodyBytes > ClipboardAnnotationPolicy.maxSnippetBodyUTF8Bytes ? .red : .secondary)
+                    }
+                    TextEditor(text: $bodyText)
+                        .font(.system(.body, design: .monospaced))
+                        .disabled(saving)
+                        .frame(minHeight: 130, maxHeight: 200)
+                        .padding(6)
+                        .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(WinnelStyle.paperEdge, lineWidth: 0.75))
+                        .accessibilityLabel(String(localized: "Snippet template body", bundle: L10n.bundle))
+
+                    HStack(spacing: 6) {
+                        Text(String(localized: "Insert:", bundle: L10n.bundle))
+                            .font(.caption).foregroundStyle(.secondary)
+                        ForEach(["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}"], id: \.self) { token in
+                            Button(token) { bodyText += token }
+                                .controlSize(.small)
+                                .font(.system(size: 11, design: .monospaced))
+                                .disabled(saving)
+                        }
+                    }
+
+                    Text(String(localized: "No background keystroke expansion. {{clipboard}} inserts plain text only, skips private copies, and requires verified capture whenever app exclusions are active.", bundle: L10n.bundle))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
+                Button(editingID == nil ? String(localized: "Save Snippet", bundle: L10n.bundle) : String(localized: "Update Snippet", bundle: L10n.bundle)) { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 500, idealWidth: 540)
+        .background(WinnelStyle.canvas)
+        .tint(WinnelStyle.accent)
+        .interactiveDismissDisabled(saving)
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            if let existing = existingSnippet {
+                title = existing.title
+                bodyText = existing.body
+                openingUpdatedAt = existing.updatedAt
+            }
+            titleFocused = true
+        }
+        .onChange(of: model.editorInvalidationGeneration) { _, _ in
+            dismiss()
+        }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        saving = true
+        errorMessage = nil
+        if let editingID {
+            model.updateSnippet(id: editingID, title: title, body: bodyText, expectedUpdatedAt: openingUpdatedAt) { result in
+                saving = false
+                switch result {
+                case .success: dismiss()
+                case .failure: errorMessage = model.status
+                }
+            }
+        } else {
+            model.createSnippet(title: title, body: bodyText) { result in
+                saving = false
+                switch result {
+                case .success: dismiss()
+                case .failure: errorMessage = model.status
+                }
+            }
+        }
+    }
+}
+
+/// Visual card for a local SavedSnippet in both Palette and Library views.
+struct SnippetCardView: View {
+    let snippet: SavedSnippet
+    var query = ""
+    let isSelected: Bool
+    var isRecentlyCopied = false
+    var shortcutNumber: Int? = nil
+    var height: CGFloat = 132
+    var onSelect: () -> Void
+    var onCopy: () -> Void
+    var onEdit: () -> Void
+    var onDelete: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var usesClipboard: Bool {
+        SnippetRenderer.containsClipboardPlaceholder(snippet.body)
+    }
+
+    var body: some View {
+        ZStack {
+            WinnelStyle.cardSurface(for: scheme)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(WinnelStyle.accent)
+                        .accessibilityHidden(true)
+                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(snippet.title), query: query, font: .system(size: 12.5, weight: .semibold)))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                Text(WinnelStyle.highlighted(WinnelStyle.displayText(snippet.body), query: query, font: .system(size: 11.5, design: .monospaced)))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(height > 140 ? 4 : 3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                HStack(spacing: 5) {
+                    if usesClipboard {
+                        Label(String(localized: "Uses clipboard", bundle: L10n.bundle), systemImage: "clipboard")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(String(localized: "Template", bundle: L10n.bundle))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let shortcutNumber, (1...9).contains(shortcutNumber) {
+                        Text(verbatim: "⌘\(shortcutNumber)")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, isRecentlyCopied ? 28 : 11)
+            .padding(.bottom, 9)
+
+            VStack {
+                HStack {
+                    if isRecentlyCopied {
+                        Label(String(localized: "Copied", bundle: L10n.bundle), systemImage: "checkmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Color.black.opacity(0.76), in: Capsule())
+                    }
+                    Spacer()
+                    if isHovered {
+                        HStack(spacing: 4) {
+                            miniButton(symbol: "pencil", label: String(localized: "Edit Snippet…", bundle: L10n.bundle), action: onEdit)
+                            miniButton(symbol: "trash", label: String(localized: "Delete Snippet…", bundle: L10n.bundle), action: onDelete)
+                        }
+                    }
+                }
+                .padding(8)
+                Spacer()
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isSelected ? WinnelStyle.accent : WinnelStyle.cardBorder(for: scheme), lineWidth: isSelected ? 2 : 0.75)
+        )
+        .shadow(color: Color.black.opacity(scheme == .dark ? (isSelected ? 0.35 : 0.22) : (isSelected ? 0.12 : 0.05)), radius: isSelected ? 6 : 2, y: 1)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onHover { isHovered = $0 }
+        .onTapGesture(count: 2) { onCopy() }
+        .onTapGesture(count: 1) { onSelect() }
+        .contextMenu {
+            Button(String(localized: "Copy Snippet", bundle: L10n.bundle)) { onCopy() }
+            Button(String(localized: "Edit Snippet…", bundle: L10n.bundle)) { onEdit() }
+            Divider()
+            Button(String(localized: "Delete Snippet…", bundle: L10n.bundle), role: .destructive) { onDelete() }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "Snippet: \(WinnelStyle.displayText(snippet.title)). \(WinnelStyle.displayText(String(snippet.body.prefix(160))))", bundle: L10n.bundle))
+        .accessibilityHint(String(localized: "Double-click or press Return to render and copy this snippet.", bundle: L10n.bundle))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityActions {
+            Button(String(localized: "Copy Snippet", bundle: L10n.bundle)) { onCopy() }
+            Button(String(localized: "Edit Snippet…", bundle: L10n.bundle)) { onEdit() }
+            Button(String(localized: "Delete Snippet…", bundle: L10n.bundle)) { onDelete() }
+        }
+    }
+
+    private func miniButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Color.black.opacity(0.68), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}

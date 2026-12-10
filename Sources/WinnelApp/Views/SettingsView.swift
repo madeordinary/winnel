@@ -165,7 +165,7 @@ struct SettingsView: View {
             } header: {
                 Text(String(localized: "Keep", bundle: L10n.bundle))
             } footer: {
-                Text(String(localized: "Pins and saved stacks stay until you remove them. Removing a final saved reference keeps an item only while its actual copy time is eligible.", bundle: L10n.bundle))
+                Text(String(localized: "Pins, saved stacks and saved snippets stay until you remove them. Adding a note or tag does not pin a recent item. Removing a final saved reference keeps an item only while its actual copy time is eligible.", bundle: L10n.bundle))
             }
             Section {
                 LabeledContent(String(localized: "Managed storage", bundle: L10n.bundle), value: WinnelStyle.bytes(model.usageBytes))
@@ -221,7 +221,8 @@ struct SettingsView: View {
             }
         case .privacy:
             Section {
-                Text(String(localized: "Your library stays on this Mac. Winnel has no account, cloud sync, analytics, AI or automatic crash uploads. Captured payloads, paths, stack names, metadata, search indexes and previews are encrypted at rest with a Keychain key.", bundle: L10n.bundle))
+                Text(String(localized: "Your library stays on this Mac. Winnel has no account, cloud sync, analytics, AI or automatic crash uploads. Captured payloads, paths, stack names, item notes, tags, local snippets, metadata, search indexes and previews are encrypted at rest with a Keychain key.", bundle: L10n.bundle))
+                Text(String(localized: "Local snippets expand only when you explicitly copy them from Winnel—never by watching your typing in other apps. When a snippet uses {{clipboard}}, it reads plain text only, skips private markers, and requires verified non-excluded capture whenever app exclusions are configured.", bundle: L10n.bundle))
                 Text(String(localized: "Copy and Paste deliberately replace the system clipboard. Other local apps can observe it. Winnel does not restore an older clipboard later, scrape source pages, fetch remote previews or read arbitrary referenced files. File exports contain references only.", bundle: L10n.bundle))
                 Text(String(localized: "Copies that macOS marks as arriving through Universal Clipboard from your iPhone, iPad or another Mac are not recorded. Winnel asks macOS to keep items it copies for you on this Mac rather than offering them to your other devices.", bundle: L10n.bundle))
                 Text(String(localized: "Unavailable keys or storage failures pause affected work. Winnel never silently stores plaintext or replaces an existing key or library.", bundle: L10n.bundle))
@@ -296,7 +297,7 @@ struct SettingsView: View {
     private func addExclusion() { let identifier = exclusion.trimmingCharacters(in: .whitespacesAndNewlines); guard !identifier.isEmpty else { return }; var settings = model.state.settings; settings.excludedBundleIdentifiers.insert(identifier); model.updateSettings(settings); exclusion = "" }
     private var clearTitle: String { switch clearing { case .recent: String(localized: "Clear Recent?", bundle: L10n.bundle); case .all: String(localized: "Delete all Winnel data?", bundle: L10n.bundle); case .clipboard: String(localized: "Clear the current system clipboard?", bundle: L10n.bundle); case nil: "" } }
     private var clearButton: String { switch clearing { case .recent: String(localized: "Clear Recent", bundle: L10n.bundle); case .all: String(localized: "Delete All Data", bundle: L10n.bundle); case .clipboard: String(localized: "Clear clipboard", bundle: L10n.bundle); case nil: "" } }
-    private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins and saved stacks remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, stacks, indexes, previews and pending queues from Winnel. Settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }
+    private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins, saved stacks and saved snippets remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, notes, tags, stacks, saved snippets, indexes, previews and pending queues from Winnel. Settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }
 }
 
 

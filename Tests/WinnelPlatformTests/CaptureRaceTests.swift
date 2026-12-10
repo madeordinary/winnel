@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import CoreServices
 import WinnelCore
 @testable import WinnelPlatform
 
@@ -92,5 +93,369 @@ final class CaptureRaceTests: XCTestCase {
             monitor.stop()
             board.releaseGlobally()
         }
+    }
+
+    @MainActor func testSnippetClipboardReadBlocksSecondItemMarkerWithoutCallingProvider() async {
+        let board = NSPasteboard(name: .init("winnel-snippet-second-marker-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let provider = ChangingProvider(.replace)
+        let first = NSPasteboardItem()
+        XCTAssertTrue(first.setDataProvider(provider, forTypes: [.string]))
+        let second = NSPasteboardItem()
+        second.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([first, second]))
+
+        let reader = PasteboardSnapshotReader(name: board.name.rawValue)
+        let result = await reader.readPlainTextForSnippet()
+        XCTAssertEqual(result, .blockedMarker)
+        XCTAssertEqual(provider.requestCount, 0, "Second-item marker must block before requesting item 0 provider data")
+        withExtendedLifetime(provider) {}
+    }
+
+    @MainActor func testSnippetClipboardReadDiscardsLateMarkerAndReplacementDuringRead() async {
+        for change in [ChangingProvider.Change.marker, .replace] {
+            let board = NSPasteboard(name: .init("winnel-snippet-late-\(UUID().uuidString)"))
+            defer { board.releaseGlobally() }
+            let provider = ChangingProvider(change)
+            let item = NSPasteboardItem()
+            XCTAssertTrue(item.setDataProvider(provider, forTypes: [.string]))
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+
+            let reader = PasteboardSnapshotReader(name: board.name.rawValue)
+            let result = await reader.readPlainTextForSnippet()
+            XCTAssertGreaterThan(provider.requestCount, 0)
+            switch result {
+            case .blockedMarker, .changed: break
+            default: XCTFail("Late provider mutation (\(change)) must not return text: \(result)")
+            }
+            withExtendedLifetime(provider) {}
+        }
+    }
+
+    @MainActor func testSnippetClipboardReadRequiresExplicitPlainTextNeverURLOrRTF() async {
+        let board = NSPasteboard(name: .init("winnel-snippet-explicit-plain-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let reader = PasteboardSnapshotReader(name: board.name.rawValue)
+
+        // URL-only pasteboard must not fall back to public.url.
+        let urlItem = NSPasteboardItem()
+        urlItem.setString("https://example.invalid/only-url", forType: .URL)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([urlItem]))
+        let urlResult = await reader.readPlainTextForSnippet()
+        XCTAssertEqual(urlResult, .unavailable)
+
+        // RTF-only pasteboard must not synthesize plain text.
+        let rtfItem = NSPasteboardItem()
+        rtfItem.setData(Data("{\\rtf1 hello}".utf8), forType: .rtf)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([rtfItem]))
+        let rtfResult = await reader.readPlainTextForSnippet()
+        XCTAssertEqual(rtfResult, .unavailable)
+
+        // Mixed RTF + explicit plain text succeeds using the explicit plain text representation.
+        let mixedItem = NSPasteboardItem()
+        mixedItem.setData(Data("{\\rtf1 rich}".utf8), forType: .rtf)
+        mixedItem.setString("explicit companion plain text", forType: .string)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([mixedItem]))
+        let mixedResult = await reader.readPlainTextForSnippet()
+        if case let .text(text, _) = mixedResult {
+            XCTAssertEqual(text, "explicit companion plain text")
+        } else {
+            XCTFail("Expected explicit companion plain text, got \(mixedResult)")
+        }
+
+        // Explicit UTF-8 plain text succeeds.
+        board.clearContents()
+        XCTAssertTrue(board.setString("explicit plain text", forType: .string))
+        let plainResult = await reader.readPlainTextForSnippet()
+        if case let .text(text, _) = plainResult {
+            XCTAssertEqual(text, "explicit plain text")
+        } else {
+            XCTFail("Expected explicit plain text, got \(plainResult)")
+        }
+    }
+
+    @MainActor func testCaptureMonitorProvenanceTracksSettledNonExcludedAndBlocksExcludedTransitions() async {
+        let board = NSPasteboard(name: .init("winnel-provenance-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        var currentApp: (bundleIdentifier: String?, name: String?) = ("com.example.notes", "Notes")
+        var captured: [String] = []
+        let service = PasteboardService(pasteboard: board)
+        let monitor = CaptureMonitor(
+            service: service,
+            onCapture: { payload, _ in captured.append(payload.plainText ?? "") },
+            frontmostApplicationProvider: { currentApp }
+        )
+        let exclusions: Set<String> = ["com.example.secretvault"]
+        monitor.exclusions = exclusions
+        monitor.enable()
+
+        // 1. Copy while non-excluded app is frontmost and settle.
+        board.clearContents()
+        board.setString("safe text", forType: .string)
+        let safeCount = board.changeCount
+        monitor.poll()
+        monitor.poll()
+        await monitor.waitForPendingRead()
+
+        // Opening Winnel changes foreground app; settled provenance for safeCount stays valid.
+        currentApp = ("org.madeordinary.winnel", "Winnel")
+        XCTAssertTrue(monitor.permitsSnippetClipboard(changeCount: safeCount, currentExclusions: exclusions))
+
+        // Adding the source app to exclusions later immediately revokes permission.
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: safeCount, currentExclusions: exclusions.union(["com.example.notes"])))
+
+        // 2. Copy during transition from excluded app -> Winnel must be denied.
+        currentApp = ("com.example.secretvault", "SecretVault")
+        monitor.poll() // records previousForeground = secretvault
+        currentApp = ("com.example.notes", "Notes")
+        board.clearContents()
+        board.setString("secret copy", forType: .string)
+        let secretCount = board.changeCount
+        monitor.poll()
+        monitor.poll()
+        await monitor.waitForPendingRead()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: secretCount, currentExclusions: exclusions))
+
+        // 3. Pausing capture invalidates provenance while exclusions are non-empty.
+        monitor.pause()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: safeCount, currentExclusions: exclusions))
+
+        // 4. Unknown (nil) foreground bundle ID throughout must never be marked verified.
+        currentApp = (nil, nil)
+        monitor.resume()
+        board.clearContents()
+        board.setString("unknown app copy", forType: .string)
+        let unknownCount = board.changeCount
+        monitor.poll()
+        monitor.poll()
+        await monitor.waitForPendingRead()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: unknownCount, currentExclusions: exclusions))
+
+        // 5. Foreground switch during the settle window must never be marked verified.
+        currentApp = ("com.example.notes", "Notes")
+        monitor.resume()
+        board.clearContents()
+        board.setString("switching app copy", forType: .string)
+        let switchingCount = board.changeCount
+        monitor.poll()
+        currentApp = ("com.example.safari", "Safari")
+        monitor.poll()
+        await monitor.waitForPendingRead()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: switchingCount, currentExclusions: exclusions))
+
+        // 6. Intervening A -> Excluded -> A switch while an older read defers settling must discard
+        //    capture BEFORE requesting provider data (zero provider reads, zero captures, snippet denied).
+        currentApp = ("com.example.notes", "Notes")
+        monitor.resume()
+        let capturedBeforeDeferred = captured.count
+        board.clearContents()
+        board.setString("first copy starting read", forType: .string)
+        monitor.poll()
+        monitor.poll() // readInFlight is now true synchronously before readTask runs
+        let deferredProvider = ChangingProvider(.replace)
+        let deferredItem = NSPasteboardItem()
+        XCTAssertTrue(deferredItem.setDataProvider(deferredProvider, forTypes: [.string]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([deferredItem]))
+        let deferredCount = board.changeCount
+        monitor.poll() // records pendingChangeEpoch while app A is frontmost
+        currentApp = ("com.example.secretvault", "SecretVault")
+        monitor.poll() // records observed excluded app and bumps generation while readInFlight defers settling
+        currentApp = ("com.example.notes", "Notes")
+        monitor.poll() // returns to app A before older read finishes
+        await monitor.waitForPendingRead() // older read exits, clearing readInFlight
+        monitor.poll() // settles deferredCount: must discard before calling provider or capturing
+        await monitor.waitForPendingRead()
+        XCTAssertEqual(deferredProvider.requestCount, 0, "Observed excluded app during deferred settle must skip before requesting provider data")
+        XCTAssertEqual(captured.count, capturedBeforeDeferred, "Observed excluded app during deferred settle must not publish to history")
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: deferredCount, currentExclusions: exclusions))
+        withExtendedLifetime(deferredProvider) {}
+        monitor.stop()
+    }
+
+    func testNativeNonTranslatedFlavorFlagRejectsSystemTranslatedFlavors() {
+        XCTAssertTrue(PasteboardSnapshotReader.isNativeNonTranslatedFlavorFlags(PasteboardFlavorFlags()))
+        XCTAssertFalse(PasteboardSnapshotReader.isNativeNonTranslatedFlavorFlags(.systemTranslated))
+    }
+
+    @MainActor func testExpectedChangeCountMismatchSkipsBeforeRequestingProviderData() async {
+        let board = NSPasteboard(name: .init("winnel-stale-count-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("earlier allowed copy", forType: .string)
+        let earlierCount = board.changeCount
+
+        // A replacement copy with a lazy provider arrives before the serialized reader starts.
+        let replacementProvider = ChangingProvider(.replace)
+        let replacementItem = NSPasteboardItem()
+        XCTAssertTrue(replacementItem.setDataProvider(replacementProvider, forTypes: [.string]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([replacementItem]))
+        XCTAssertNotEqual(board.changeCount, earlierCount)
+
+        let reader = PasteboardSnapshotReader(name: board.name.rawValue)
+        let result = await reader.read(
+            policy: .init(),
+            source: .init(bundleIdentifier: "com.example.notes", name: "Notes", confidence: .inferred),
+            excluded: ["com.example.secretvault"],
+            previousForegroundID: "com.example.notes",
+            expectedChangeCount: earlierCount
+        )
+        if case .skipped(.changed) = result {} else {
+            XCTFail("Mismatched expectedChangeCount must skip before touching replacement provider: \(result)")
+        }
+        XCTAssertEqual(replacementProvider.requestCount, 0, "Reader must never call replacement provider when settled changeCount moved on")
+        withExtendedLifetime(replacementProvider) {}
+    }
+
+    @MainActor func testSnippetClipboardReadSkipsReplacementBeforeDataForTypeWithoutCallingProvider() async {
+        let boardName = NSPasteboard.Name("winnel-snippet-midrace-\(UUID().uuidString)")
+        let board = NSPasteboard(name: boardName)
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("initial safe text", forType: .string)
+        let initialCount = board.changeCount
+
+        let replacementProvider = ChangingProvider(.replace)
+        let reader = PasteboardSnapshotReader(name: boardName.rawValue)
+        let result = await reader.readPlainTextForSnippet(
+            expectedChangeCount: initialCount,
+            maxUTF8Bytes: SnippetRenderer.defaultMaxOutputUTF8Bytes,
+            beforeDataRead: {
+                let replace = {
+                    let b = NSPasteboard(name: boardName)
+                    let item = NSPasteboardItem()
+                    _ = item.setDataProvider(replacementProvider, forTypes: [.string])
+                    b.clearContents()
+                    _ = b.writeObjects([item])
+                }
+                if Thread.isMainThread { replace() } else { DispatchQueue.main.sync(execute: replace) }
+            }
+        )
+        XCTAssertEqual(result, .changed, "Replacement copy arriving right before data(forType:) must return .changed")
+        XCTAssertEqual(replacementProvider.requestCount, 0, "Snippet reader must never invoke replacement copy's provider")
+        withExtendedLifetime(replacementProvider) {}
+
+        // Also verify same-count concealed marker added right before data(forType:) blocks with zero provider reads.
+        let markerProvider = ChangingProvider(.replace)
+        let markerItem = NSPasteboardItem()
+        XCTAssertTrue(markerItem.setDataProvider(markerProvider, forTypes: [.string]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([markerItem]))
+        let markerCount = board.changeCount
+        nonisolated(unsafe) let ownedMarkerItem = markerItem
+        let markerResult = await reader.readPlainTextForSnippet(
+            expectedChangeCount: markerCount,
+            maxUTF8Bytes: SnippetRenderer.defaultMaxOutputUTF8Bytes,
+            beforeDataRead: {
+                let addMarker: () -> Void = {
+                    _ = ownedMarkerItem.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+                }
+                if Thread.isMainThread { addMarker() } else { DispatchQueue.main.sync(execute: addMarker) }
+            }
+        )
+        XCTAssertEqual(board.changeCount, markerCount, "Adding marker to owned item must keep the same changeCount")
+        XCTAssertEqual(markerResult, .blockedMarker, "Same-count concealed marker added right before data(forType:) must return .blockedMarker")
+        XCTAssertEqual(markerProvider.requestCount, 0, "Snippet reader must never invoke provider after same-count concealed marker is added")
+        withExtendedLifetime((markerItem, markerProvider)) {}
+    }
+
+    @MainActor func testCaptureReadSkipsExcessiveFileCountAndMidRaceReplacementOrMarkerWithoutCallingProvider() async {
+        // 1. Multi-file copy exceeding CapturePolicy.maxFileReferenceCount skips immediately with 0 provider reads.
+        let bigBoardName = NSPasteboard.Name("winnel-big-files-\(UUID().uuidString)")
+        let bigBoard = NSPasteboard(name: bigBoardName)
+        defer { bigBoard.releaseGlobally() }
+        let fileProvider = ChangingProvider(.replace)
+        var fileItems: [NSPasteboardItem] = []
+        fileItems.reserveCapacity(CapturePolicy.maxFileReferenceCount + 1)
+        for index in 0..<(CapturePolicy.maxFileReferenceCount + 1) {
+            let item = NSPasteboardItem()
+            if index == 0 {
+                XCTAssertTrue(item.setDataProvider(fileProvider, forTypes: [.fileURL]))
+            } else {
+                item.setString("file:///synthetic/item-\(index).txt", forType: .fileURL)
+            }
+            fileItems.append(item)
+        }
+        bigBoard.clearContents()
+        XCTAssertTrue(bigBoard.writeObjects(fileItems))
+        let bigReader = PasteboardSnapshotReader(name: bigBoardName.rawValue)
+        let bigResult = await bigReader.read(
+            policy: .init(),
+            source: .init(bundleIdentifier: "com.apple.finder", name: "Finder", confidence: .inferred),
+            excluded: [],
+            previousForegroundID: "com.apple.finder",
+            expectedChangeCount: bigBoard.changeCount
+        )
+        if case .skipped(.unsupported) = bigResult {} else {
+            XCTFail("File copies above maxFileReferenceCount must skip with .unsupported: \(bigResult)")
+        }
+        XCTAssertEqual(fileProvider.requestCount, 0)
+        withExtendedLifetime((fileItems, fileProvider)) {}
+
+        // 2. Ordinary capture read skips mid-race replacement copy AND same-count concealed marker before data(forType:).
+        let boardName = NSPasteboard.Name("winnel-capture-midrace-\(UUID().uuidString)")
+        let board = NSPasteboard(name: boardName)
+        defer { board.releaseGlobally() }
+        let reader = PasteboardSnapshotReader(name: boardName.rawValue)
+
+        board.clearContents()
+        board.setString("initial safe capture", forType: .string)
+        let initialCount = board.changeCount
+        let replacementProvider = ChangingProvider(.replace)
+        let replaceResult = await reader.read(
+            policy: .init(),
+            source: .init(bundleIdentifier: "com.example.notes", name: "Notes", confidence: .inferred),
+            excluded: [],
+            previousForegroundID: "com.example.notes",
+            expectedChangeCount: initialCount,
+            beforeDataRead: {
+                let replace: () -> Void = {
+                    let b = NSPasteboard(name: boardName)
+                    let item = NSPasteboardItem()
+                    _ = item.setDataProvider(replacementProvider, forTypes: [.string])
+                    b.clearContents()
+                    _ = b.writeObjects([item])
+                }
+                if Thread.isMainThread { replace() } else { DispatchQueue.main.sync(execute: replace) }
+            }
+        )
+        if case .skipped(.changed) = replaceResult {} else {
+            XCTFail("Mid-race replacement in capture reader must return .skipped(.changed): \(replaceResult)")
+        }
+        XCTAssertEqual(replacementProvider.requestCount, 0)
+        withExtendedLifetime(replacementProvider) {}
+
+        let markerProvider = ChangingProvider(.replace)
+        let markerItem = NSPasteboardItem()
+        XCTAssertTrue(markerItem.setDataProvider(markerProvider, forTypes: [.string]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([markerItem]))
+        let markerCount = board.changeCount
+        nonisolated(unsafe) let ownedMarkerItem = markerItem
+        let markerResult = await reader.read(
+            policy: .init(),
+            source: .init(bundleIdentifier: "com.example.notes", name: "Notes", confidence: .inferred),
+            excluded: [],
+            previousForegroundID: "com.example.notes",
+            expectedChangeCount: markerCount,
+            beforeDataRead: {
+                let addMarker: () -> Void = {
+                    _ = ownedMarkerItem.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+                }
+                if Thread.isMainThread { addMarker() } else { DispatchQueue.main.sync(execute: addMarker) }
+            }
+        )
+        XCTAssertEqual(board.changeCount, markerCount)
+        if case .skipped(.marker) = markerResult {} else {
+            XCTFail("Mid-race same-count marker in capture reader must return .skipped(.marker): \(markerResult)")
+        }
+        XCTAssertEqual(markerProvider.requestCount, 0)
+        withExtendedLifetime((markerItem, markerProvider)) {}
     }
 }

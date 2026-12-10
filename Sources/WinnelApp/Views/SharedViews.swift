@@ -147,6 +147,15 @@ extension Retention {
 extension CombinationFormat {
     var label: String { switch self { case .newline: String(localized: "Newline separated", bundle: L10n.bundle); case .bullets: String(localized: "Bullets", bundle: L10n.bundle); case .numbered: String(localized: "Numbered list", bundle: L10n.bundle); case .markdownLinks: String(localized: "Markdown links", bundle: L10n.bundle); case .jsonArray: String(localized: "JSON string array", bundle: L10n.bundle) } }
 }
+extension TextTransformGroup {
+    var label: String {
+        switch self {
+        case .caseAndWhitespace: String(localized: "Case & Whitespace", bundle: L10n.bundle)
+        case .lines: String(localized: "Lines", bundle: L10n.bundle)
+        case .structuredAndWeb: String(localized: "JSON, Links & Markdown", bundle: L10n.bundle)
+        }
+    }
+}
 extension TextTransform {
     var label: String {
         switch self {
@@ -154,6 +163,17 @@ extension TextTransform {
         case .lowercase: String(localized: "lowercase", bundle: L10n.bundle)
         case .titleCase: String(localized: "Title Case", bundle: L10n.bundle)
         case .trimWhitespace: String(localized: "Trim Whitespace", bundle: L10n.bundle)
+        case .singleLine: String(localized: "Single Line", bundle: L10n.bundle)
+        case .camelCase: String(localized: "camelCase", bundle: L10n.bundle)
+        case .snakeCase: String(localized: "snake_case", bundle: L10n.bundle)
+        case .kebabCase: String(localized: "kebab-case", bundle: L10n.bundle)
+        case .sortLines: String(localized: "Sort Lines", bundle: L10n.bundle)
+        case .deduplicateLines: String(localized: "Deduplicate Lines", bundle: L10n.bundle)
+        case .prettyJSON: String(localized: "Pretty JSON", bundle: L10n.bundle)
+        case .minifyJSON: String(localized: "Minify JSON", bundle: L10n.bundle)
+        case .cleanURL: String(localized: "Clean URL (Remove Tracking)", bundle: L10n.bundle)
+        case .urlToMarkdownLink: String(localized: "URL to Markdown Link", bundle: L10n.bundle)
+        case .stripMarkdown: String(localized: "Strip Markdown", bundle: L10n.bundle)
         }
     }
 }
@@ -237,6 +257,9 @@ struct ItemRow: View {
                     Text(verbatim: "·").accessibilityHidden(true)
                     // Refreshes once a minute so a long-lived palette never shows a stale age.
                     TimelineView(.everyMinute) { context in Text(WinnelStyle.age(item.copiedAt, now: context.date)).lineLimit(1) }
+                    if item.hasAnnotations {
+                        ItemAnnotationChipsView(item: item, maxTags: 2)
+                    }
                 }.font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(.secondary).accessibilityLabel(String(localized: "Pinned", bundle: L10n.bundle)) }
@@ -313,6 +336,18 @@ struct ItemMetadataView: View {
             if let keptLabel {
                 metaRow(String(localized: "KEPT", bundle: L10n.bundle)) {
                     Text(keptLabel).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let note = item.note, !note.isEmpty {
+                metaRow(String(localized: "NOTE", bundle: L10n.bundle)) {
+                    Text(WinnelStyle.displayText(note)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !item.effectiveTags.isEmpty {
+                metaRow(String(localized: "TAGS", bundle: L10n.bundle)) {
+                    Text(item.effectiveTags.map { "#\($0)" }.joined(separator: "  "))
+                        .foregroundStyle(WinnelStyle.accent)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

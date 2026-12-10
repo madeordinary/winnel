@@ -441,6 +441,7 @@ final class PalettePanel: NSPanel {
     /// other app), so dismissal never waits for an animation.
     func dismissPalette(cancelPendingCopy: Bool = true) {
         stopWatchingForClickAway()
+        model.clearDisplayedPaletteSnippets()
         if cancelPendingCopy { model.cancelPendingClipboardAction() }
         model.palettePopoverActive = false
         model.palettePreviewVisible = false
@@ -465,7 +466,16 @@ final class PalettePanel: NSPanel {
     private func stopWatchingForClickAway() {
         if let monitor = clickAwayMonitor { NSEvent.removeMonitor(monitor); clickAwayMonitor = nil }
     }
-    func showLibrary() { dismissPalette(); if library == nil { library = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true) }; present(library) }
+    func showLibrary() {
+        dismissPalette()
+        if library == nil {
+            let window = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true)
+            window.delegate = self
+            library = window
+        }
+        model.prepareLibraryPresentation()
+        present(library)
+    }
     func showSettings(_ section: SettingsSection? = nil) {
         dismissPalette()
         if settings == nil { settings = makeSettingsWindow() }
@@ -554,7 +564,16 @@ final class PalettePanel: NSPanel {
         origins[id] = NSStringFromPoint(window.frame.origin)
         UserDefaults.standard.set(origins, forKey: "paletteOrigins")
     }
-    func windowWillClose(_ notification: Notification) { if let window = notification.object as? NSWindow, window === panel { stopWatchingForClickAway(); model.cancelPendingClipboardAction() } }
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === panel {
+            stopWatchingForClickAway()
+            model.clearDisplayedPaletteSnippets()
+            model.cancelPendingClipboardAction()
+        } else if window === library {
+            model.handleLibraryWindowClosed()
+        }
+    }
     private func setupLifecycle() {
         // Focus moving to another titled Winnel window (Saved Stacks, Settings, setup, Sparkle's update
         // window) or one of their sheets closes the floating palette. The palette's own sheets and

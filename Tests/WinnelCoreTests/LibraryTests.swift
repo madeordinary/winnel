@@ -127,4 +127,100 @@ final class LibraryTests: XCTestCase {
         XCTAssertFalse(state.moveStackItem(stackID, itemID: b.id, by: -1))
         XCTAssertFalse(state.moveStackItem(stackID, itemID: outsider.id, by: 1))
     }
+
+    func testAnnotationsNormalizePreserveMetadataDetectConflictsAndSurviveDedup() throws {
+        let copiedAt = now.addingTimeInterval(-300)
+        let original = ClipboardItem(
+            copiedAt: copiedAt,
+            source: .init(bundleIdentifier: "com.example.notes", name: "Notes", confidence: .established),
+            kind: .text,
+            textPreview: "Release checklist",
+            payloadByteCount: 24,
+            fingerprint: "fp-checklist"
+        )
+        var state = LibraryState(items: [original], lastUserCopyID: original.id)
+        try state.updateAnnotations(
+            original.id,
+            note: "  Keep for Friday release  ",
+            tags: ["#Swift", "Code Review", "swift", "  #Release  "],
+            expectedNote: nil,
+            expectedTags: nil,
+            enforceBaseline: true
+        )
+        let updated = try XCTUnwrap(state.items.first)
+        XCTAssertEqual(updated.note, "Keep for Friday release")
+        XCTAssertEqual(updated.tags, ["swift", "code-review", "release"])
+        XCTAssertEqual(updated.copiedAt, copiedAt)
+        XCTAssertEqual(updated.source.bundleIdentifier, "com.example.notes")
+        XCTAssertFalse(updated.isPinned, "Annotating a recent item must never silently pin it")
+        XCTAssertTrue(updated.isRecent)
+
+        // Baseline conflict check blocks stale overwrites.
+        XCTAssertThrowsError(
+            try state.updateAnnotations(
+                original.id,
+                note: "Stale write",
+                tags: nil,
+                expectedNote: nil,
+                expectedTags: nil,
+                enforceBaseline: true
+            )
+        ) { error in
+            XCTAssertEqual(error as? LibraryError, .annotationConflict)
+        }
+
+        // Consecutive identical user copy preserves note and tags while refreshing copy time.
+        let recopy = ClipboardItem(
+            copiedAt: now,
+            source: .init(bundleIdentifier: "com.example.notes", name: "Notes", confidence: .established),
+            kind: .text,
+            textPreview: "Release checklist",
+            payloadByteCount: 24,
+            fingerprint: "fp-checklist"
+        )
+        let ingestResult = try state.ingest(recopy, now: now)
+        XCTAssertFalse(ingestResult.inserted)
+        XCTAssertEqual(state.items.first?.note, "Keep for Friday release")
+        XCTAssertEqual(state.items.first?.tags, ["swift", "code-review", "release"])
+        XCTAssertEqual(state.items.first?.copiedAt, now)
+
+        // Exact #tag search matches tags only, not text containing `#swift`.
+        let mentionOnly = ClipboardItem(copiedAt: now.addingTimeInterval(-10), kind: .text, textPreview: "Talking about #swift in prose", payloadByteCount: 20, fingerprint: "fp-prose")
+        state.items.append(mentionOnly)
+        XCTAssertEqual(state.search("#swift").map(\.id), [original.id])
+        XCTAssertEqual(state.search("#SWIFT").map(\.id), [original.id])
+        XCTAssertEqual(Set(state.search("Friday").map(\.id)), [original.id])
+    }
+
+    func testSnippetsLifecycleBoundsRAMOnlyPersistenceAndDeleteAll() throws {
+        var settings = Settings()
+        settings.retention = .ramOnly
+        var state = LibraryState(items: [item("unsaved recent")], settings: settings)
+        let created = try state.createSnippet(title: "  Standup  ", body: "Date: {{date}}\n", now: now)
+        XCTAssertEqual(created.title, "Standup")
+        XCTAssertEqual(created.body, "Date: {{date}}\n")
+        XCTAssertEqual(state.effectiveSnippets.count, 1)
+
+        // RAM-only persistentSnapshot retains snippets while dropping unsaved recent items.
+        let persisted = state.persistentSnapshot()
+        XCTAssertTrue(persisted.items.isEmpty)
+        XCTAssertEqual(persisted.effectiveSnippets, [created])
+
+        // Update enforces baseline updatedAt when provided.
+        let updated = try state.updateSnippet(created.id, title: "Standup v2", body: "Hi {{time}}", now: now.addingTimeInterval(60), expectedUpdatedAt: created.updatedAt)
+        XCTAssertEqual(updated.title, "Standup v2")
+        XCTAssertThrowsError(try state.updateSnippet(created.id, title: "Stale", body: "Body", now: now.addingTimeInterval(120), expectedUpdatedAt: created.updatedAt)) { error in
+            XCTAssertEqual(error as? LibraryError, .annotationConflict)
+        }
+
+        // Invalid title/body rejected.
+        XCTAssertThrowsError(try state.createSnippet(title: "   ", body: "ok", now: now)) { XCTAssertEqual($0 as? LibraryError, .invalidSnippet) }
+        XCTAssertThrowsError(try state.createSnippet(title: String(repeating: "t", count: 121), body: "ok", now: now)) { XCTAssertEqual($0 as? LibraryError, .invalidSnippet) }
+        XCTAssertThrowsError(try state.createSnippet(title: "ok", body: String(repeating: "b", count: 16_385), now: now)) { XCTAssertEqual($0 as? LibraryError, .invalidSnippet) }
+
+        // deleteAll clears snippets along with items and stacks.
+        _ = state.deleteAll()
+        XCTAssertNil(state.snippets)
+        XCTAssertTrue(state.effectiveSnippets.isEmpty)
+    }
 }

@@ -19,6 +19,11 @@ actor FixtureVaultKeys: VaultKeyProvider {
     private let bytes = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
     func key(createIfMissing: Bool) -> Data? { bytes }
 }
+/// Result of an atomic Copy & Pin transaction inside the repository FIFO.
+struct PinAndLoadResult: Sendable {
+    var snapshot: RepositorySnapshot
+    var payload: ClipPayload
+}
 /// A write was refused because this repository has not validated the library it would replace.
 struct RepositoryWriteRefused: Error, Equatable {}
 /// FIFO transaction ownership extends across vault awaits; actor isolation alone would not suffice.
@@ -37,6 +42,7 @@ actor LibraryRepository {
         writeAuthorization = .revoked
     }
     private let vault: EncryptedVault
+    private let vaultLimits: VaultLimits
     private var state = LibraryState()
     private var memoryPayloads: [UUID: ClipPayload] = [:]
     private var revision = 0
@@ -48,7 +54,7 @@ actor LibraryRepository {
     private var locked = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     static let ramBudget = 64 * 1024 * 1024
-    init(directory: URL, provider: any VaultKeyProvider, vaultLimits: VaultLimits = .init(), vaultFailureInjector: (@Sendable (VaultCommitStage) throws -> Void)? = nil, beforePayloadRead: (@Sendable (UUID) async -> Void)? = nil, beforeMutation: (@Sendable () async -> Void)? = nil) throws { vault = try EncryptedVault(directory: directory, keyProvider: provider, limits: vaultLimits, failureInjector: vaultFailureInjector); self.beforePayloadRead = beforePayloadRead; self.beforeMutation = beforeMutation }
+    init(directory: URL, provider: any VaultKeyProvider, vaultLimits: VaultLimits = .init(), vaultFailureInjector: (@Sendable (VaultCommitStage) throws -> Void)? = nil, beforePayloadRead: (@Sendable (UUID) async -> Void)? = nil, beforeMutation: (@Sendable () async -> Void)? = nil) throws { vault = try EncryptedVault(directory: directory, keyProvider: provider, limits: vaultLimits, failureInjector: vaultFailureInjector); self.vaultLimits = vaultLimits; self.beforePayloadRead = beforePayloadRead; self.beforeMutation = beforeMutation }
     private func acquire() async {
         if !locked { locked = true; return }
         await withCheckedContinuation { waiters.append($0) }
@@ -102,7 +108,8 @@ actor LibraryRepository {
             guard loaded.items.count <= 100_000, Set(loaded.items.map(\.id)).count == loaded.items.count,
                   Set(loaded.stacks.map(\.id)).count == loaded.stacks.count,
                   loaded.items.allSatisfy({ $0.payloadByteCount >= 0 && $0.payloadByteCount <= 20 * 1024 * 1024 }),
-                  loaded.stacks.allSatisfy({ stack in Set(stack.memberships.map(\.itemID)).count == stack.memberships.count && stack.memberships.allSatisfy { member in loaded.items.contains { $0.id == member.itemID } } }) else { throw VaultError.corruptData }
+                  loaded.stacks.allSatisfy({ stack in Set(stack.memberships.map(\.itemID)).count == stack.memberships.count && stack.memberships.allSatisfy { member in loaded.items.contains { $0.id == member.itemID } } }),
+                  loaded.hasValidWave1Metadata() else { throw VaultError.corruptData }
             let diskState = loaded
             // Reopening after a recoverable failure is not a new session. Keep RAM-only
             // entries whose payloads still exist in this process; a new repository has none.
@@ -159,8 +166,17 @@ actor LibraryRepository {
         for item in candidate.items where priorIDs.contains(item.id) && !persistentIDs.contains(item.id) {
             nextMemory[item.id] = try await payloadUnlocked(item.id)
         }
+        let manifestData = try JSONEncoder().encode(persisted)
+        let priorPersisted = state.persistentSnapshot()
+        if persisted.wave1MetadataBytes > priorPersisted.wave1MetadataBytes,
+           persisted.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+            throw LibraryError.manifestTooLarge
+        }
+        guard manifestData.count <= vaultLimits.manifestBytes else {
+            throw LibraryError.manifestTooLarge
+        }
         var warning = false
-        do { try await vault.commit(manifest: JSONEncoder().encode(persisted), newPayloads: newPayloads, retaining: Set(persisted.items.map(\.id)), isStillAuthorized: isStillAuthorized) }
+        do { try await vault.commit(manifest: manifestData, newPayloads: newPayloads, retaining: Set(persisted.items.map(\.id)), isStillAuthorized: isStillAuthorized) }
         catch VaultError.garbageCollectionFailed { warning = true }
         catch { noteFailure(error); throw error }
         cleanupPending = warning
@@ -171,14 +187,74 @@ actor LibraryRepository {
         state = candidate; memoryPayloads = nextMemory; hasLoaded = true; revision += 1
         return .init(state: state, usage: (try? await vault.usageBytes()) ?? 0, warning: warning, revision: revision)
     }
-    func mutate(_ change: @Sendable (inout LibraryState) throws -> Void) async throws -> RepositorySnapshot {
+    func mutate(
+        isStillAuthorized: @Sendable () async -> Bool = { true },
+        isCommitAuthorized: (@Sendable (_ previous: LibraryState, _ candidate: LibraryState) async -> Bool)? = nil,
+        _ change: @Sendable (inout LibraryState) throws -> Void
+    ) async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
+        guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
         await beforeMutation?()
+        guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+        let prior = state
         var candidate = state; try change(&candidate)
         if candidate == state { return .init(state: state, usage: try await vault.usageBytes(), revision: revision) }
+        let proposed = candidate
+        func checkCommitAuthorized() async -> Bool {
+            guard await isStillAuthorized() else { return false }
+            if let isCommitAuthorized {
+                return await isCommitAuthorized(prior, proposed)
+            }
+            return true
+        }
+        guard await checkCommitAuthorized(), !Task.isCancelled else { throw CancellationError() }
         try await authorizeWrite()
+        if candidate.settings.retention == .ramOnly {
+            candidate.trimUnsavedRAM(budget: Self.ramBudget)
+            if candidate.persistentSnapshot() == state.persistentSnapshot(), !cleanupPending {
+                guard await checkCommitAuthorized(), !Task.isCancelled else { throw CancellationError() }
+                let liveIDs = Set(candidate.items.map(\.id))
+                memoryPayloads = memoryPayloads.filter { liveIDs.contains($0.key) }
+                state = candidate; hasLoaded = true; revision += 1
+                return .init(state: state, usage: (try? await vault.usageBytes()) ?? 0, revision: revision)
+            }
+        }
         // Promote RAM entries before dropping their memory payloads; switching to RAM removes disk recent immediately.
-        do { return try await save(candidate, additions: [:]) } catch { noteFailure(error); throw error }
+        do {
+            return try await save(candidate, additions: [:], isStillAuthorized: {
+                guard await isStillAuthorized() else { return false }
+                if let isCommitAuthorized {
+                    return await isCommitAuthorized(prior, proposed)
+                }
+                return true
+            })
+        } catch { noteFailure(error); throw error }
+    }
+    /// Atomically verifies the item is live, loads its payload, sets `isPinned = true` idempotently
+    /// (promoting RAM-only items to encrypted storage if needed), and commits in one FIFO transaction.
+    func pinAndLoadPayload(_ id: UUID, now: Date, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> PinAndLoadResult {
+        await acquire(); defer { release() }
+        guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+        await beforeMutation?()
+        guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+        guard state.items.contains(where: { $0.id == id }) else { throw LibraryError.missingItem }
+        let payload: ClipPayload
+        do {
+            await beforePayloadRead?(id)
+            guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+            guard state.items.contains(where: { $0.id == id }) else { throw LibraryError.missingItem }
+            payload = try await payloadUnlocked(id)
+        } catch { noteFailure(error); throw error }
+        guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+        var candidate = state
+        try candidate.setPinned(id, true, now: now)
+        if candidate == state {
+            return .init(snapshot: .init(state: state, usage: try await vault.usageBytes(), revision: revision), payload: payload)
+        }
+        try await authorizeWrite()
+        let snapshot: RepositorySnapshot
+        do { snapshot = try await save(candidate, additions: [:], isStillAuthorized: isStillAuthorized) } catch { noteFailure(error); throw error }
+        return .init(snapshot: snapshot, payload: payload)
     }
     func ingest(_ payload: ClipPayload, source: SourceApplication, now: Date, sessionIDs: Set<UUID>, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
@@ -210,6 +286,62 @@ actor LibraryRepository {
                 let keep = Set(candidate.items.map(\.id)); memoryPayloads = memoryPayloads.filter { keep.contains($0.key) }
                 state = candidate; hasLoaded = true; revision += 1; return .init(state: state, usage: try await vault.usageBytes(), revision: revision)
             }
+        }
+        // Fit the encoded manifest within `vaultLimits.manifestBytes` purely in memory before
+        // committing anything to disk, so an unaccommodatable capture never erases recent history.
+        // Order eligible victims once, fast-fail if evicting all still exceeds the budget, and
+        // binary-search the minimal fitting prefix in O(log k) encodes instead of O(k).
+        if try JSONEncoder().encode(candidate.persistentSnapshot()).count > vaultLimits.manifestBytes {
+            var savedIDs = Set(candidate.items.lazy.filter(\.isPinned).map(\.id))
+            for stack in candidate.stacks {
+                for membership in stack.memberships {
+                    savedIDs.insert(membership.itemID)
+                }
+            }
+            let eligibleVictims = candidate.items
+                .filter { !savedIDs.contains($0.id) && !sessionIDs.contains($0.id) && $0.id != ingestion.itemID }
+                .sorted { lhs, rhs in
+                    if lhs.copiedAt != rhs.copiedAt { return lhs.copiedAt < rhs.copiedAt }
+                    return lhs.id.uuidString < rhs.id.uuidString
+                }
+                .map(\.id)
+            guard !eligibleVictims.isEmpty else { throw LibraryError.manifestTooLarge }
+
+            func stateWithoutPrefix(_ count: Int) -> LibraryState {
+                let evicted = Set(eligibleVictims.prefix(count))
+                var probe = candidate
+                // Eligible victims are guaranteed not to belong to any stack (`!savedIDs.contains(id)`),
+                // so removing them is a single O(n) pass over `items` plus updating `lastUserCopyID`.
+                probe.items.removeAll { evicted.contains($0.id) }
+                if let last = probe.lastUserCopyID, evicted.contains(last) {
+                    probe.lastUserCopyID = nil
+                }
+                return probe
+            }
+
+            guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+            let allEvicted = stateWithoutPrefix(eligibleVictims.count)
+            guard try JSONEncoder().encode(allEvicted.persistentSnapshot()).count <= vaultLimits.manifestBytes else {
+                throw LibraryError.manifestTooLarge
+            }
+
+            var low = 1
+            var high = eligibleVictims.count
+            while low < high {
+                guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+                let mid = low + (high - low) / 2
+                let probe = stateWithoutPrefix(mid)
+                if try JSONEncoder().encode(probe.persistentSnapshot()).count <= vaultLimits.manifestBytes {
+                    high = mid
+                } else {
+                    low = mid + 1
+                }
+            }
+            let fitted = stateWithoutPrefix(low)
+            guard try JSONEncoder().encode(fitted.persistentSnapshot()).count <= vaultLimits.manifestBytes else {
+                throw LibraryError.manifestTooLarge
+            }
+            candidate = fitted
         }
         var committedEviction: RepositorySnapshot?
         do {
@@ -246,14 +378,15 @@ actor LibraryRepository {
         await acquire(); defer { release() }
         try Task.checkCancellation()
         var matches = state.search(query)
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return matches }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, ClipboardAnnotationPolicy.exactTagQuery(from: trimmed) == nil else { return matches }
         var ids = Set(matches.map(\.id))
         for item in state.items where item.searchText.count >= 16_384 && !ids.contains(item.id) {
             try Task.checkCancellation()
             let payload: ClipPayload
             do { payload = try await payloadUnlocked(item.id) } catch { noteFailure(error); throw error }
             try Task.checkCancellation()
-            if let text = payload.plainText, text.localizedCaseInsensitiveContains(query) { matches.append(item); ids.insert(item.id) }
+            if let text = payload.plainText, text.localizedCaseInsensitiveContains(trimmed) { matches.append(item); ids.insert(item.id) }
         }
         try Task.checkCancellation()
         return matches.sorted { $0.copiedAt > $1.copiedAt }
