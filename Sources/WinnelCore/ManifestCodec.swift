@@ -7,7 +7,7 @@ public enum ManifestCodecError: Error, Equatable, Sendable {
 
 /// Encodes and decodes encrypted vault manifests.
 ///
-/// Format v2 (`WNLM\x02` + 4-byte `schemaVersion` + pure-Swift bounds-checked compact binary stream)
+/// Binary format (`WNLM\x03` / legacy `WNLM\x02` + 4-byte `schemaVersion` + pure-Swift bounds-checked compact binary stream)
 /// avoids JSON/plist key repetition and Objective-C bridging overhead for fast 5,000+ item commits.
 /// Legacy v1 JSON manifests remain directly readable with zero ciphertext rewrite until an ordinary
 /// persistent save occurs.
@@ -16,7 +16,10 @@ public enum ManifestCodecError: Error, Equatable, Sendable {
 /// unknown enum cases reliably reports `.unsupportedVersion` instead of `.corruptData`.
 public enum ManifestCodec {
     public static let magic = Data([0x57, 0x4E, 0x4C, 0x4D]) // "WNLM"
-    public static let binaryFormatVersion: UInt8 = 2
+    /// Binary format revision 2 (`WNLM\x02`): initial `UInt16` item flags (Phase 2A/2B dev vaults).
+    public static let legacyBinaryFormatVersion: UInt8 = 2
+    /// Binary format revision 3 (`WNLM\x03`): `UInt32` item flags with URL/Direct-Paste/image metadata.
+    public static let binaryFormatVersion: UInt8 = 3
     public static let minSupportedSchemaVersion = 1
     public static let maxSupportedSchemaVersion = LibraryState.currentSchemaVersion
 
@@ -25,10 +28,12 @@ public enum ManifestCodec {
     }
 
     public static func isBinaryManifest(_ data: Data) -> Bool {
-        data.count >= 9 && data.prefix(4) == magic && data[data.startIndex + 4] == binaryFormatVersion
+        guard data.count >= 9 && data.prefix(4) == magic else { return false }
+        let ver = data[data.startIndex + 4]
+        return ver == legacyBinaryFormatVersion || ver == binaryFormatVersion
     }
 
-    /// Encodes `state` as a v2 compact binary manifest (`WNLM\x02`).
+    /// Encodes `state` as a compact binary manifest (`WNLM\x03`).
     /// Always writes `schemaVersion == LibraryState.currentSchemaVersion`.
     public static func encode(_ state: LibraryState) throws -> Data {
         var writer = BinaryWriter(estimatedCapacity: max(512, state.items.count * 256))
@@ -87,7 +92,7 @@ public enum ManifestCodec {
                   (item.occurrenceRevision ?? 0) >= 0 else {
                 throw ManifestCodecError.corruptData
             }
-            var flags: UInt16 = 0
+            var flags: UInt32 = 0
             if item.isPinned { flags |= 1 << 0 }
             if item.isRecent { flags |= 1 << 1 }
             if item.source.bundleIdentifier != nil { flags |= 1 << 2 }
@@ -101,8 +106,25 @@ public enum ManifestCodec {
             }
             if item.copyCount != nil { flags |= 1 << 9 }
             if item.occurrenceRevision != nil { flags |= 1 << 10 }
+            if item.explicitURL != nil { flags |= 1 << 11 }
+            if let eligible = item.singleLineDirectPasteEligible {
+                flags |= 1 << 12
+                if eligible { flags |= 1 << 13 }
+            }
+            if let plainEligible = item.plainTextSingleLineDirectPasteEligible {
+                flags |= 1 << 14
+                if plainEligible { flags |= 1 << 15 }
+            }
+            if let hasImage = item.hasEmbeddedImage {
+                flags |= 1 << 16
+                if hasImage { flags |= 1 << 17 }
+            }
+            if let synthesized = item.searchTextSynthesized {
+                flags |= 1 << 18
+                if synthesized { flags |= 1 << 19 }
+            }
 
-            writer.writeUInt16(flags)
+            writer.writeUInt32(flags)
             writer.writeUUID(item.id)
             try writer.writeDate(item.copiedAt)
             writer.writeUInt8(encodeClipKind(item.kind))
@@ -118,6 +140,7 @@ public enum ManifestCodec {
             if let tags = item.tags { writer.writeStringArray(tags) }
             if let copyCount = item.copyCount { writer.writeVarUInt(UInt64(copyCount)) }
             if let occRev = item.occurrenceRevision { writer.writeVarUInt(UInt64(occRev)) }
+            if let explicitURL = item.explicitURL { writer.writeString(explicitURL) }
         }
 
         // 4. Stacks
@@ -151,7 +174,7 @@ public enum ManifestCodec {
         return writer.data
     }
 
-    /// Decodes either a v2 compact binary manifest (`WNLM\x02`) or a legacy v1/v2 JSON manifest.
+    /// Decodes a compact binary manifest (`WNLM\x03` or `WNLM\x02`) or a legacy v1/v2 JSON manifest.
     /// Pre-checks the format byte and `schemaVersion` before full decoding.
     public static func decode(_ data: Data) throws -> LibraryState {
         guard !data.isEmpty else { throw ManifestCodecError.corruptData }
@@ -159,10 +182,14 @@ public enum ManifestCodec {
         if data.count >= magic.count && data.prefix(magic.count) == magic {
             guard data.count >= magic.count + 1 else { throw ManifestCodecError.corruptData }
             let formatByte = data[data.startIndex + magic.count]
-            guard formatByte == binaryFormatVersion else {
+            switch formatByte {
+            case legacyBinaryFormatVersion:
+                return try decodeBinary(data, formatVersion: legacyBinaryFormatVersion)
+            case binaryFormatVersion:
+                return try decodeBinary(data, formatVersion: binaryFormatVersion)
+            default:
                 throw ManifestCodecError.unsupportedVersion
             }
-            return try decodeBinaryV2(data)
         }
 
         // Legacy JSON path (v1 or JSON-encoded v2): probe `schemaVersion` BEFORE full decoding
@@ -184,7 +211,7 @@ public enum ManifestCodec {
         }
     }
 
-    private static func decodeBinaryV2(_ data: Data) throws -> LibraryState {
+    private static func decodeBinary(_ data: Data, formatVersion: UInt8) throws -> LibraryState {
         var reader = BinaryReader(data: data, offset: 5)
         let schemaVersion = Int(try reader.readUInt32())
         guard (minSupportedSchemaVersion...maxSupportedSchemaVersion).contains(schemaVersion) else {
@@ -246,12 +273,20 @@ public enum ManifestCodec {
         let lastUserCopyID = try reader.readOptionalUUID()
 
         // 3. Items
-        let itemCount = try reader.readCount(minBytesPerElement: 28, maxCount: 100_000)
+        let minItemBytes = formatVersion == legacyBinaryFormatVersion ? 28 : 30
+        let itemCount = try reader.readCount(minBytesPerElement: minItemBytes, maxCount: 100_000)
         var items: [ClipboardItem] = []
         items.reserveCapacity(min(itemCount, 4_096))
         for _ in 0..<itemCount {
-            let flags = try reader.readUInt16()
-            guard (flags & ~UInt16(0x07FF)) == 0 else { throw ManifestCodecError.corruptData }
+            let flags: UInt32
+            if formatVersion == legacyBinaryFormatVersion {
+                let raw16 = try reader.readUInt16()
+                guard (raw16 & ~UInt16(0x07FF)) == 0 else { throw ManifestCodecError.corruptData }
+                flags = UInt32(raw16)
+            } else {
+                flags = try reader.readUInt32()
+                guard (flags & ~UInt32(0x000F_FFFF)) == 0 else { throw ManifestCodecError.corruptData }
+            }
             let isPinned = (flags & (1 << 0)) != 0
             let isRecent = (flags & (1 << 1)) != 0
             let hasBundleID = (flags & (1 << 2)) != 0
@@ -263,7 +298,20 @@ public enum ManifestCodec {
             let truncatedVal = (flags & (1 << 8)) != 0
             let hasCopyCount = (flags & (1 << 9)) != 0
             let hasOccRev = (flags & (1 << 10)) != 0
-            guard hasTruncated || !truncatedVal else { throw ManifestCodecError.corruptData }
+            let hasExplicitURL = (flags & (1 << 11)) != 0
+            let hasSingleLine = (flags & (1 << 12)) != 0
+            let singleLineVal = (flags & (1 << 13)) != 0
+            let hasPlainSingleLine = (flags & (1 << 14)) != 0
+            let plainSingleLineVal = (flags & (1 << 15)) != 0
+            let hasEmbeddedImageFlag = (flags & (1 << 16)) != 0
+            let embeddedImageVal = (flags & (1 << 17)) != 0
+            let hasSynthesizedFlag = (flags & (1 << 18)) != 0
+            let synthesizedVal = (flags & (1 << 19)) != 0
+            guard hasTruncated || !truncatedVal,
+                  hasSingleLine || !singleLineVal,
+                  hasPlainSingleLine || !plainSingleLineVal,
+                  hasEmbeddedImageFlag || !embeddedImageVal,
+                  hasSynthesizedFlag || !synthesizedVal else { throw ManifestCodecError.corruptData }
 
             let id = try reader.readUUID()
             let copiedAt = try reader.readDate()
@@ -281,6 +329,11 @@ public enum ManifestCodec {
             let searchTextTruncated: Bool? = hasTruncated ? truncatedVal : nil
             let copyCount = hasCopyCount ? try reader.readInt() : nil
             let occurrenceRevision = hasOccRev ? try reader.readInt() : nil
+            let explicitURL = hasExplicitURL ? try reader.readString() : nil
+            let singleLineEligible: Bool? = hasSingleLine ? singleLineVal : nil
+            let plainSingleLineEligible: Bool? = hasPlainSingleLine ? plainSingleLineVal : nil
+            let hasEmbeddedImage: Bool? = hasEmbeddedImageFlag ? embeddedImageVal : nil
+            let searchTextSynthesized: Bool? = hasSynthesizedFlag ? synthesizedVal : nil
 
             let item = ClipboardItem(
                 verbatimID: id,
@@ -298,7 +351,12 @@ public enum ManifestCodec {
                 tags: tags,
                 searchTextTruncated: searchTextTruncated,
                 copyCount: copyCount,
-                occurrenceRevision: occurrenceRevision
+                occurrenceRevision: occurrenceRevision,
+                explicitURL: explicitURL,
+                singleLineDirectPasteEligible: singleLineEligible,
+                plainTextSingleLineDirectPasteEligible: plainSingleLineEligible,
+                hasEmbeddedImage: hasEmbeddedImage,
+                searchTextSynthesized: searchTextSynthesized
             )
             items.append(item)
         }

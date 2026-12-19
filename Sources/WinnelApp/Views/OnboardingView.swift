@@ -12,6 +12,7 @@ struct OnboardingView: View {
     @State private var launchAtLogin = false
     @State private var updates = false
     @State private var practiced = false
+    @State private var practiceSessionStartedAt = Date()
     @State private var shortcutFeedback = ""
     @State private var feedbackFromModelError: String?
     init(model: AppModel, initialStep: Int = 0) {
@@ -47,6 +48,7 @@ struct OnboardingView: View {
             directPaste = model.settings.directPasteEnabled
             launchAtLogin = model.settings.launchAtLogin
             updates = model.settings.updateChecksEnabled
+            practiceSessionStartedAt = Date()
             model.refreshClipboardAccessStatus()
         }
         .onChange(of: model.state.settings.captureEnabled) { _, enabled in capture = enabled }
@@ -95,9 +97,39 @@ struct OnboardingView: View {
                 } else {
                     Text(model.captureState == .active ? String(localized: "Capture is ready. Select and copy each practice line with Command-C:", bundle: L10n.bundle) : String(localized: "Turn on capture and allow clipboard access before copying these lines with Command-C:", bundle: L10n.bundle))
                         .font(.system(size: 12)).foregroundStyle(.secondary)
-                    Text(String(localized: "First practice copy\nhttps://example.com\nThird practice copy", bundle: L10n.bundle)).textSelection(.enabled)
-                        .font(.system(size: 12, design: .monospaced)).padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    let practiceLines = [
+                        String(localized: "First practice copy", bundle: L10n.bundle),
+                        "https://example.com",
+                        String(localized: "Third practice copy", bundle: L10n.bundle)
+                    ]
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(practiceLines, id: \.self) { line in
+                            let captured = model.state.items.contains {
+                                $0.copiedAt >= practiceSessionStartedAt &&
+                                ($0.textPreview.trimmingCharacters(in: .whitespacesAndNewlines) == line
+                                    || $0.searchText.trimmingCharacters(in: .whitespacesAndNewlines) == line)
+                            }
+                            HStack(spacing: 8) {
+                                Image(systemName: captured ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(captured ? Color.green : Color.secondary)
+                                    .accessibilityHidden(true)
+                                Text(line)
+                                    .textSelection(.enabled)
+                                    .font(.system(size: 12, design: .monospaced))
+                                Spacer(minLength: 4)
+                                if captured {
+                                    Text(String(localized: "Captured", bundle: L10n.bundle))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(captured ? String(localized: "\(line), captured", bundle: L10n.bundle) : String(localized: "\(line), not yet copied", bundle: L10n.bundle))
+                        }
+                    }
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 Text(String(localized: "Practice uses these examples. Your existing clipboard is not imported.", bundle: L10n.bundle)).font(.system(size: 11)).foregroundStyle(.secondary)
             }

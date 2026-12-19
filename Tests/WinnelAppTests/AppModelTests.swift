@@ -876,12 +876,51 @@ extension AppModelTests {
         await model.shutdown()
     }
 
-    @MainActor func testReturnCopiesUntilAnAppIsVerifiedForDirectPaste() async throws {
+    @MainActor func testReturnCopiesUntilDirectPasteIsOptedInAndConfigured() async throws {
         let (model, _, _) = try await controlledModel()
-        model.state.settings.defaultAction = .paste
+        // Default: directPasteEnabled is false, mode is strictAllowlist, allowlist & rules are empty.
+        XCTAssertFalse(model.state.settings.directPasteEnabled)
+        XCTAssertEqual(model.state.settings.defaultAction, .copy)
+        XCTAssertEqual(model.state.settings.effectiveDirectPasteMode, .strictAllowlist)
+        model.updateSettings { $0.defaultAction = .paste }
+        await model.waitForSettingsWrite()
         XCTAssertFalse(model.directPasteAvailable)
         XCTAssertEqual(model.effectiveDefaultAction, .copy)
+
+        // Enabling directPasteEnabled without any allowlist/rule in strictAllowlist stays unavailable.
+        model.updateSettings { $0.directPasteEnabled = true }
+        await model.waitForSettingsWrite()
+        XCTAssertFalse(model.directPasteAvailable)
+        XCTAssertEqual(model.effectiveDefaultAction, .copy)
+
+        // Adding hard-denied terminals/password managers/Winnel is rejected.
+        XCTAssertFalse(model.addDirectPasteAllowlistBundle("com.apple.Terminal"))
+        XCTAssertFalse(model.addDirectPasteAllowlistBundle("com.apple.Passwords"))
+        XCTAssertFalse(model.addDirectPasteAllowlistBundle("org.madeordinary.winnel"))
+        XCTAssertFalse(model.directPasteAvailable)
+
+        // Adding a verified compatibility rule enables Direct Paste.
         model.targetService.compatibilityRules = [.init(bundleIdentifier: "synthetic.editor", role: "AXTextArea", testedAppVersion: "1", testedAppBuild: "1")]
+        XCTAssertTrue(model.directPasteAvailable)
+        XCTAssertEqual(model.effectiveDefaultAction, .paste)
+
+        // Removing compatibility rule and adding a user Tier 2 allowlist entry enables Direct Paste,
+        // while moving it to directPasteDenylist removes it without altering capture exclusions.
+        model.targetService.compatibilityRules = []
+        XCTAssertFalse(model.directPasteAvailable)
+        XCTAssertTrue(model.addDirectPasteAllowlistBundle("com.apple.TextEdit"))
+        await model.waitForSettingsWrite()
+        XCTAssertTrue(model.directPasteAvailable)
+        XCTAssertTrue(model.state.settings.excludedBundleIdentifiers.isEmpty)
+        XCTAssertTrue(model.addDirectPasteDenylistBundle("com.apple.TextEdit"))
+        await model.waitForSettingsWrite()
+        XCTAssertFalse(model.directPasteAvailable)
+        XCTAssertTrue(model.state.settings.effectiveDirectPasteDenylist.contains("com.apple.TextEdit"))
+        XCTAssertTrue(model.state.settings.excludedBundleIdentifiers.isEmpty, "Direct Paste denylist must stay separate from Capture exclusions")
+
+        // Opting into Tier 1 Safe Targets enables Direct Paste even with empty allowlist.
+        model.updateSettings { $0.directPasteMode = .safeTargets }
+        await model.waitForSettingsWrite()
         XCTAssertTrue(model.directPasteAvailable)
         XCTAssertEqual(model.effectiveDefaultAction, .paste)
         await model.shutdown()

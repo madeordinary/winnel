@@ -21,6 +21,28 @@ struct ClearRecentWindow: Identifiable, Equatable {
     let approvedOccurrences: Set<ItemOccurrence>
 }
 
+/// Interactive `{{prompt:Name}}` fill-in request scoped to the surface and lifecycle generation
+/// that triggered snippet copy, ensuring single-consumer request ownership.
+struct SnippetPromptRequest: Identifiable, Equatable {
+    enum Surface: Equatable { case palette, library }
+    let id = UUID()
+    let snippet: SavedSnippet
+    let promptNames: [String]
+    let surface: Surface
+    let dismissPalette: Bool
+    let editorGeneration: Int
+}
+
+/// Snapshot of the exact occurrence, pin status, and affected stack IDs reviewed by the user
+/// before confirming Copy & Delete on a saved item.
+struct SavedDeletionApproval: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let occurrence: ItemOccurrence
+    let wasPinned: Bool
+    let affectedStackIDs: Set<UUID>
+    let affectedStackNames: [String]
+}
+
 private enum ShortcutSettingsError: Error, Equatable {
     case duplicatePair
 }
@@ -46,6 +68,10 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var librarySearchWorkerID = UUID()
     /// Oversized truncated items (> `maxSingleEntryBytes`) that cannot be pinned in LRU.
     private var oversizedTruncatedIDs: Set<UUID> = []
+    /// Tracked background hydration task for short synthesized multi-flavor text clips (canceled on
+    /// lock/sleep/recovery/shutdown so no queued read can repopulate the cleared vault key cache).
+    private var synthesizedTextHydrationTask: Task<Void, Never>?
+    private var attemptedSynthesizedDragOccurrences: Set<ItemOccurrence> = []
 
     private func rebuildIndexCache() {
         indexCacheGeneration += 1
@@ -53,6 +79,10 @@ private enum ShortcutSettingsError: Error, Equatable {
         let liveIDs = Set(indexCache.itemsByID.keys)
         fullTextIndex.prune(retaining: liveIDs)
         oversizedTruncatedIDs.formIntersection(liveIDs)
+        if !attemptedSynthesizedDragOccurrences.isEmpty {
+            let liveOccurrences = Set(state.items.map(\.occurrenceToken))
+            attemptedSynthesizedDragOccurrences.formIntersection(liveOccurrences)
+        }
     }
 
     private func updateSettingsOnly(_ settings: Settings) {
@@ -144,11 +174,31 @@ private enum ShortcutSettingsError: Error, Equatable {
         librarySelectedSnippetID = nil
         libraryViewingSnippets = false
         librarySearchQuery = ""
+        if pendingSnippetPrompt?.surface == .library { pendingSnippetPrompt = nil }
         cancelPendingClipboardAction()
     }
     @Published var kindFilter: ClipKind? { didSet { if kindFilter != oldValue { reconcileVisibleSelection() } } }
     @Published var sourceAppFilter: String? { didSet { if sourceAppFilter != oldValue { reconcileVisibleSelection() } } }
     @Published var tagFilter: String? { didSet { if tagFilter != oldValue { reconcileVisibleSelection() } } }
+    @Published var snippetFolderFilter: String? {
+        didSet {
+            if snippetFolderFilter != oldValue {
+                clearDisplayedPaletteSnippets()
+                if libraryScope == .snippets {
+                    selectedSnippetID = visibleSnippets.first?.id
+                }
+            }
+        }
+    }
+    @Published var librarySnippetFolderFilter: String?
+    @Published var pendingSnippetPrompt: SnippetPromptRequest?
+    @Published private(set) var ignoreNextCopyActive = false
+    /// Published approval snapshot for the Palette view to show a dedicated Remove Last Capture
+    /// confirmation when "Remove Last Capture" targets a saved (pinned or stacked) item.
+    @Published var pendingRemoveLastCaptureApproval: SavedDeletionApproval?
+    /// Tracks the most recently focused/navigated card ID for Shift-Arrow / Space multi-select and scroll sync.
+    @Published private(set) var selectionCursorID: UUID?
+    private static let ignoreNextCopyArmedStatus = String(localized: "Ignoring your next copy (for 60 seconds).", bundle: L10n.bundle)
     @Published var selectedSnippetID: UUID? {
         didSet {
             if selectedSnippetID != oldValue {
@@ -305,6 +355,9 @@ private enum ShortcutSettingsError: Error, Equatable {
     private let performanceFixture: PerformanceFixtureSeed?
     private var vaultDirectory: URL?
     private var paletteTarget: WinnelPlatform.PasteTarget?
+    /// Live display name of the validated frontmost app captured on palette open; immediately
+    /// reverts to `nil` if focus leaves or the target AX element invalidates.
+    @Published private(set) var activePasteTargetName: String?
     private var retentionTimer: Timer?
     private var searchTask: Task<Void, Never>?
     private var captureTask: Task<Void, Never>?
@@ -406,6 +459,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         let alreadySuspended = lifecycleSuspended && captureState == .suspended
         captureState = new
         if new == .suspended, !alreadySuspended {
+            let inFlightHydration = synthesizedTextHydrationTask
             lifecycleSuspended = true
             suspensionGeneration += 1
             captureControlGeneration += 1
@@ -413,19 +467,37 @@ private enum ShortcutSettingsError: Error, Equatable {
             invalidateContentOperations()
             status = String(localized: "Capture paused while locked or asleep.", bundle: L10n.bundle)
             let repo = repository
-            Task { await repo?.clearCachedKey() }
+            Task {
+                await inFlightHydration?.value
+                await repo?.clearCachedKey()
+            }
         }
     }
-    lazy var monitor = CaptureMonitor(service: pasteboardService, onCapture: { [weak self] payload, source in
-        self?.capture(payload, source: source)
-    }, onStateChange: { [weak self] new in
-        self?.handleMonitorStateChange(new)
-    }, onCaptureFailure: { [weak self] reason in
-        guard let self else { return }
-        self.refreshClipboardAccessStatus()
-        if reason == .permissionDenied { self.status = String(localized: "Capture paused: clipboard access is denied in macOS. Review access in Settings.", bundle: L10n.bundle) }
-        else if reason == .permissionRequired { self.status = String(localized: "Capture paused: clipboard access needs your choice. Request access in Settings.", bundle: L10n.bundle) }
-    }, onCaptureSkipped: { [weak self] reason in self?.captureSkipped(reason) }, permissionStatus: monitorPermissionStatus, frontmostApplicationProvider: monitorFrontmostApplicationProvider)
+    lazy var monitor: CaptureMonitor = {
+        let m = CaptureMonitor(service: pasteboardService, onCapture: { [weak self] payload, source in
+            self?.capture(payload, source: source)
+        }, onStateChange: { [weak self] new in
+            self?.handleMonitorStateChange(new)
+        }, onCaptureFailure: { [weak self] reason in
+            guard let self else { return }
+            self.refreshClipboardAccessStatus()
+            if reason == .permissionDenied { self.status = String(localized: "Capture paused: clipboard access is denied in macOS. Review access in Settings.", bundle: L10n.bundle) }
+            else if reason == .permissionRequired { self.status = String(localized: "Capture paused: clipboard access needs your choice. Request access in Settings.", bundle: L10n.bundle) }
+        }, onCaptureSkipped: { [weak self] reason in self?.captureSkipped(reason) }, permissionStatus: monitorPermissionStatus, frontmostApplicationProvider: monitorFrontmostApplicationProvider)
+        m.onIgnoreNextCopyChanged = { [weak self] active in
+            self?.ignoreNextCopyActive = active
+        }
+        m.onIgnoreNextCopyConsumed = { [weak self] in
+            self?.status = String(localized: "Ignored your last copy.", bundle: L10n.bundle)
+        }
+        m.onIgnoreNextCopyExpired = { [weak self] in
+            guard let self else { return }
+            if self.status == Self.ignoreNextCopyArmedStatus {
+                self.status = String(localized: "Ignore next copy expired.", bundle: L10n.bundle)
+            }
+        }
+        return m
+    }()
     init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false, monitorPermissionStatus: (() -> ClipboardAccessStatus)? = nil, monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))? = nil, fullTextIndex: FullTextSearchIndex = FullTextSearchIndex()) {
         precondition(performanceFixture == nil || (fixtureMode && pasteboard?.name.rawValue.hasPrefix("org.madeordinary.winnel.performance.") == true), "Performance data requires its isolated named pasteboard")
         precondition(!fixtureRecovery || (fixtureMode && repository == nil && pasteboard == nil && performanceFixture == nil), "Recovery testing requires its generated temporary vault and named pasteboard")
@@ -479,8 +551,34 @@ private enum ShortcutSettingsError: Error, Equatable {
         if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
         return items.count
     }
-    var visibleSnippets: [SavedSnippet] { state.searchSnippets(searchQuery) }
+    var visibleSnippets: [SavedSnippet] { state.searchSnippets(searchQuery, folder: snippetFolderFilter) }
+    var availableSnippetFolders: [String] {
+        Array(Set(state.effectiveSnippets.compactMap(\.folder))).sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+    }
     var selectedSnippet: SavedSnippet? { visibleSnippets.first(where: { $0.id == selectedSnippetID }) }
+    var effectivePlainTextByDefault: Bool { state.settings.effectivePlainTextByDefault }
+    /// True when copying `item` with default settings will actually strip formatting to plain text
+    /// (false for linked images and conservatively false for legacy `.url` items whose embedded-image
+    /// status is unknown).
+    func willAutomaticallyCopyAsPlainText(_ item: ClipboardItem) -> Bool {
+        guard effectivePlainTextByDefault else { return false }
+        switch item.kind {
+        case .text, .richText: return item.hasEmbeddedImage != true
+        case .url: return item.hasEmbeddedImage == false
+        case .image, .files: return false
+        }
+    }
+    var lastCapturedItem: ClipboardItem? { state.lastUserCopyID.flatMap { indexCache.itemsByID[$0] } }
+    func dragPayload(for item: ClipboardItem) -> WinnelItemDragID {
+        WinnelItemDragID(
+            item: item,
+            fullText: fullTextIndex.searchableTextByID[item.id],
+            canonicalPlainText: fullTextIndex.plainTextByID[item.id],
+            explicitURL: fullTextIndex.explicitURLByID[item.id]
+        )
+    }
     var availableTags: [String] { indexCache.allTags }
     /// Distinct known source applications across the current library for the local App filter menu.
     var availableSourceApps: [(id: String, name: String)] { indexCache.availableSourceApps }
@@ -491,10 +589,41 @@ private enum ShortcutSettingsError: Error, Equatable {
         return (ordered + rest).compactMap { indexCache.itemsByID[$0] }
     }
     var accessibilityGranted: Bool { targetService.hasPermission }
-    /// Direct paste stays unavailable until an app/version has observed compatibility evidence.
-    var directPasteAvailable: Bool { !targetService.compatibilityRules.isEmpty }
-    /// Return is labeled and performed as Copy while no destination supports direct paste.
+    var postEventAccessGranted: Bool { targetService.hasPostEventPermission }
+    /// Non-hard-denied user allowlisted apps configured for Tier 2 Direct Paste.
+    var effectiveDirectPasteAllowlist: Set<String> {
+        state.settings.effectiveDirectPasteAllowlist.filter { !PasteTargetLists.isHardDenied($0) }
+    }
+    /// True once Direct Paste is opted in and has at least one eligible target path (Tier 2
+    /// allowlist/verified compatibility rule or opt-in Tier 1 Safe Targets).
+    var directPasteAvailable: Bool {
+        guard state.settings.directPasteEnabled else { return false }
+        return state.settings.effectiveDirectPasteMode == .safeTargets
+            || !effectiveDirectPasteAllowlist.isEmpty
+            || !targetService.compatibilityRules.isEmpty
+    }
+    /// Return is labeled and performed as Copy unless Direct Paste is opted in and configured.
     var effectiveDefaultAction: ItemAction { state.settings.defaultAction == .paste && directPasteAvailable ? .paste : .copy }
+    /// True when the currently captured target can receive Direct Paste for the given item
+    /// (reverts immediately to false when focus invalidates or a Tier 1 target gets multiline,
+    /// rich/image/file mixed representations, or legacy items lacking single-line metadata).
+    func canExplicitlyPasteItem(_ item: ClipboardItem?) -> Bool {
+        guard directPasteAvailable, let target = paletteTarget, target.isValid else { return false }
+        let estimatedSingleLine: Bool
+        if let item {
+            if effectivePlainTextByDefault {
+                estimatedSingleLine = item.plainTextSingleLineDirectPasteEligible ?? false
+            } else {
+                estimatedSingleLine = item.singleLineDirectPasteEligible ?? false
+            }
+        } else {
+            estimatedSingleLine = true
+        }
+        return targetService.canDispatch(to: target, isSingleLineText: estimatedSingleLine)
+    }
+    func canDirectPasteItem(_ item: ClipboardItem?) -> Bool {
+        effectiveDefaultAction == .paste && canExplicitlyPasteItem(item)
+    }
     var settings: Settings { state.settings }
     var isShuttingDown: Bool { shuttingDown }
     var isPaused: Bool { captureState == .paused || captureState == .suspended }
@@ -544,6 +673,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
                 resumeIfPermitted()
             }
+            scheduleLegacyURLMetadataBackfillIfNeeded()
         } catch let transition as RepositoryTransitionError {
             // The disk manifest is authentic and readable, but a startup retention rewrite hit
             // capacity. Expose the real validated library so the user can free space in Settings
@@ -575,6 +705,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     private func invalidateOpenEditorsForLifecycle(forShutdown: Bool = false) {
         editorInvalidationGeneration += 1
         mutationAuthorizationGeneration += 1
+        pendingRemoveLastCaptureApproval = nil
         if !forShutdown {
             nonShutdownLifecycleGeneration += 1
         }
@@ -596,6 +727,10 @@ private enum ShortcutSettingsError: Error, Equatable {
         librarySelectedSnippetID = nil
         clearDisplayedPaletteSnippets()
         clearDisplayedPaletteItems()
+        clearPaletteTarget(invalidate: true)
+        pendingSnippetPrompt = nil
+        pendingRemoveLastCaptureApproval = nil
+        selectionCursorID = nil
         queueDispatchGeneration += 1
         queueDispatchPending = false
         queue?.cancel(); queue = nil
@@ -606,6 +741,9 @@ private enum ShortcutSettingsError: Error, Equatable {
         searchTask?.cancel(); searchTask = nil; paletteSearchWorkerID = UUID(); searchResults = []; paletteSearchComplete = true; autoSelectPending = false; previewTargetID = nil
         librarySearchTask?.cancel(); librarySearchTask = nil; librarySearchWorkerID = UUID(); librarySearchResults = []; librarySearchMatchIDs = []; librarySearchComplete = true
         oversizedTruncatedIDs.removeAll()
+        synthesizedTextHydrationTask?.cancel()
+        synthesizedTextHydrationTask = nil
+        attemptedSynthesizedDragOccurrences.removeAll()
         fullTextIndex.clearAll()
         derivedSearchInvalidated = true
     }
@@ -783,11 +921,23 @@ private enum ShortcutSettingsError: Error, Equatable {
         if let activeTag = tagFilter, !indexCache.allTags.contains(activeTag) {
             tagFilter = nil
         }
+        let folders = Set(availableSnippetFolders)
+        if let folder = snippetFolderFilter, !folders.contains(folder) {
+            snippetFolderFilter = nil
+        }
+        if let folder = librarySnippetFolderFilter, !folders.contains(folder) {
+            librarySnippetFolderFilter = nil
+        }
+        hydrateSynthesizedTextDragMetadataIfNeeded()
+        if let pending = pendingSnippetPrompt,
+           state.effectiveSnippets.first(where: { $0.id == pending.snippet.id }) != pending.snippet {
+            pendingSnippetPrompt = nil
+        }
         if let snippetID = selectedSnippetID, !visibleSnippets.contains(where: { $0.id == snippetID }) {
             selectedSnippetID = libraryScope == .snippets ? visibleSnippets.first?.id : nil
         }
         if let libSnippetID = librarySelectedSnippetID,
-           !state.searchSnippets(librarySearchQuery).contains(where: { $0.id == libSnippetID }) {
+           !state.searchSnippets(librarySearchQuery, folder: librarySnippetFolderFilter).contains(where: { $0.id == libSnippetID }) {
             librarySelectedSnippetID = nil
         }
         if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
@@ -811,6 +961,15 @@ private enum ShortcutSettingsError: Error, Equatable {
     private func syncCapturePolicy() {
         pasteboardService.policy.byteLimit = min(max(1, state.settings.captureByteLimit), CapturePolicy.maxByteLimit)
         pasteboardService.policy.skippedKinds = state.settings.effectiveSkippedCaptureKinds
+        targetService.configure(
+            enabled: state.settings.directPasteEnabled,
+            mode: state.settings.effectiveDirectPasteMode,
+            allowlist: effectiveDirectPasteAllowlist,
+            denylist: state.settings.effectiveDirectPasteDenylist
+        )
+        if !state.settings.directPasteEnabled {
+            clearPaletteTarget(invalidate: true)
+        }
     }
     private func pruneCardThumbnails(retaining liveIDs: Set<UUID>) {
         let stale = Set(cardThumbnails.keys).subtracting(liveIDs)
@@ -1104,7 +1263,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     self.fullTextIndex.touch(id)
                     textForItem = self.fullTextIndex.searchableTextByID[id]
                 } else {
-                    let fetched: (text: String?, revision: Int)?
+                    let fetched: (text: String?, plainText: String?, explicitURL: String?, revision: Int)?
                     do {
                         fetched = try await repo.payloadTextForSearch(id)
                     } catch is CancellationError {
@@ -1116,8 +1275,8 @@ private enum ShortcutSettingsError: Error, Equatable {
                     guard isCurrentWorker() else { return }
                     guard let fetched else { continue }
                     textForItem = fetched.text
-                    let stored = self.fullTextIndex.storeIfRoom(fetched.text, for: id)
-                    if !stored && FullTextSearchIndex.estimatedMemoryBytes(for: fetched.text) > self.fullTextIndex.maxSingleEntryBytes {
+                    let stored = self.fullTextIndex.storeIfRoom(fetched.text, plainText: fetched.plainText, explicitURL: fetched.explicitURL, for: id)
+                    if !stored && FullTextSearchIndex.estimatedMemoryBytes(for: fetched.text, plainText: fetched.plainText, explicitURL: fetched.explicitURL) > self.fullTextIndex.maxSingleEntryBytes {
                         self.oversizedTruncatedIDs.insert(id)
                     }
                 }
@@ -1261,7 +1420,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard autoSelectPending else { return }
         autoSelectPending = false
         guard selectedIDs.isEmpty, let first = visibleItems.first else { return }
-        selectedIDs = [first.id]; selectionOrder = [first.id]
+        selectedIDs = [first.id]; selectionOrder = [first.id]; selectionCursorID = first.id
         if palettePreviewDemandActive { loadPreview(first.id) }
     }
     /// Starts each palette session from the newest visible item. Pending selection-dependent
@@ -1269,10 +1428,14 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// an established queue keeps its approved snapshot.
     func prepareForPaletteOpen() {
         palettePreviewVisible = false
+        selectionCursorID = nil
         reconcileVisibleSelection(allowedIDs: [], reset: true)
         if searchQuery.isEmpty { autoSelectPending = true; refreshSearch() } else { searchQuery = "" }
         if libraryScope == .snippets { selectedSnippetID = visibleSnippets.first?.id }
         paletteOpenCount += 1
+    }
+    func syncSelectionCursor(_ id: UUID?) {
+        selectionCursorID = id
     }
     /// Brings an already open palette forward without touching its query or selection.
     func requestPaletteFocus() {
@@ -1280,7 +1443,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         paletteOpenCount += 1
     }
     /// Arrow keys from the search field move a single selection through the visible results.
-    func moveVisibleSelection(by offset: Int) {
+    func moveVisibleSelection(by offset: Int, extend: Bool = false) {
         if libraryScope == .snippets {
             let snippets = visibleSnippets
             guard !snippets.isEmpty else { selectedSnippetID = nil; return }
@@ -1291,14 +1454,285 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
         let items = visibleItems
         guard !items.isEmpty else { return }
-        let current = selectedItems.first.flatMap { selected in items.firstIndex { $0.id == selected.id } }
+        let anchorID = selectionCursorID.flatMap { id in items.contains(where: { $0.id == id }) ? id : nil } ?? selectedItems.last?.id
+        let current = anchorID.flatMap { id in items.firstIndex { $0.id == id } }
         let index = current.map { min(max($0 + offset, 0), items.count - 1) } ?? (offset > 0 ? 0 : items.count - 1)
         let id = items[index].id
+        selectionCursorID = id
+        if extend {
+            var nextIDs = selectedIDs
+            var nextOrder = selectionOrder
+            if !nextIDs.contains(id) {
+                nextIDs.insert(id)
+                if !nextOrder.contains(id) { nextOrder.append(id) }
+            }
+            selectedIDs = nextIDs
+            selectionOrder = nextOrder
+            if palettePreviewDemandActive, let first = selectedItems.first?.id, first != previewTargetID { loadPreview(first) }
+            return
+        }
         guard selectedIDs != [id] else { return }
         let keepPreview = palettePreviewDemandActive
         reconcileVisibleSelection(allowedIDs: [], reset: true)
-        selectedIDs = [id]; selectionOrder = [id]
+        selectedIDs = [id]; selectionOrder = [id]; selectionCursorID = id
         if keepPreview { loadPreview(id) }
+    }
+    func jumpVisibleSelection(toEnd: Bool, extend: Bool = false) {
+        if libraryScope == .snippets {
+            let snippets = visibleSnippets
+            guard !snippets.isEmpty else { selectedSnippetID = nil; return }
+            selectedSnippetID = toEnd ? snippets.last?.id : snippets.first?.id
+            return
+        }
+        let items = visibleItems
+        guard let target = toEnd ? items.last : items.first else { return }
+        selectionCursorID = target.id
+        if extend {
+            var nextIDs = selectedIDs
+            var nextOrder = selectionOrder
+            if !nextIDs.contains(target.id) {
+                nextIDs.insert(target.id)
+                if !nextOrder.contains(target.id) { nextOrder.append(target.id) }
+            }
+            selectedIDs = nextIDs
+            selectionOrder = nextOrder
+            if palettePreviewDemandActive, let first = selectedItems.first?.id, first != previewTargetID { loadPreview(first) }
+            return
+        }
+        guard selectedIDs != [target.id] else { return }
+        let keepPreview = palettePreviewDemandActive
+        reconcileVisibleSelection(allowedIDs: [], reset: true)
+        selectedIDs = [target.id]; selectionOrder = [target.id]; selectionCursorID = target.id
+        if keepPreview { loadPreview(target.id) }
+    }
+    func toggleFocusedCardSelection() {
+        guard libraryScope != .snippets else { return }
+        let items = visibleItems
+        guard !items.isEmpty else { return }
+        let targetID = selectionCursorID.flatMap { id in items.contains(where: { $0.id == id }) ? id : nil } ?? selectedItems.last?.id ?? items.first?.id
+        guard let id = targetID else { return }
+        selectionCursorID = id
+        if selectedIDs.contains(id) {
+            selectedIDs.remove(id)
+            selectionOrder.removeAll { $0 == id }
+        } else {
+            selectedIDs.insert(id)
+            if !selectionOrder.contains(id) { selectionOrder.append(id) }
+        }
+        if palettePreviewDemandActive, let first = selectedItems.first?.id {
+            loadPreview(first)
+        }
+    }
+    func armIgnoreNextCopy(expiresAfter seconds: TimeInterval = 60) {
+        guard captureState == .active else {
+            status = String(localized: "Turn on and resume capture before arming Ignore Next Copy.", bundle: L10n.bundle)
+            return
+        }
+        if monitor.armIgnoreNextCopy(expiresAfter: seconds) {
+            status = Self.ignoreNextCopyArmedStatus
+        }
+    }
+    /// Lazily hydrates canonical `plainText` for short, non-truncated multi-flavor text clips
+    /// (`searchTextSynthesized == true`) into the bounded RAM `FullTextSearchIndex` independently of
+    /// search so dragging them immediately exports canonical plain text. Tracked in
+    /// `synthesizedTextHydrationTask` (canceled on lock/sleep/reset/shutdown), deduplicated per
+    /// occurrence, and stops cleanly if `FullTextSearchIndex` reaches capacity so search is never starved.
+    private func hydrateSynthesizedTextDragMetadataIfNeeded() {
+        guard !shuttingDown, !lifecycleSuspended, !editsLocked, recoveryMessage == nil,
+              synthesizedTextHydrationTask == nil, let repository else { return }
+        // Leave headroom in FullTextSearchIndex for search hydration; skip if already near capacity.
+        let capacityCeilingEntries = max(1, (fullTextIndex.maxEntries * 3) / 4)
+        let capacityCeilingBytes = max(1, (fullTextIndex.maxEstimatedBytes * 3) / 4)
+        guard fullTextIndex.cachedCount < capacityCeilingEntries,
+              fullTextIndex.totalEstimatedBytes < capacityCeilingBytes else { return }
+        let hasEligible = indexCache.allSorted.contains {
+            ($0.kind == .text || $0.kind == .richText)
+                && $0.searchTextSynthesized == true
+                && $0.searchTextTruncated != true
+                && $0.payloadByteCount <= 65_536
+                && !fullTextIndex.isCached($0.id)
+                && !attemptedSynthesizedDragOccurrences.contains($0.occurrenceToken)
+        }
+        guard hasEligible else { return }
+        let startContentGen = contentGeneration
+        let indexGen = fullTextIndex.generation
+        let worker = Task { [weak self] in
+            defer {
+                if let self, self.synthesizedTextHydrationTask != nil,
+                   self.contentOperationIsCurrent(startContentGen),
+                   self.fullTextIndex.generation == indexGen {
+                    self.synthesizedTextHydrationTask = nil
+                }
+            }
+            while let self {
+                guard !Task.isCancelled,
+                      self.contentOperationIsCurrent(startContentGen),
+                      self.fullTextIndex.generation == indexGen,
+                      !self.shuttingDown, !self.lifecycleSuspended, !self.editsLocked,
+                      self.recoveryMessage == nil,
+                      self.fullTextIndex.cachedCount < capacityCeilingEntries,
+                      self.fullTextIndex.totalEstimatedBytes < capacityCeilingBytes else { return }
+                guard let nextItem = self.indexCache.allSorted.first(where: {
+                    ($0.kind == .text || $0.kind == .richText)
+                        && $0.searchTextSynthesized == true
+                        && $0.searchTextTruncated != true
+                        && $0.payloadByteCount <= 65_536
+                        && !self.fullTextIndex.isCached($0.id)
+                        && !self.attemptedSynthesizedDragOccurrences.contains($0.occurrenceToken)
+                }) else { return }
+                let occurrence = nextItem.occurrenceToken
+                self.attemptedSynthesizedDragOccurrences.insert(occurrence)
+                do {
+                    if let fetched = try await repository.payloadTextForSearch(nextItem.id) {
+                        guard !Task.isCancelled,
+                              self.contentOperationIsCurrent(startContentGen),
+                              self.fullTextIndex.generation == indexGen,
+                              !self.shuttingDown, !self.lifecycleSuspended else { return }
+                        let stored = self.fullTextIndex.storeIfRoom(fetched.text, plainText: fetched.plainText, explicitURL: fetched.explicitURL, for: nextItem.id)
+                        if !stored { return }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if !Task.isCancelled, self.contentOperationIsCurrent(startContentGen) { self.fail(error) }
+                    return
+                }
+            }
+        }
+        synthesizedTextHydrationTask = worker
+    }
+    /// One-time background backfill for legacy `.url` items lacking v2 payload metadata so future
+    /// searches never re-decrypt them and outbound URL drag / Tier-1 paste labels stay accurate.
+    func scheduleLegacyURLMetadataBackfillIfNeeded() {
+        guard !shuttingDown, !lifecycleSuspended, !editsLocked, recoveryMessage == nil else { return }
+        guard state.items.contains(where: { $0.kind == .url && $0.singleLineDirectPasteEligible == nil }) else { return }
+        let mutationGen = mutationAuthorizationGeneration
+        trackMutationTask { [weak self] in
+            guard let self, let repository = self.repository else { return }
+            do {
+                if let snapshot = try await repository.backfillLegacyURLMetadataIfNeeded(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked
+                            && self.recoveryMessage == nil && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }) {
+                    self.apply(snapshot)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
+    }
+    func cancelIgnoreNextCopy() {
+        let consumedPending = monitor.disarmIgnoreNextCopy()
+        if !consumedPending || status == Self.ignoreNextCopyArmedStatus {
+            status = String(localized: "Ignore next copy canceled.", bundle: L10n.bundle)
+        }
+    }
+    func toggleIgnoreNextCopy() {
+        if ignoreNextCopyActive { cancelIgnoreNextCopy() } else { armIgnoreNextCopy() }
+    }
+    /// Removes the most recent captured clip. Unsaved recent copies are deleted immediately via
+    /// occurrence-checked FIFO deletion; saved (pinned or stacked) items capture a dedicated
+    /// `SavedDeletionApproval` snapshot so confirmation revalidates latest ID, occurrence, pin
+    /// status, and affected stacks inside FIFO instead of deleting unconditionally.
+    @discardableResult func removeLastCapture() -> SavedDeletionApproval? {
+        guard !shuttingDown, !lifecycleSuspended else { return nil }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return nil
+        }
+        guard let item = lastCapturedItem else {
+            status = String(localized: "No recent capture to remove.", bundle: L10n.bundle)
+            return nil
+        }
+        if state.isSaved(item.id) {
+            let approval = makeSavedDeletionApproval(for: item)
+            pendingRemoveLastCaptureApproval = approval
+            return approval
+        }
+        let occurrence = item.occurrenceToken
+        let removalGen = nonShutdownLifecycleGeneration
+        trackMutationTask(confirmedRemoval: true) { [weak self] in
+            guard let self, let repository = self.repository else { return }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
+                    }
+                }) { state in
+                    // Require this occurrence to still be the authoritative latest capture inside FIFO.
+                    guard state.lastUserCopyID == occurrence.id, !state.isSaved(occurrence.id) else { return }
+                    _ = state.deleteIfUnchanged(occurrence)
+                }
+                let removed = !snapshot.state.items.contains(where: { $0.id == occurrence.id })
+                if removed { self.invalidateContentOperations() }
+                self.apply(snapshot)
+                if !snapshot.warning {
+                    self.status = removed
+                        ? String(localized: "Removed last capture.", bundle: L10n.bundle)
+                        : String(localized: "Last capture changed or was saved before removal.", bundle: L10n.bundle)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.nonShutdownLifecycleGeneration == removalGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
+        return nil
+    }
+    /// Confirms removal of a saved (pinned/stacked) last capture only if it is STILL the latest
+    /// capture with the exact reviewed occurrence, pin state, and affected stacks inside FIFO.
+    func confirmRemoveLastCapture(_ approval: SavedDeletionApproval) {
+        if pendingRemoveLastCaptureApproval?.id == approval.id {
+            pendingRemoveLastCaptureApproval = nil
+        }
+        guard !shuttingDown, !lifecycleSuspended else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        let removalGen = nonShutdownLifecycleGeneration
+        trackMutationTask(confirmedRemoval: true) { [weak self] in
+            guard let self, let repository = self.repository else { return }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
+                    }
+                }) { state in
+                    guard state.lastUserCopyID == approval.id,
+                          let live = state.items.first(where: { $0.id == approval.id }),
+                          live.occurrenceToken == approval.occurrence,
+                          live.isPinned == approval.wasPinned,
+                          Set(state.affectedStacks(for: approval.id).map(\.id)) == approval.affectedStackIDs else { return }
+                    _ = state.deleteIfUnchanged(approval.occurrence)
+                }
+                let removed = !snapshot.state.items.contains(where: { $0.id == approval.id })
+                if removed { self.invalidateContentOperations() }
+                self.apply(snapshot)
+                if !snapshot.warning {
+                    self.status = removed
+                        ? String(localized: "Removed last capture from all app locations.", bundle: L10n.bundle)
+                        : String(localized: "Last capture or its saved references changed before removal; item was kept.", bundle: L10n.bundle)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.nonShutdownLifecycleGeneration == removalGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
     }
     private func reconcileVisibleSelection(allowedIDs: Set<UUID>? = nil, reset: Bool = false) {
         let previousFirst = selectedItems.first?.id
@@ -1306,6 +1740,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         let hadPreviewDemand = previewDemandActive
         selectedIDs.formIntersection(allowedIDs ?? Set(visibleItems.map(\.id)))
         selectionOrder.removeAll { !selectedIDs.contains($0) }
+        if reset || selectedIDs.isEmpty {
+            selectionCursorID = nil
+        } else if let cursor = selectionCursorID, !selectedIDs.contains(cursor) {
+            selectionCursorID = selectedItems.last?.id
+        }
         if reset || selectedIDs != previousIDs {
             // Library-owned stack Combine/Export operate on explicit stack membership, not Palette selection.
             if activeCombinationStackID == nil { clearCombinationState() }
@@ -1395,6 +1834,8 @@ private enum ShortcutSettingsError: Error, Equatable {
                 guard generation == captureControlGeneration, !screenLocked, !lifecycleSuspended, !shuttingDown else { return }
                 apply(snapshot)
                 resumeIfPermitted()
+                scheduleLegacyURLMetadataBackfillIfNeeded()
+                hydrateSynthesizedTextDragMetadataIfNeeded()
             } catch {
                 fail(error)
             }
@@ -1702,9 +2143,69 @@ private enum ShortcutSettingsError: Error, Equatable {
     func requestAccessibility() {
         guard !fixtureRecovery else { status = String(localized: "Accessibility requests are disabled in this synthetic recovery fixture.", bundle: L10n.bundle); return }
         let granted = targetService.requestPermissionFromUserAction()
-        status = granted ? String(localized: "Accessibility is available. Paste remains limited to validated apps.", bundle: L10n.bundle) : String(localized: "Accessibility has not been granted. Copy remains available.", bundle: L10n.bundle)
+        status = granted ? String(localized: "Accessibility is available for Direct Paste.", bundle: L10n.bundle) : String(localized: "Accessibility has not been granted. Copy remains available.", bundle: L10n.bundle)
     }
-    func capturePaletteTarget() { paletteTarget = targetService.captureTarget() }
+    func capturePaletteTarget() {
+        syncCapturePolicy()
+        clearPaletteTarget(invalidate: true)
+        guard let target = targetService.captureTarget() else { return }
+        target.onInvalidated = { [weak self, weak target] in
+            guard let self, let target, self.paletteTarget === target else { return }
+            self.paletteTarget = nil
+            self.activePasteTargetName = nil
+        }
+        paletteTarget = target
+        activePasteTargetName = target.appName
+    }
+    func clearPaletteTarget(invalidate: Bool = true) {
+        if invalidate { paletteTarget?.invalidate() }
+        paletteTarget = nil
+        activePasteTargetName = nil
+    }
+    @discardableResult func addDirectPasteAllowlistBundle(_ rawIdentifier: String) -> Bool {
+        let identifier = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !identifier.isEmpty else { return false }
+        guard !PasteTargetLists.isHardDenied(identifier) else {
+            status = String(localized: "Terminals, password managers, and Winnel are always blocked from Direct Paste.", bundle: L10n.bundle)
+            return false
+        }
+        updateSettings { settings in
+            var allow = settings.effectiveDirectPasteAllowlist
+            allow.insert(identifier)
+            settings.directPasteAllowlist = allow
+            var deny = settings.effectiveDirectPasteDenylist
+            deny.remove(identifier)
+            settings.directPasteDenylist = deny.isEmpty ? nil : deny
+        }
+        return true
+    }
+    func removeDirectPasteAllowlistBundle(_ identifier: String) {
+        updateSettings { settings in
+            var allow = settings.effectiveDirectPasteAllowlist
+            allow.remove(identifier)
+            settings.directPasteAllowlist = allow.isEmpty ? nil : allow
+        }
+    }
+    @discardableResult func addDirectPasteDenylistBundle(_ rawIdentifier: String) -> Bool {
+        let identifier = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !identifier.isEmpty else { return false }
+        updateSettings { settings in
+            var deny = settings.effectiveDirectPasteDenylist
+            deny.insert(identifier)
+            settings.directPasteDenylist = deny
+            var allow = settings.effectiveDirectPasteAllowlist
+            allow.remove(identifier)
+            settings.directPasteAllowlist = allow.isEmpty ? nil : allow
+        }
+        return true
+    }
+    func removeDirectPasteDenylistBundle(_ identifier: String) {
+        updateSettings { settings in
+            var deny = settings.effectiveDirectPasteDenylist
+            deny.remove(identifier)
+            settings.directPasteDenylist = deny.isEmpty ? nil : deny
+        }
+    }
     func loadPreview(_ id: UUID) {
         previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewGeneration += 1
         previewTargetID = nil
@@ -1875,7 +2376,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         cancelPendingClipboardAction()
         _ = claimClipboard()
     }
-    func copySelected(asPlainText: Bool = false) { useSelected(paste: false, plainText: asPlainText) }
+    func copySelected(asPlainText: Bool? = nil) { useSelected(paste: false, plainText: asPlainText) }
     /// Primary Return action in the Palette: copies the selected snippet bound to the last
     /// displayed Palette snapshot and highlighted ID when Snippets is active, or invokes the
     /// configured default Copy/Paste action for the selected clip (including an instant first
@@ -1889,7 +2390,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 revokePendingClipboardAndQueueOwnership()
                 return
             }
-            copySnippet(displayed)
+            copySnippet(displayed, surface: .palette)
             return
         }
         if selectedItems.isEmpty, autoSelectPending {
@@ -1903,13 +2404,14 @@ private enum ShortcutSettingsError: Error, Equatable {
                 autoSelectPending = false
                 selectedIDs = [first.id]
                 selectionOrder = [first.id]
+                selectionCursorID = first.id
             }
         }
-        if effectiveDefaultAction == .paste { pasteSelected() } else { copySelected() }
+        if canDirectPasteItem(selectedItems.first) { pasteSelected() } else { copySelected() }
     }
     /// Palette command entry point (e.g. Shift-Return): reconciles against currently visible Palette
     /// results so a newly hidden item cannot be copied before SwiftUI updates.
-    func copyVisibleSelected(asPlainText: Bool = false) {
+    func copyVisibleSelected(asPlainText: Bool? = false) {
         guard libraryScope != .snippets else { return }
         reconcilePaletteSelectionToVisible()
         let visibleIDs = Set(visibleItems.map(\.id))
@@ -1919,14 +2421,154 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
         useSelected(paste: false, plainText: asPlainText)
     }
-    func pasteSelected() { useSelected(paste: true) }
+    /// Shift-Return handler: copies plain text when automatic copy keeps formatting (including
+    /// linked images), or copies the original formatting when automatic copy strips to plain text.
+    func copyVisibleSelectedInvertedPlainText() {
+        let autoPlain = selectedItems.first.map { willAutomaticallyCopyAsPlainText($0) } ?? effectivePlainTextByDefault
+        copyVisibleSelected(asPlainText: !autoPlain)
+    }
+    func pasteSelected(asPlainText: Bool? = nil) { useSelected(paste: true, plainText: asPlainText) }
     /// Copies a specific item by explicit identity (used by Quick Copy ⌘1–9, card double-click,
     /// Library inspector, and transformed text copies). Never relies on truncated textPreview.
-    func copyItem(_ id: UUID, asPlainText: Bool = false, transform: TextTransform? = nil, dismissPalette: Bool = true) {
+    func copyItem(_ id: UUID, asPlainText: Bool? = nil, transform: TextTransform? = nil, dismissPalette: Bool = true) {
         useItem(id, paste: false, plainText: asPlainText, transform: transform, requireSelectionMatch: false, dismissPalette: dismissPalette)
     }
-    func pasteItem(_ id: UUID) {
-        useItem(id, paste: true, plainText: false, transform: nil, requireSelectionMatch: false, dismissPalette: true)
+    func pasteItem(_ id: UUID, asPlainText: Bool? = nil) {
+        useItem(id, paste: true, plainText: asPlainText, transform: nil, requireSelectionMatch: false, dismissPalette: true)
+    }
+    func makeSavedDeletionApproval(for item: ClipboardItem) -> SavedDeletionApproval {
+        let stacks = state.affectedStacks(for: item.id)
+        return SavedDeletionApproval(
+            id: item.id,
+            occurrence: item.occurrenceToken,
+            wasPinned: item.isPinned,
+            affectedStackIDs: Set(stacks.map(\.id)),
+            affectedStackNames: stacks.map(\.name).sorted()
+        )
+    }
+    /// Copy-first Copy & Delete: atomically validates the occurrence and saved-item approval
+    /// inside the repository FIFO BEFORE writing the full original payload to the clipboard, then
+    /// hands occurrence- and approval-checked deletion to a tracked confirmed-removal FIFO task so
+    /// reopening the palette or quitting cannot orphan the deleted item.
+    func copyAndDeleteItem(
+        _ id: UUID,
+        savedApproval: SavedDeletionApproval? = nil,
+        dismissPalette: Bool = true
+    ) {
+        guard !shuttingDown, !lifecycleSuspended else { return }
+        guard !editsLocked else {
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
+        guard let item = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }) else {
+            status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+            return
+        }
+        if let savedApproval, savedApproval.id != id { return }
+        if state.isSaved(id) && savedApproval == nil {
+            status = String(localized: "Confirm deleting this saved item everywhere before Copy & Delete.", bundle: L10n.bundle)
+            return
+        }
+        let occurrence = savedApproval?.occurrence ?? item.occurrenceToken
+        let fifoApproval = savedApproval.map { (wasPinned: $0.wasPinned, affectedStackIDs: $0.affectedStackIDs) }
+        let removalGen = nonShutdownLifecycleGeneration
+        cancelPendingClipboardAction()
+        let token = claimClipboard()
+        let explicitCancelGen = explicitClipboardCancellationGeneration
+        runContentOperation(kind: .clipboard) { [self] operation in
+            do {
+                guard let repository else { return }
+                let readResult = try await repository.payloadForCopyAndDelete(
+                    id,
+                    occurrence: occurrence,
+                    savedApproval: fifoApproval
+                )
+                guard contentOperationIsCurrent(operation),
+                      ownsClipboard(token),
+                      explicitClipboardCancellationGeneration == explicitCancelGen,
+                      nonShutdownLifecycleGeneration == removalGen else { return }
+                let payload: ClipPayload
+                switch readResult {
+                case .authorized(let loaded):
+                    payload = loaded
+                case .missing:
+                    status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+                    return
+                case .stale:
+                    status = String(localized: "Item changed before Copy & Delete. Try again.", bundle: L10n.bundle)
+                    return
+                case .becameSaved:
+                    status = String(localized: "Item was saved before deletion; confirm Delete Everywhere instead.", bundle: L10n.bundle)
+                    return
+                case .savedReferencesChanged:
+                    status = String(localized: "Saved references changed. Review affected stacks before deleting.", bundle: L10n.bundle)
+                    return
+                }
+                guard let liveItem = state.items.first(where: { $0.id == id }),
+                      liveItem.occurrenceToken == occurrence else {
+                    status = String(localized: "Item changed before Copy & Delete. Try again.", bundle: L10n.bundle)
+                    return
+                }
+                if let approval = savedApproval {
+                    let currentStackIDs = Set(state.affectedStacks(for: id).map(\.id))
+                    guard liveItem.isPinned == approval.wasPinned, currentStackIDs == approval.affectedStackIDs else {
+                        status = String(localized: "Saved references changed. Review affected stacks before deleting.", bundle: L10n.bundle)
+                        return
+                    }
+                } else if state.isSaved(id) {
+                    status = String(localized: "Item was saved before deletion; confirm Delete Everywhere instead.", bundle: L10n.bundle)
+                    return
+                }
+                guard pasteboardService.write(payload) else {
+                    status = String(localized: "Clipboard write failed. Item was kept.", bundle: L10n.bundle)
+                    return
+                }
+                if dismissPalette { onDismissPalette?() }
+                onFeedback?(.copied)
+                // Hand off the post-copy deletion to a tracked confirmed-removal task independent
+                // of clipboard cancellation or subsequent copies, and drained by shutdown().
+                trackMutationTask(confirmedRemoval: true) { [weak self] in
+                    guard let self, let repository = self.repository else { return }
+                    do {
+                        let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                            await MainActor.run {
+                                guard let self else { return false }
+                                return !self.lifecycleSuspended
+                                    && !self.editsLocked
+                                    && self.nonShutdownLifecycleGeneration == removalGen
+                            }
+                        }) { state in
+                            guard let live = state.items.first(where: { $0.id == occurrence.id }),
+                                  live.occurrenceToken == occurrence else { return }
+                            if let approval = savedApproval {
+                                let liveStacks = Set(state.affectedStacks(for: occurrence.id).map(\.id))
+                                guard live.isPinned == approval.wasPinned, liveStacks == approval.affectedStackIDs else { return }
+                            } else if state.isSaved(occurrence.id) {
+                                return
+                            }
+                            _ = state.deleteIfUnchanged(occurrence)
+                        }
+                        let removed = !snapshot.state.items.contains(where: { $0.id == occurrence.id })
+                        self.apply(snapshot)
+                        if !snapshot.warning {
+                            self.status = removed
+                                ? String(localized: "Copied and deleted item.", bundle: L10n.bundle)
+                                : String(localized: "Copied. Item or saved stacks changed before deletion; item was kept.", bundle: L10n.bundle)
+                        }
+                    } catch is CancellationError {
+                        self.status = String(localized: "Copied. Item was kept because deletion was interrupted.", bundle: L10n.bundle)
+                    } catch {
+                        if self.nonShutdownLifecycleGeneration == removalGen || Self.makesLibraryUnreadable(error) {
+                            self.fail(error)
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if contentOperationIsCurrent(operation) || Self.makesLibraryUnreadable(error) { fail(error) }
+            }
+        }
     }
     func quickInvokeVisibleItem(at index: Int) {
         if libraryScope == .snippets {
@@ -1934,7 +2576,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 revokePendingClipboardAndQueueOwnership()
                 return
             }
-            copySnippet(displayedPaletteSnippets[index])
+            copySnippet(displayedPaletteSnippets[index], surface: .palette)
             return
         }
         let id: UUID
@@ -1963,7 +2605,8 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
             id = items[index].id
         }
-        if effectiveDefaultAction == .paste { pasteItem(id) } else { copyItem(id) }
+        let item = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id })
+        if canDirectPasteItem(item) { pasteItem(id) } else { copyItem(id) }
     }
     func copyColorFormat(_ id: UUID, format: ColorFormat, dismissPalette: Bool = false) {
         cancelPendingClipboardAction()
@@ -2012,7 +2655,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
     }
-    private func useSelected(paste: Bool, plainText: Bool = false) {
+    private func useSelected(paste: Bool, plainText: Bool? = nil) {
         guard selectedItems.count == 1, let item = selectedItems.first else {
             revokePendingClipboardAndQueueOwnership()
             return
@@ -2021,26 +2664,40 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     private enum TransformAttempt: Sendable {
         case payload(ClipPayload)
+        case keepOriginal
         case noPlainText
         case transformFailed(TextTransformError)
         case outboundTooLarge
     }
-    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool, transform: TextTransform?, requireSelectionMatch: Bool, dismissPalette: Bool) {
+    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool?, transform: TextTransform?, requireSelectionMatch: Bool, dismissPalette: Bool) {
         cancelPendingClipboardAction()
         let token = claimClipboard()
         guard let item = state.items.first(where: { $0.id == itemID }) else { return }
-        let needsText = plainText || transform != nil
-        guard !needsText || canCopyPlainText(item) else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
+        // Distinguish explicit user Plain Text request from automatic Plain Text by Default.
+        let automaticPlainText = (plainText == nil) && (transform == nil) && effectivePlainTextByDefault && canCopyPlainText(item)
+        let explicitPlainText = (plainText == true)
+        let needsText = explicitPlainText || automaticPlainText || transform != nil
+        guard !explicitPlainText && transform == nil || canCopyPlainText(item) else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
         let itemKind = item.kind
         let selection = selectionRevision
         let expected = paletteTarget
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
                 guard var payload = try await repository?.payloadIfLive(itemID) else { return }
+                var convertedToPlainText = false
                 if needsText {
                     let original = payload
+                    let imageTypes: Set<String> = ["public.png", "public.tiff", "public.jpeg"]
                     let attempt: TransformAttempt = try await detachedContent {
-                        guard original.fileReferences.isEmpty else { return .noPlainText }
+                        // Automatic Plain Text by Default NEVER strips image or file representations
+                        // (including linked images that carry both public.url and public.png).
+                        if automaticPlainText {
+                            if !original.fileReferences.isEmpty || original.representations.contains(where: { imageTypes.contains($0.type) }) {
+                                return .keepOriginal
+                            }
+                        } else {
+                            guard original.fileReferences.isEmpty else { return .noPlainText }
+                        }
                         let baseText = original.plainText
                         let explicitURL = original.explicitURLString
                         let finalText: String
@@ -2059,8 +2716,12 @@ private enum ShortcutSettingsError: Error, Equatable {
                                 return .transformFailed(err)
                             }
                         } else {
-                            guard let baseText else { return .noPlainText }
-                            finalText = baseText
+                            // For URL clips, prefer the authoritative URL over companion link title text.
+                            let candidate: String? = (itemKind == .url) ? (explicitURL ?? baseText) : baseText
+                            guard let candidate else {
+                                return automaticPlainText ? .keepOriginal : .noPlainText
+                            }
+                            finalText = candidate
                         }
                         let result = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(finalText.utf8))])
                         guard let size = CapturePolicy().serializedSize(result), size <= PasteboardService.maxOutboundBytes else { return .outboundTooLarge }
@@ -2069,6 +2730,9 @@ private enum ShortcutSettingsError: Error, Equatable {
                     switch attempt {
                     case .payload(let converted):
                         payload = converted
+                        convertedToPlainText = true
+                    case .keepOriginal:
+                        convertedToPlainText = false
                     case .noPlainText:
                         if contentOperationIsCurrent(operation), (!requireSelectionMatch || selectionRevision == selection) {
                             status = String(localized: "This item has no supported plain-text representation.", bundle: L10n.bundle)
@@ -2097,22 +2761,55 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 let selectionValid = !requireSelectionMatch || (selectionRevision == selection && selectedIDs == [itemID])
                 guard contentOperationIsCurrent(operation), selectionValid, state.items.contains(where: { $0.id == itemID }), ownsClipboard(token) else { return }
-                guard pasteboardService.write(payload) else { status = String(localized: "Clipboard write failed.", bundle: L10n.bundle); return }
-                let writtenCount = pasteboardService.changeCount
-                markRecentlyCopied(itemID)
-                if dismissPalette { onDismissPalette?() }
-                if paste, pasteboardService.changeCount != writtenCount { status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle); return }
-                if paste, state.settings.directPasteEnabled, let expected {
-                    let result = await targetService.waitForModifiersThenDispatch(to: expected, isCurrent: { [self] in
-                        contentOperationIsCurrent(operation) && ownsClipboard(token) && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
-                    })
-                    guard contentOperationIsCurrent(operation), ownsClipboard(token) else { return }
-                    guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle); return }
-                    status = result == .dispatched ? String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle)
-                    onFeedback?(result == .dispatched ? .pasteSent : .copied)
+                if paste {
+                    guard let receipt = pasteboardService.writeReturningReceipt(payload) else {
+                        let fits = (CapturePolicy().serializedSize(payload) ?? Int.max) <= PasteboardService.maxOutboundBytes
+                        status = fits
+                            ? String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle)
+                            : String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                        return
+                    }
+                    markRecentlyCopied(itemID)
+                    if dismissPalette { onDismissPalette?() }
+                    guard pasteboardService.matchesWriteReceipt(receipt) else {
+                        status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle)
+                        return
+                    }
+                    if state.settings.directPasteEnabled, let expected {
+                        let isSingleLine = PastePolicy.isSingleLineTextPayload(payload)
+                        let result = await targetService.waitForModifiersThenDispatch(to: expected, isSingleLineText: isSingleLine, isCurrent: { [self] in
+                            contentOperationIsCurrent(operation) && ownsClipboard(token) && state.settings.directPasteEnabled && pasteboardService.matchesWriteReceipt(receipt)
+                        })
+                        guard contentOperationIsCurrent(operation), ownsClipboard(token) else { return }
+                        switch result {
+                        case .indeterminate:
+                            status = String(localized: "Paste timed out — check your destination before pasting again.", bundle: L10n.bundle)
+                            onFeedback?(.pasteTimedOut)
+                        case .dispatched:
+                            // Dispatch already fired: never report "Paste canceled" even if another app
+                            // changed the clipboard afterward, which could induce a duplicate paste.
+                            status = pasteboardService.matchesWriteReceipt(receipt)
+                                ? String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle)
+                                : String(localized: "Paste request sent; clipboard changed afterward — check your destination before pasting again.", bundle: L10n.bundle)
+                            onFeedback?(.pasteSent)
+                        case .manualFallback:
+                            guard pasteboardService.matchesWriteReceipt(receipt) else {
+                                status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle)
+                                return
+                            }
+                            status = String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle)
+                            onFeedback?(.copied)
+                        }
+                    } else {
+                        status = String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle)
+                        onFeedback?(.copied)
+                    }
                 } else {
-                    status = paste ? String(localized: "Copied. Press Command-V in your destination.", bundle: L10n.bundle) : needsText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle)
-                    onFeedback?(needsText ? .copiedPlain : .copied)
+                    guard pasteboardService.write(payload) else { status = String(localized: "Clipboard write failed.", bundle: L10n.bundle); return }
+                    markRecentlyCopied(itemID)
+                    if dismissPalette { onDismissPalette?() }
+                    status = convertedToPlainText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle)
+                    onFeedback?(convertedToPlainText ? .copiedPlain : .copied)
                 }
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
@@ -2276,7 +2973,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
         }
     }
-    func createSnippet(title: String, body: String, onResult: (@MainActor (Result<SavedSnippet, Error>) -> Void)? = nil) {
+    func createSnippet(title: String, body: String, folder: String? = nil, onResult: (@MainActor (Result<SavedSnippet, Error>) -> Void)? = nil) {
         guard !shuttingDown else { onResult?(.failure(CancellationError())); return }
         guard !editsLocked else {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
@@ -2284,10 +2981,12 @@ private enum ShortcutSettingsError: Error, Equatable {
             return
         }
         let normalized: (title: String, body: String)
+        let normalizedFolder: String?
         do {
             normalized = try ClipboardAnnotationPolicy.normalizeSnippet(title: title, body: body)
+            normalizedFolder = try ClipboardAnnotationPolicy.normalizeSnippetFolder(folder)
         } catch {
-            status = String(localized: "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).", bundle: L10n.bundle)
+            status = String(localized: "Snippets require a title (up to 120 bytes), body (up to 16 KiB), and optional folder (up to 64 bytes).", bundle: L10n.bundle)
             onResult?(.failure(error))
             return
         }
@@ -2308,7 +3007,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                         return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
                     }
                 }) { state in
-                    _ = try state.createSnippet(id: newID, title: normalized.title, body: normalized.body, now: now)
+                    _ = try state.createSnippet(id: newID, title: normalized.title, body: normalized.body, folder: normalizedFolder, now: now)
                 }
                 self.apply(snapshot)
                 if let created = self.state.effectiveSnippets.first(where: { $0.id == newID }) {
@@ -2347,6 +3046,8 @@ private enum ShortcutSettingsError: Error, Equatable {
         id: UUID,
         title: String,
         body: String,
+        folder: String? = nil,
+        updateFolder: Bool = false,
         expectedUpdatedAt: Date?,
         onResult: (@MainActor (Result<SavedSnippet, Error>) -> Void)? = nil
     ) {
@@ -2357,10 +3058,12 @@ private enum ShortcutSettingsError: Error, Equatable {
             return
         }
         let normalized: (title: String, body: String)
+        let normalizedFolder: String?
         do {
             normalized = try ClipboardAnnotationPolicy.normalizeSnippet(title: title, body: body)
+            normalizedFolder = updateFolder ? try ClipboardAnnotationPolicy.normalizeSnippetFolder(folder) : nil
         } catch {
-            status = String(localized: "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).", bundle: L10n.bundle)
+            status = String(localized: "Snippets require a title (up to 120 bytes), body (up to 16 KiB), and optional folder (up to 64 bytes).", bundle: L10n.bundle)
             onResult?(.failure(error))
             return
         }
@@ -2380,7 +3083,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                         return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
                     }
                 }) { state in
-                    _ = try state.updateSnippet(id, title: normalized.title, body: normalized.body, now: now, expectedUpdatedAt: expectedUpdatedAt)
+                    _ = try state.updateSnippet(id, title: normalized.title, body: normalized.body, folder: normalizedFolder, updateFolder: updateFolder, now: now, expectedUpdatedAt: expectedUpdatedAt)
                 }
                 self.apply(snapshot)
                 if let updated = self.state.effectiveSnippets.first(where: { $0.id == id }) {
@@ -2452,16 +3155,31 @@ private enum ShortcutSettingsError: Error, Equatable {
         case renderFailed(SnippetRenderError)
         case outboundTooLarge
     }
-    /// Copies an explicit-copy local snippet bound to the exact reviewed version shown in UI.
-    func copySnippet(_ snippet: SavedSnippet, now: Date = Date(), dismissPalette: Bool = true) {
-        copySnippet(snippet.id, expectedSnippet: snippet, now: now, dismissPalette: dismissPalette)
+    /// Model-owned single-consumer prompt submission verifying request ID and lifecycle generation.
+    @discardableResult func submitSnippetPrompt(requestID: UUID, values: [String: String]) -> Bool {
+        guard let request = pendingSnippetPrompt,
+              request.id == requestID,
+              request.editorGeneration == editorInvalidationGeneration,
+              !shuttingDown, !lifecycleSuspended, !editsLocked else { return false }
+        pendingSnippetPrompt = nil
+        copySnippet(request.snippet, promptValues: values, surface: request.surface, dismissPalette: request.dismissPalette)
+        return true
     }
-    /// Copies an explicit-copy local snippet to the system clipboard. Templates without
-    /// `{{clipboard}}` never read NSPasteboard; templates with `{{clipboard}}` capture the
-    /// clipboard generation at invocation, enforce capture's permission, all-item blocked-marker,
-    /// settled non-excluded provenance, native non-translated plain-text, reviewed snippet version,
-    /// cancellation generation, and pre-write race recheck gates.
-    func copySnippet(_ id: UUID, expectedSnippet: SavedSnippet? = nil, now: Date = Date(), dismissPalette: Bool = true) {
+    /// Cancels only the matching live prompt request so a superseded sheet can never clear a newer one.
+    func cancelSnippetPrompt(requestID: UUID) {
+        if pendingSnippetPrompt?.id == requestID {
+            pendingSnippetPrompt = nil
+        }
+    }
+    /// Copies an explicit-copy local snippet bound to the exact reviewed version shown in UI.
+    func copySnippet(_ snippet: SavedSnippet, promptValues: [String: String] = [:], surface: SnippetPromptRequest.Surface = .palette, now: Date = Date(), dismissPalette: Bool = true) {
+        copySnippet(snippet.id, expectedSnippet: snippet, promptValues: promptValues, surface: surface, now: now, dismissPalette: dismissPalette)
+    }
+    /// Copies an explicit-copy local snippet to the system clipboard. Templates with unfilled
+    /// `{{prompt:Name}}` placeholders open an interactive fill-in sheet first without reading
+    /// NSPasteboard. Templates without `{{clipboard}}` never read NSPasteboard; templates with
+    /// `{{clipboard}}` enforce capture's full permission, marker, provenance, and race gates.
+    func copySnippet(_ id: UUID, expectedSnippet: SavedSnippet? = nil, promptValues: [String: String] = [:], surface: SnippetPromptRequest.Surface = .palette, now: Date = Date(), dismissPalette: Bool = true) {
         cancelPendingClipboardAction()
         let token = claimClipboard()
         guard let currentSnippet = state.effectiveSnippets.first(where: { $0.id == id }) else {
@@ -2474,12 +3192,33 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
         let reviewedSnippet = expectedSnippet ?? currentSnippet
         guard let tokens = try? SnippetRenderer.tokenize(reviewedSnippet.body) else { return }
+        let promptNames = SnippetRenderer.promptNames(in: tokens)
+        if !promptNames.isEmpty && promptNames.contains(where: { promptValues[$0] == nil }) {
+            pendingSnippetPrompt = SnippetPromptRequest(
+                snippet: reviewedSnippet,
+                promptNames: promptNames,
+                surface: surface,
+                dismissPalette: dismissPalette,
+                editorGeneration: editorInvalidationGeneration
+            )
+            return
+        }
+        pendingSnippetPrompt = nil
+        let capturedPromptValues = promptValues
         let needsClipboard = tokens.contains(.clipboard)
         let invocationChangeCount: Int? = needsClipboard ? pasteboardService.changeCount : nil
         let cancelGen = clipboardCancellationGeneration
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
                 guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                if let repository {
+                    let matches = await repository.snippetMatchesInFIFO(reviewedSnippet)
+                    guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                    guard matches else {
+                        status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                        return
+                    }
+                }
                 guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
                     status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
                     return
@@ -2500,7 +3239,9 @@ private enum ShortcutSettingsError: Error, Equatable {
                         return
                     }
                     guard monitor.permitsSnippetClipboard(changeCount: expectedCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
-                        status = String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
+                        status = monitor.isIgnoredChangeCount(expectedCount)
+                            ? String(localized: "Current clipboard was skipped by Ignore Next Copy and cannot be inserted into {{clipboard}}.", bundle: L10n.bundle)
+                            : String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
                         return
                     }
                     let readResult = await monitor.readPlainTextForSnippet(
@@ -2544,7 +3285,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     do {
                         rendered = try SnippetRenderer.render(
                             tokens: tokens,
-                            context: SnippetRenderContext(now: now, clipboardPlainText: capturedClipboard)
+                            context: SnippetRenderContext(now: now, clipboardPlainText: capturedClipboard, promptValues: capturedPromptValues)
                         )
                     } catch let err as SnippetRenderError {
                         return .renderFailed(err)
@@ -2556,6 +3297,15 @@ private enum ShortcutSettingsError: Error, Equatable {
                     return .payload(payload)
                 }
                 guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                if let repository {
+                    guard await repository.snippetMatchesInFIFO(reviewedSnippet) else {
+                        if contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen {
+                            status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                        }
+                        return
+                    }
+                    guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                }
                 guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
                     status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
                     return
@@ -2573,7 +3323,9 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 if let expectedWriteCount = readChangeCount {
                     guard monitor.permitsSnippetClipboard(changeCount: expectedWriteCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
-                        status = String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
+                        status = monitor.isIgnoredChangeCount(expectedWriteCount)
+                            ? String(localized: "Current clipboard was skipped by Ignore Next Copy and cannot be inserted into {{clipboard}}.", bundle: L10n.bundle)
+                            : String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
                         return
                     }
                     switch pasteboardService.writeIfUnchanged(payload, expectedChangeCount: expectedWriteCount, permissionOverride: monitor.currentPermissionStatus()) {
@@ -2966,26 +3718,39 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard !expireQueue(), !queueDispatchPending, let entry = queue?.current else { return }
         let token = claimClipboard()
         let mode = queue!.mode, position = queue!.position, dispatchGen = queueDispatchGeneration
+        if mode == .paste { syncCapturePolicy() }
         let target = mode == .paste ? targetService.captureTarget() : nil
         runContentOperation(kind: .queueDispatch) { [self] operation in
             guard !expireQueue(), !queueDispatchPending, queueDispatchGeneration == dispatchGen, queue?.current?.id == entry.id, queue?.position == position, ownsClipboard(token) else { return }
             queueDispatchPending = true
             defer { if queueDispatchGeneration == dispatchGen { queueDispatchPending = false } }
-            guard pasteboardService.write(entry.payload) else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle); return }
-            let writtenCount = pasteboardService.changeCount
             if mode == .paste {
+                guard let receipt = pasteboardService.writeReturningReceipt(entry.payload) else {
+                    queue?.recordDispatch(success: false, now: Date())
+                    status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle)
+                    return
+                }
                 guard state.settings.directPasteEnabled, let target else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle); return }
-                let result = await targetService.waitForModifiersThenDispatch(to: target, isCurrent: { [self] in
-                    !expireQueue() && contentOperationIsCurrent(operation) && ownsClipboard(token) && queueDispatchGeneration == dispatchGen && queue?.position == position && queue?.current?.id == entry.id && queue?.mode == mode && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
+                let isSingleLine = PastePolicy.isSingleLineTextPayload(entry.payload)
+                let result = await targetService.waitForModifiersThenDispatch(to: target, isSingleLineText: isSingleLine, isCurrent: { [self] in
+                    !expireQueue() && contentOperationIsCurrent(operation) && ownsClipboard(token) && queueDispatchGeneration == dispatchGen && queue?.position == position && queue?.current?.id == entry.id && queue?.mode == mode && state.settings.directPasteEnabled && pasteboardService.matchesWriteReceipt(receipt)
                 })
                 guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.position == position, queue?.current?.id == entry.id else { return }
                 guard result == .dispatched else {
                     queue?.recordDispatch(success: false, now: Date())
-                    status = pasteboardService.changeCount == writtenCount ? String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle) : String(localized: "Clipboard changed. Queue did not advance; use Next to copy this item again.", bundle: L10n.bundle)
+                    if result == .indeterminate {
+                        status = String(localized: "Paste timed out — check your destination before retrying. Queue did not advance.", bundle: L10n.bundle)
+                        onFeedback?(.pasteTimedOut)
+                    } else {
+                        status = pasteboardService.matchesWriteReceipt(receipt) ? String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle) : String(localized: "Clipboard changed. Queue did not advance; use Next to copy this item again.", bundle: L10n.bundle)
+                    }
                     return
                 }
                 status = String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle)
-            } else { status = String(localized: "Copied queue item. Press Command-V in your destination.", bundle: L10n.bundle) }
+            } else {
+                guard pasteboardService.write(entry.payload) else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle); return }
+                status = String(localized: "Copied queue item. Press Command-V in your destination.", bundle: L10n.bundle)
+            }
             queue?.recordDispatch(success: true, now: Date())
             if let queue { onFeedback?(queue.isComplete ? .queueFinished(queue.entries.count) : (mode == .paste ? .queuePasteSent(queue.position, queue.entries.count) : .queueStep(queue.position, queue.entries.count))) }
         }
@@ -3119,8 +3884,13 @@ private enum ShortcutSettingsError: Error, Equatable {
         let expectedComboGen = combinationGeneration
         let clipboardToken = claimClipboard()
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
-        guard pasteboardService.write(payload) else { status = String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle); return }
-        let writtenCount = pasteboardService.changeCount
+        guard let receipt = pasteboardService.writeReturningReceipt(payload) else {
+            let fits = (CapturePolicy().serializedSize(payload) ?? Int.max) <= PasteboardService.maxOutboundBytes
+            status = fits
+                ? String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle)
+                : String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
+            return
+        }
         let target = paletteTarget; onDismissPalette?()
         runContentOperation(kind: .clipboard) { [self] operation in await Task.yield()
             let comboStillValid: () -> Bool = {
@@ -3128,15 +3898,28 @@ private enum ShortcutSettingsError: Error, Equatable {
                 self.combinationSourceIsValid(for: token)
             }
             guard contentOperationIsCurrent(operation), ownsClipboard(clipboardToken), comboStillValid() else { return }
-            guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
+            guard pasteboardService.matchesWriteReceipt(receipt) else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
             if state.settings.directPasteEnabled, let target {
-                let result = await targetService.waitForModifiersThenDispatch(to: target, isCurrent: { [self] in
-                    contentOperationIsCurrent(operation) && ownsClipboard(clipboardToken) && comboStillValid() && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
+                let isSingleLine = PastePolicy.isSingleLineTextPayload(payload)
+                let result = await targetService.waitForModifiersThenDispatch(to: target, isSingleLineText: isSingleLine, isCurrent: { [self] in
+                    contentOperationIsCurrent(operation) && ownsClipboard(clipboardToken) && comboStillValid() && state.settings.directPasteEnabled && pasteboardService.matchesWriteReceipt(receipt)
                 })
                 guard contentOperationIsCurrent(operation), ownsClipboard(clipboardToken), comboStillValid() else { return }
-                guard pasteboardService.changeCount == writtenCount else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
-                status = result == .dispatched ? String(localized: "Exact preview paste request sent. Consumption is unconfirmed.", bundle: L10n.bundle) : String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle)
-                onFeedback?(result == .dispatched ? .pasteSent : .copied)
+                switch result {
+                case .indeterminate:
+                    status = String(localized: "Exact preview paste timed out — check your destination before pasting again.", bundle: L10n.bundle)
+                    onFeedback?(.pasteTimedOut)
+                case .dispatched:
+                    // Dispatch already fired: preserve the dispatched status rather than reporting canceled.
+                    status = pasteboardService.matchesWriteReceipt(receipt)
+                        ? String(localized: "Exact preview paste request sent. Consumption is unconfirmed.", bundle: L10n.bundle)
+                        : String(localized: "Exact preview paste request sent; clipboard changed afterward — check your destination before pasting again.", bundle: L10n.bundle)
+                    onFeedback?(.pasteSent)
+                case .manualFallback:
+                    guard pasteboardService.matchesWriteReceipt(receipt) else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
+                    status = String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle)
+                    onFeedback?(.copied)
+                }
             } else { status = String(localized: "Exact preview copied. Press Command-V in your destination.", bundle: L10n.bundle); onFeedback?(.copied) }
         }
     }
@@ -3273,7 +4056,9 @@ private enum ShortcutSettingsError: Error, Equatable {
     func clearSystemClipboardIfUnchanged() {
         guard let count = clearClipboardCount else { return }; clearClipboardCount = nil
         _ = claimClipboard()
-        status = pasteboardService.clear(expectedChangeCount: count) ? String(localized: "System clipboard cleared.", bundle: L10n.bundle) : String(localized: "Clipboard changed; the newer copy was preserved.", bundle: L10n.bundle)
+        let clearedCount = pasteboardService.clearReturningChangeCount(expectedChangeCount: count)
+        if let clearedCount { monitor.recordOwnClipboardClear(changeCount: clearedCount) }
+        status = clearedCount != nil ? String(localized: "System clipboard cleared.", bundle: L10n.bundle) : String(localized: "Clipboard changed; the newer copy was preserved.", bundle: L10n.bundle)
     }
     /// Manual "Check for Updates…". Sparkle shows the result and asks before downloading anything.
     func checkForUpdates() {
@@ -3368,6 +4153,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             explicitPause = true
             if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
             status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+            scheduleLegacyURLMetadataBackfillIfNeeded()
         } catch let transition as RepositoryTransitionError {
             libraryReady = true
             apply(transition.snapshot)
@@ -3394,10 +4180,14 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func handleLifecycleSuspension(screenLocked locked: Bool = false) {
         if locked { screenLocked = true }
+        let inFlightHydration = synthesizedTextHydrationTask
         lifecycleSuspended = true; suspensionGeneration += 1; captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.suspend()
         status = String(localized: "Capture paused while locked or asleep.", bundle: L10n.bundle)
         let repo = repository
-        Task { await repo?.clearCachedKey() }
+        Task {
+            await inFlightHydration?.value
+            await repo?.clearCachedKey()
+        }
     }
     func handleScreenUnlocked() { screenLocked = false; resumeAfterWake() }
     /// Wake and session activation never end a suspension while the screen is known to be locked,
@@ -3416,6 +4206,8 @@ private enum ShortcutSettingsError: Error, Equatable {
                 lifecycleSuspended = false
                 apply(snapshot)
                 if generation == captureControlGeneration { resumeIfPermitted() }
+                scheduleLegacyURLMetadataBackfillIfNeeded()
+                hydrateSynthesizedTextDragMetadataIfNeeded()
             } catch {
                 if wakeSuspension == suspensionGeneration { lifecycleSuspended = false }
                 fail(error)
@@ -3451,7 +4243,9 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     func shutdown() async {
+        let inFlightHydration = synthesizedTextHydrationTask
         captureControlGeneration += 1; shuttingDown = true; invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
+        await inFlightHydration?.value
         // Allow any already-confirmed non-RAM-promoting settings write (such as switching to
         // RAM-only retention to clear recent history) and confirmed removals (snippet deletes,
         // annotation clears, confirmed deletes) to complete before shutdown maintenance.

@@ -17,6 +17,14 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
     /// Reports copies the user would expect to see but Winnel could not keep. Private markers stay silent.
     public var onCaptureSkipped: (CaptureSkipReason) -> Void
     public var onStateChange: (CaptureState) -> Void
+    public var onIgnoreNextCopyChanged: ((Bool) -> Void)?
+    public var onIgnoreNextCopyConsumed: (() -> Void)?
+    public var onIgnoreNextCopyExpired: (() -> Void)?
+    /// Internal test hook invoked between sampling `changeCount` and inspecting pasteboard metadata
+    /// while Ignore Next Copy is armed, enabling deterministic race testing.
+    public var beforeIgnoreNextCopyMetadataInspection: (() -> Void)?
+    public private(set) var ignoreNextCopyActive = false
+    public private(set) var ignoreNextCopyExpiresAt: Date?
     private let reader: PasteboardSnapshotReader
     private var generation = 0
     private var readInFlight = false
@@ -25,6 +33,10 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
     private let frontmostApplicationProvider: () -> (bundleIdentifier: String?, name: String?)
     private let service: PasteboardService
     private var timer: Timer?
+    private var ignoreNextCopyTimer: Timer?
+    private var ignoreNextCopyBaselineChangeCount: Int?
+    private var ignoredChangeCount: Int?
+    private var selfClearedChangeCount: Int?
     private var lastCount: Int
     private var previousForeground: String?
     private var idleTicks = 0
@@ -79,6 +91,13 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
     public func enable() { resume() }
     public func resume() {
         generation += 1; readTask?.cancel()
+        _ = reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true)
+        clearArmedIgnoreNextCopyState(expired: false)
+        // Retain an already-consumed `ignoredChangeCount` while the pasteboard still holds that
+        // exact generation so `{{clipboard}}` cannot read it after pause/resume.
+        if let ignored = ignoredChangeCount, service.changeCount != ignored {
+            ignoredChangeCount = nil
+        }
         lastCount = service.changeCount
         pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
         observedBundleIDsSinceLastPoll.removeAll()
@@ -87,9 +106,194 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
         guard preflightPermission() else { return }
         idleTicks = 0; setState(.active); schedule()
     }
-    public func pause() { generation += 1; readTask?.cancel(); pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false; observedBundleIDsSinceLastPoll.removeAll(); lastSettledProvenance = nil; timer?.invalidate(); timer = nil; setState(.paused) }
-    public func suspend() { generation += 1; readTask?.cancel(); pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false; observedBundleIDsSinceLastPoll.removeAll(); lastSettledProvenance = nil; timer?.invalidate(); timer = nil; setState(.suspended) }
-    public func stop() { generation += 1; readTask?.cancel(); pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false; observedBundleIDsSinceLastPoll.removeAll(); lastSettledProvenance = nil; timer?.invalidate(); timer = nil; setState(.disabled) }
+    public func pause() {
+        generation += 1; readTask?.cancel()
+        _ = reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true)
+        clearArmedIgnoreNextCopyState(expired: false)
+        pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false; observedBundleIDsSinceLastPoll.removeAll(); lastSettledProvenance = nil; timer?.invalidate(); timer = nil; setState(.paused)
+    }
+    public func suspend() {
+        generation += 1; readTask?.cancel()
+        _ = reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true)
+        clearArmedIgnoreNextCopyState(expired: false)
+        pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false; observedBundleIDsSinceLastPoll.removeAll(); lastSettledProvenance = nil; timer?.invalidate(); timer = nil; setState(.suspended)
+    }
+    public func stop() {
+        generation += 1; readTask?.cancel()
+        _ = reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true)
+        clearArmedIgnoreNextCopyState(expired: false)
+        pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false; observedBundleIDsSinceLastPoll.removeAll(); lastSettledProvenance = nil; timer?.invalidate(); timer = nil; setState(.disabled)
+    }
+    /// Records a clipboard clear initiated by Winnel itself (using the exact changeCount returned
+    /// by `prepareForNewContents`) so it never consumes an armed Ignore Next Copy and never masks
+    /// a racing external copy.
+    public func recordOwnClipboardClear(changeCount: Int) {
+        selfClearedChangeCount = changeCount
+        if ignoreNextCopyActive {
+            ignoreNextCopyBaselineChangeCount = changeCount
+        }
+    }
+    /// Arms a one-shot skip against the current pasteboard change counter. Consumes the next
+    /// qualifying external clipboard change BEFORE requesting any payload bytes, auto-expires
+    /// after `expiresAfter` seconds, preserves any unpolled qualifying copy across pause/suspend/
+    /// stop/expiry/re-arm, and blocks `{{clipboard}}` snippet substitution on the ignored generation.
+    @discardableResult public func armIgnoreNextCopy(expiresAfter seconds: TimeInterval = 60, now: Date = Date()) -> Bool {
+        guard state == .active, seconds > 0 else { return false }
+        // Preserve any qualifying (or unresolved empty) external copy from a prior armed window before re-arming.
+        if ignoreNextCopyActive {
+            _ = reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true)
+        }
+        ignoreNextCopyTimer?.invalidate()
+        ignoreNextCopyBaselineChangeCount = service.changeCount
+        ignoreNextCopyExpiresAt = now.addingTimeInterval(seconds)
+        let wasActive = ignoreNextCopyActive
+        ignoreNextCopyActive = true
+        let expiryTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleIgnoreNextCopyExpiry() }
+        }
+        expiryTimer.tolerance = min(1.0, seconds * 0.1)
+        ignoreNextCopyTimer = expiryTimer
+        if !wasActive { onIgnoreNextCopyChanged?(true) }
+        return true
+    }
+    private func handleIgnoreNextCopyExpiry() {
+        // Consume any qualifying or unresolved-empty copy made inside the armed window before expiring.
+        if reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true, expiredOnEmptyFinalize: true) {
+            return
+        }
+        clearArmedIgnoreNextCopyState(expired: true)
+    }
+    /// Disarms Ignore Next Copy. Reconciles any unpolled qualifying (or unresolved empty) copy
+    /// that already arrived while armed before clearing state so an explicit Cancel cannot expose
+    /// a protected copy. Returns `true` if a pending copy was consumed rather than simply canceled.
+    @discardableResult public func disarmIgnoreNextCopy(expired: Bool = false) -> Bool {
+        if ignoreNextCopyActive, reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true) {
+            return true
+        }
+        clearArmedIgnoreNextCopyState(expired: expired)
+        return false
+    }
+    private func clearArmedIgnoreNextCopyState(expired: Bool) {
+        ignoreNextCopyTimer?.invalidate()
+        ignoreNextCopyTimer = nil
+        ignoreNextCopyBaselineChangeCount = nil
+        ignoreNextCopyExpiresAt = nil
+        if ignoreNextCopyActive {
+            ignoreNextCopyActive = false
+            onIgnoreNextCopyChanged?(false)
+            if expired { onIgnoreNextCopyExpired?() }
+        }
+    }
+    private enum IgnoreQualification {
+        case qualifying
+        case nonQualifying
+        case pendingEmpty
+        case unstable
+    }
+    /// Metadata-only check (never requests provider bytes) with generation-stability rechecks
+    /// before and after EVERY metadata inspection step (`pasteboardItems`, `$0.types`, and
+    /// `hasBlockedMarker`) so a racing external copy or unreadable metadata can never advance
+    /// the baseline prematurely or be associated with an older generation.
+    private func evaluateIgnoreNextCopyQualification(for expectedCount: Int) -> IgnoreQualification {
+        if selfClearedChangeCount == expectedCount { return .nonQualifying }
+        beforeIgnoreNextCopyMetadataInspection?()
+        guard service.changeCount == expectedCount else { return .unstable }
+        guard let items = service.pasteboard.pasteboardItems else {
+            // Unreadable nil item list is unresolved metadata, never confirmed non-qualifying.
+            return .unstable
+        }
+        guard service.changeCount == expectedCount else { return .unstable }
+        if items.isEmpty {
+            // An external clear (e.g. password-manager auto-clear OR `clearContents()` right before
+            // same-generation `writeObjects()`) stays `.pendingEmpty` during live polling so it
+            // neither burns the one-shot arm nor allows `{{clipboard}}` until settled, and fails
+            // closed if the user cancels/pauses/expires while still unresolved.
+            return service.changeCount == expectedCount ? .pendingEmpty : .unstable
+        }
+        let hasAnyTypes = items.contains { !$0.types.isEmpty }
+        guard service.changeCount == expectedCount else { return .unstable }
+        guard hasAnyTypes else {
+            return .unstable
+        }
+        let blocked = CapturePolicy.hasBlockedMarker(on: service.pasteboard, items: items)
+        guard service.changeCount == expectedCount else { return .unstable }
+        return blocked ? .nonQualifying : .qualifying
+    }
+    /// Reconciles any unpolled pasteboard generation that arrived while Ignore Next Copy is armed.
+    /// Returns `true` if a qualifying (or persistently racing/unresolved) external change was
+    /// consumed and recorded in `ignoredChangeCount`.
+    @discardableResult private func reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: Bool, finalizePendingEmpty: Bool, expiredOnEmptyFinalize: Bool = false) -> Bool {
+        guard ignoreNextCopyActive, let baseline = ignoreNextCopyBaselineChangeCount else { return false }
+        var attempts = 0
+        while attempts < 3 {
+            attempts += 1
+            let count = service.changeCount
+            guard count != baseline else { return false }
+            switch evaluateIgnoreNextCopyQualification(for: count) {
+            case .nonQualifying:
+                // Recheck stability immediately before advancing baseline so a racing copy never
+                // inherits a non-qualifying verdict.
+                guard service.changeCount == count else { continue }
+                lastCount = count
+                ignoreNextCopyBaselineChangeCount = count
+                lastSettledProvenance = nil
+                pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil
+                pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
+                return false
+            case .pendingEmpty:
+                guard service.changeCount == count else { continue }
+                if finalizePendingEmpty {
+                    // Lifecycle transition, Cancel, or expiry with an unresolved external clear:
+                    // fail closed so a late same-generation write can never leak to {{clipboard}}.
+                    lastCount = count
+                    ignoredChangeCount = count
+                    lastSettledProvenance = nil
+                    pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil
+                    pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
+                    clearArmedIgnoreNextCopyState(expired: expiredOnEmptyFinalize)
+                    return true
+                }
+                // Keep Ignore Next Copy armed and keep `baseline` unchanged: `isIgnoredChangeCount`
+                // continues blocking `{{clipboard}}` for `count`, ordinary capture skips `count`,
+                // and a late write at `count` (or a real copy at `count + 1`) will consume normally.
+                lastCount = count
+                lastSettledProvenance = nil
+                pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil
+                pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
+                return false
+            case .qualifying:
+                // Consume the qualifying external change BEFORE requesting any payload bytes.
+                lastCount = count
+                ignoredChangeCount = count
+                lastSettledProvenance = nil
+                pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil
+                pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
+                clearArmedIgnoreNextCopyState(expired: false)
+                if consumeOnQualifying { onIgnoreNextCopyConsumed?() }
+                return true
+            case .unstable:
+                continue
+            }
+        }
+        // Fail closed if metadata stayed unreadable or raced across all retries: ignore the latest generation.
+        let latest = service.changeCount
+        lastCount = latest
+        ignoredChangeCount = latest
+        lastSettledProvenance = nil
+        pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil
+        pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
+        clearArmedIgnoreNextCopyState(expired: false)
+        if consumeOnQualifying { onIgnoreNextCopyConsumed?() }
+        return true
+    }
+    /// Returns true when `changeCount` was skipped by Ignore Next Copy (or arrived unpolled while armed).
+    public func isIgnoredChangeCount(_ changeCount: Int) -> Bool {
+        if ignoredChangeCount == changeCount { return true }
+        if ignoreNextCopyActive, let baseline = ignoreNextCopyBaselineChangeCount, changeCount != baseline {
+            return true
+        }
+        return false
+    }
     /// Immediately polls when active (for example right before opening the palette) so a copy made
     /// milliseconds earlier is never missed.
     public func pollNow() {
@@ -103,6 +307,7 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
     /// under `currentExclusions`. When exclusions are configured, requires settled, known,
     /// consistent non-excluded capture provenance for this exact pasteboard generation.
     public func permitsSnippetClipboard(changeCount: Int, currentExclusions: Set<String>) -> Bool {
+        if isIgnoredChangeCount(changeCount) { return false }
         if currentExclusions.isEmpty { return true }
         guard state == .active,
               let provenance = lastSettledProvenance,
@@ -168,7 +373,7 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
             do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
         }
     }
-    public func poll() {
+    public func poll(now: Date = Date()) {
         guard state == .active, preflightPermission() else { return }
         let app = frontmostApplicationProvider()
         let foreground = app.bundleIdentifier
@@ -177,8 +382,27 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
         observedBundleIDsSinceLastPoll.removeAll()
         if oldForeground != foreground || !intervening.isEmpty { generation += 1 }
         previousForeground = foreground
+        // Check any unpolled change against an armed Ignore Next Copy BEFORE checking expiry so a
+        // copy made just before the 60s window elapsed can never leak into ordinary capture.
+        if ignoreNextCopyActive {
+            let expiringNow = ignoreNextCopyExpiresAt.map { now >= $0 } ?? false
+            if reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: expiringNow, expiredOnEmptyFinalize: expiringNow) {
+                idleTicks = 0
+                schedule()
+                return
+            }
+            if expiringNow {
+                clearArmedIgnoreNextCopyState(expired: true)
+            } else if let baseline = ignoreNextCopyBaselineChangeCount, service.changeCount != baseline {
+                // Pending unresolved empty generation: stay armed and skip ordinary capture until settled.
+                schedule()
+                return
+            }
+        }
         let count = service.changeCount
         if count != lastCount {
+            if ignoredChangeCount != count { ignoredChangeCount = nil }
+            if selfClearedChangeCount != count { selfClearedChangeCount = nil }
             lastCount = count; idleTicks = 0
             lastSettledProvenance = nil
             pendingSource = SourceApplication(bundleIdentifier: foreground, name: app.name, confidence: foreground == nil ? .unknown : .inferred)

@@ -26,6 +26,7 @@ struct LibraryView: View {
     @State private var deleteSnippetTarget: SavedSnippet?
     @State private var deleteStackTarget: StackSheetTarget?
     @State private var deleteTargetItem: ClipboardItem?
+    @State private var copyAndDeleteApproval: SavedDeletionApproval?
     @State private var unpinTargetItem: ClipboardItem?
     @State private var confirmRemoveMember = false
     @State private var combineTarget: CombineSheetTarget?
@@ -110,7 +111,10 @@ struct LibraryView: View {
         return items.count
     }
     private var displayedSnippets: [SavedSnippet] {
-        model.state.searchSnippets(model.librarySearchQuery)
+        model.state.searchSnippets(model.librarySearchQuery, folder: model.librarySnippetFolderFilter)
+    }
+    private var textScale: CGFloat {
+        model.state.settings.effectiveInterfaceTextSize.scale
     }
     private var selectedSnippet: SavedSnippet? {
         guard let id = model.librarySelectedSnippetID else { return nil }
@@ -156,6 +160,16 @@ struct LibraryView: View {
             } else {
                 VStack(spacing: 0) {
                     topCollectionBar
+                    if scope == .snippets {
+                        SnippetFolderPillBar(folders: model.availableSnippetFolders, selectedFolder: $model.librarySnippetFolderFilter)
+                    } else {
+                        ActiveFilterChipsBar(
+                            kindFilter: $kindFilter,
+                            sourceAppFilter: $appFilter,
+                            tagFilter: $tagFilter,
+                            availableSourceApps: model.availableSourceApps
+                        )
+                    }
                     Divider().opacity(0.6)
                     HStack(spacing: 0) {
                         detailContent
@@ -233,6 +247,7 @@ struct LibraryView: View {
             unpinTargetItem: $unpinTargetItem,
             confirmRemoveMember: $confirmRemoveMember,
             deleteTargetItem: $deleteTargetItem,
+            copyAndDeleteApproval: $copyAndDeleteApproval,
             removeSelectedMember: removeSelectedMember
         )
     }
@@ -324,79 +339,17 @@ struct LibraryView: View {
             .background(WinnelStyle.inactivePill(for: scheme), in: Capsule())
 
             if scope != .snippets {
-                typeFilterMenu
-                appFilterMenu
-                tagFilterMenu
+                FilterMenusBar(
+                    kindFilter: $kindFilter,
+                    sourceAppFilter: $appFilter,
+                    tagFilter: $tagFilter,
+                    availableSourceApps: model.availableSourceApps,
+                    availableTags: model.availableTags
+                )
             }
         }
         .padding(.horizontal, 18)
         .frame(height: 46)
-    }
-
-    private var typeFilterMenu: some View {
-        Menu {
-            Button { kindFilter = nil } label: { HStack { Text(String(localized: "All types", bundle: L10n.bundle)); if kindFilter == nil { Image(systemName: "checkmark") } } }
-            Divider()
-            ForEach(ClipKind.allCases, id: \.self) { kind in
-                Button { kindFilter = kindFilter == kind ? nil : kind } label: { Label(kind.label, systemImage: kindFilter == kind ? "checkmark" : kind.symbol) }
-            }
-        } label: {
-            Image(systemName: kindFilter?.symbol ?? "line.3.horizontal.decrease")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(kindFilter != nil ? WinnelStyle.accent : .secondary)
-                .frame(width: 28, height: 28)
-                .background(kindFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(kindFilter != nil ? WinnelStyle.accent : .secondary)
-        .help(String(localized: "Filter by content type", bundle: L10n.bundle))
-        .accessibilityLabel(String(localized: "Filter by content type", bundle: L10n.bundle))
-    }
-
-    private var appFilterMenu: some View {
-        let apps = model.availableSourceApps
-        return Menu {
-            Button { appFilter = nil } label: { HStack { Text(String(localized: "All apps", bundle: L10n.bundle)); if appFilter == nil { Image(systemName: "checkmark") } } }
-            if !apps.isEmpty {
-                Divider()
-                ForEach(apps, id: \.id) { app in
-                    Button { appFilter = appFilter == app.id ? nil : app.id } label: { HStack { Text(app.name); if appFilter == app.id { Image(systemName: "checkmark") } } }
-                }
-            }
-        } label: {
-            Image(systemName: "app.badge")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(appFilter != nil ? WinnelStyle.accent : .secondary)
-                .frame(width: 28, height: 28)
-                .background(appFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(appFilter != nil ? WinnelStyle.accent : .secondary)
-        .help(String(localized: "Filter by source app", bundle: L10n.bundle))
-        .accessibilityLabel(String(localized: "Filter by source app", bundle: L10n.bundle))
-    }
-
-    private var tagFilterMenu: some View {
-        let tags = model.availableTags
-        return Menu {
-            Button { tagFilter = nil } label: { HStack { Text(String(localized: "All tags", bundle: L10n.bundle)); if tagFilter == nil { Image(systemName: "checkmark") } } }
-            if !tags.isEmpty {
-                Divider()
-                ForEach(tags, id: \.self) { tag in
-                    Button { tagFilter = tagFilter == tag ? nil : tag } label: { HStack { Text(verbatim: "#\(tag)"); if tagFilter == tag { Image(systemName: "checkmark") } } }
-                }
-            }
-        } label: {
-            Image(systemName: "tag")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(tagFilter != nil ? WinnelStyle.accent : .secondary)
-                .frame(width: 28, height: 28)
-                .background(tagFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(tagFilter != nil ? WinnelStyle.accent : .secondary)
-        .help(tagFilter.map { String(localized: "Tag filter: #\($0)", bundle: L10n.bundle) } ?? String(localized: "Filter by tag", bundle: L10n.bundle))
-        .accessibilityLabel(String(localized: "Filter by tag", bundle: L10n.bundle))
     }
 
     // MARK: Main Content Area
@@ -452,13 +405,14 @@ struct LibraryView: View {
                                     query: model.librarySearchQuery,
                                     isSelected: model.librarySelectedSnippetID == snippet.id,
                                     isRecentlyCopied: model.lastCopiedSnippetID == snippet.id,
+                                    textScale: textScale,
                                     height: 148,
                                     onSelect: {
                                         model.librarySelectedSnippetID = snippet.id
                                         inspectorVisible = true
                                         gridFocused = true
                                     },
-                                    onCopy: { model.copySnippet(snippet, dismissPalette: false) },
+                                    onCopy: { model.copySnippet(snippet, surface: .library, dismissPalette: false) },
                                     onEdit: { snippetEditorTarget = .edit(snippet.id) },
                                     onDelete: { deleteSnippetTarget = snippet }
                                 )
@@ -470,6 +424,12 @@ struct LibraryView: View {
                     .focusable()
                     .focused($gridFocused)
                     .focusEffectDisabled()
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(gridFocused ? WinnelStyle.accent.opacity(0.6) : Color.clear, lineWidth: 2)
+                            .padding(4)
+                            .allowsHitTesting(false)
+                    )
                     .onKeyPress(.leftArrow) {
                         guard !model.editsLocked else { return .ignored }
                         moveLibrarySnippetSelection(by: -1); return .handled
@@ -496,7 +456,7 @@ struct LibraryView: View {
                         guard !model.editsLocked else { return .ignored }
                         if let current = model.librarySelectedSnippetID,
                            let snippet = snippets.first(where: { $0.id == current }) {
-                            model.copySnippet(snippet, dismissPalette: false)
+                            model.copySnippet(snippet, surface: .library, dismissPalette: false)
                         } else if let first = snippets.first {
                             model.librarySelectedSnippetID = first.id; inspectorVisible = true
                         } else { return .ignored }
@@ -642,6 +602,8 @@ struct LibraryView: View {
                                 hasAssociatedLink: hasLink,
                                 allowsMultiSelection: false,
                                 canLoadThumbnail: canLoadThumbnails,
+                                textScale: textScale,
+                                plainTextByDefault: model.effectivePlainTextByDefault,
                                 thumbnail: model.cardThumbnails[item.id],
                                 height: 148,
                                 onRequestThumbnail: { model.requestCardThumbnail(item.id) },
@@ -653,6 +615,9 @@ struct LibraryView: View {
                                 onActivate: {
                                     model.copyItem(item.id, dismissPalette: false)
                                 },
+                                onCopy: {
+                                    model.copyItem(item.id, dismissPalette: false)
+                                },
                                 onPreview: {
                                     memberID = item.id
                                     inspectorVisible = true
@@ -661,13 +626,15 @@ struct LibraryView: View {
                                 onTogglePin: { requestTogglePin(item) },
                                 onDelete: { deleteTargetItem = item },
                                 onCopyPlainText: { model.copyItem(item.id, asPlainText: true, dismissPalette: false) },
+                                onCopyOriginalFormat: { model.copyItem(item.id, asPlainText: false, dismissPalette: false) },
                                 onCopyTransform: { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) },
                                 onCopyAndPin: { model.copyAndPinItem(item.id, dismissPalette: false) },
+                                onCopyAndDelete: { requestLibraryCopyAndDelete(item) },
                                 onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
                                 stacks: model.state.stacks,
                                 onAddToStack: { targetStackID in model.addItems([item.id], toStack: targetStackID) }
                             )
-                            .draggable(WinnelItemDragID(itemID: item.id))
+                            .draggable(model.dragPayload(for: item))
                             .id(item.id)
 
                             if let activeStack {
@@ -689,6 +656,12 @@ struct LibraryView: View {
                 .focusable()
                 .focused($gridFocused)
                 .focusEffectDisabled()
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(gridFocused ? WinnelStyle.accent.opacity(0.6) : Color.clear, lineWidth: 2)
+                        .padding(4)
+                        .allowsHitTesting(false)
+                )
                 .onKeyPress(.leftArrow) {
                     guard !model.editsLocked else { return .ignored }
                     moveLibrarySelection(by: -1); return .handled
@@ -766,7 +739,10 @@ struct LibraryView: View {
                     if let stackIndex {
                         Text(String(localized: "\(stackIndex + 1)", bundle: L10n.bundle)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 22)
                     }
-                    ItemRow(item: item, query: model.librarySearchQuery, isSelected: memberID == item.id, thumbnail: model.cardThumbnails[item.id])
+                    ItemRow(item: item, query: model.librarySearchQuery, isSelected: memberID == item.id, textScale: textScale, thumbnail: model.cardThumbnails[item.id])
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { model.copyItem(item.id, dismissPalette: false) }
+                        .draggable(model.dragPayload(for: item))
                         .onAppear { if item.kind == .image { model.requestCardThumbnail(item.id) } }
                     if hasLink { Image(systemName: "link").font(.caption).foregroundStyle(.secondary) }
                     if let stackID = activeStack?.id, let stackIndex, let total = activeStack?.memberships.count {
@@ -777,10 +753,16 @@ struct LibraryView: View {
                 .padding(.vertical, 2)
                 .listRowSeparator(.hidden)
                 .contextMenu {
-                    Button(String(localized: "Copy", bundle: L10n.bundle)) { model.copyItem(item.id, dismissPalette: false) }
+                    Button(model.willAutomaticallyCopyAsPlainText(item) ? String(localized: "Copy as Plain Text", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle)) { model.copyItem(item.id, dismissPalette: false) }
+                    if model.willAutomaticallyCopyAsPlainText(item) {
+                        Button(String(localized: "Copy Original Format", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: false, dismissPalette: false) }
+                    }
                     Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { model.copyAndPinItem(item.id, dismissPalette: false) }
+                    Button(String(localized: "Copy & Delete", bundle: L10n.bundle)) { requestLibraryCopyAndDelete(item) }
                     if model.canCopyPlainText(item) {
-                        Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
+                        if !model.willAutomaticallyCopyAsPlainText(item) {
+                            Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
+                        }
                         Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
                             GroupedTransformMenuItems { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) }
                         }
@@ -788,12 +770,29 @@ struct LibraryView: View {
                     Divider()
                     Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { annotateTarget = ItemSheetTarget(id: item.id) }
                     Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { requestTogglePin(item) }
+                    if !model.state.stacks.isEmpty {
+                        Menu(String(localized: "Add to Stack", bundle: L10n.bundle)) {
+                            ForEach(model.state.stacks) { saved in
+                                Button(saved.name) { model.addItems([item.id], toStack: saved.id) }
+                            }
+                        }
+                    }
+                    Divider()
                     Button(String(localized: "Delete Everywhere…", bundle: L10n.bundle), role: .destructive) { deleteTargetItem = item }
                 }
             }
         }
         .listStyle(.plain).scrollContentBackground(.hidden)
         .accessibilityLabel(activeStack != nil ? String(localized: "Ordered stack items", bundle: L10n.bundle) : String(localized: "Clipboard items", bundle: L10n.bundle))
+    }
+
+    private func requestLibraryCopyAndDelete(_ item: ClipboardItem) {
+        if model.state.isSaved(item.id) {
+            copyAndDeleteApproval = model.makeSavedDeletionApproval(for: item)
+        } else {
+            if memberID == item.id { memberID = nil }
+            model.copyAndDeleteItem(item.id, dismissPalette: false)
+        }
     }
 
     private func reorderButtons(stackID: UUID, itemID: UUID, index: Int, count: Int) -> some View {
@@ -853,6 +852,7 @@ struct LibraryView: View {
                                 thumbnailImage: model.previewThumbnailImage,
                                 thumbnailFinished: model.previewThumbnailFinished,
                                 linkAction: model.previewLinkAction,
+                                textScale: textScale,
                                 onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
                                 onOpenLink: { model.openLinkItem(item.id) }
                             )
@@ -984,6 +984,12 @@ struct LibraryView: View {
                             .background(WinnelStyle.cardSurface(for: scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(WinnelStyle.cardBorder(for: scheme), lineWidth: 0.75))
 
+                        if let folder = snippet.folder, !folder.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(String(localized: "FOLDER", bundle: L10n.bundle)).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(.secondary)
+                                Label(folder, systemImage: "folder").font(.system(size: 12))
+                            }
+                        }
                         VStack(alignment: .leading, spacing: 4) {
                             Text(String(localized: "UPDATED", bundle: L10n.bundle)).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(.secondary)
                             Text(snippet.updatedAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 12))
@@ -996,7 +1002,7 @@ struct LibraryView: View {
                 }
                 Divider().opacity(0.6)
                 HStack(spacing: 8) {
-                    Button { model.copySnippet(snippet, dismissPalette: false) } label: {
+                    Button { model.copySnippet(snippet, surface: .library, dismissPalette: false) } label: {
                         Label(String(localized: "Copy Snippet", bundle: L10n.bundle), systemImage: "doc.on.doc")
                             .font(.system(size: 12.5, weight: .semibold))
                             .frame(maxWidth: .infinity)
@@ -1130,9 +1136,13 @@ private struct LibrarySheetsModifier: ViewModifier {
     @Binding var snippetEditorTarget: SnippetSheetTarget?
     @Binding var combineTarget: CombineSheetTarget?
     @Binding var exportTarget: LibraryView.StackSheetTarget?
+    @State private var presentedSnippetPrompt: SnippetPromptRequest?
 
     func body(content: Content) -> some View {
         content
+            .onChange(of: model.pendingSnippetPrompt, initial: true) { _, new in
+                presentedSnippetPrompt = new?.surface == .library ? new : nil
+            }
             .sheet(isPresented: $create) {
                 NamedTextSheet(title: String(localized: "New saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { name in
                     model.selectedIDs = []; model.selectionOrder = []; model.createStack(name: name)
@@ -1158,6 +1168,9 @@ private struct LibrarySheetsModifier: ViewModifier {
             .sheet(item: $exportTarget) { target in
                 ExportOptionsSheet(model: model, stackID: target.id)
             }
+            .sheet(item: $presentedSnippetPrompt) { request in
+                SnippetPromptSheet(model: model, request: request)
+            }
     }
 }
 
@@ -1170,6 +1183,7 @@ private struct LibraryAlertsModifier: ViewModifier {
     @Binding var unpinTargetItem: ClipboardItem?
     @Binding var confirmRemoveMember: Bool
     @Binding var deleteTargetItem: ClipboardItem?
+    @Binding var copyAndDeleteApproval: SavedDeletionApproval?
     let removeSelectedMember: () -> Void
 
     func body(content: Content) -> some View {
@@ -1224,6 +1238,21 @@ private struct LibraryAlertsModifier: ViewModifier {
             } message: {
                 let names = deleteTargetItem.map { model.state.affectedStacks(for: $0.id).map(\.name).joined(separator: ", ") } ?? ""
                 Text(String(localized: "Remove from recent history, pins and all affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names). Original files and exports remain.", bundle: L10n.bundle))
+            }
+            .alert(String(localized: "Copy and delete this saved item?", bundle: L10n.bundle), isPresented: Binding(get: { copyAndDeleteApproval != nil }, set: { if !$0 { copyAndDeleteApproval = nil } })) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { copyAndDeleteApproval = nil }
+                Button(String(localized: "Copy & Delete Everywhere", bundle: L10n.bundle), role: .destructive) {
+                    if let approval = copyAndDeleteApproval {
+                        if memberID == approval.id { memberID = nil }
+                        model.copyAndDeleteItem(approval.id, savedApproval: approval, dismissPalette: false)
+                    }
+                    copyAndDeleteApproval = nil
+                }
+            } message: {
+                if let approval = copyAndDeleteApproval {
+                    let names = approval.affectedStackNames
+                    Text(String(localized: "This copies the item to your clipboard first, then removes it from pins and affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names.joined(separator: ", ")).", bundle: L10n.bundle))
+                }
             }
     }
 }

@@ -76,7 +76,11 @@ public struct LibraryState: Codable, Equatable, Sendable {
               liveItemIDs.count == items.count,
               stacks.count <= 10_000,
               Set(stacks.map(\.id)).count == stacks.count,
-              items.allSatisfy({ $0.payloadByteCount >= 0 && $0.payloadByteCount <= maxPayloadBytes }),
+              items.allSatisfy({
+                  $0.payloadByteCount >= 0
+                      && $0.payloadByteCount <= maxPayloadBytes
+                      && ($0.explicitURL?.utf8.count ?? 0) <= ClipboardItem.maxSearchTextUTF8Bytes
+              }),
               stacks.allSatisfy({ stack in
                   Set(stack.memberships.map(\.itemID)).count == stack.memberships.count
                       && stack.memberships.allSatisfy { liveItemIDs.contains($0.itemID) }
@@ -240,6 +244,19 @@ public struct LibraryState: Codable, Equatable, Sendable {
             candidate.items[index].copiedAt = incoming.copiedAt
             candidate.items[index].source = incoming.source
             candidate.items[index].isRecent = true
+            if candidate.items[index].singleLineDirectPasteEligible == nil {
+                candidate.items[index].searchText = incoming.searchText
+                candidate.items[index].searchTextTruncated = incoming.searchTextTruncated
+                candidate.items[index].explicitURL = incoming.explicitURL
+                candidate.items[index].singleLineDirectPasteEligible = incoming.singleLineDirectPasteEligible
+                candidate.items[index].plainTextSingleLineDirectPasteEligible = incoming.plainTextSingleLineDirectPasteEligible
+                candidate.items[index].hasEmbeddedImage = incoming.hasEmbeddedImage
+                candidate.items[index].searchTextSynthesized = incoming.searchTextSynthesized
+            } else {
+                if candidate.items[index].explicitURL == nil { candidate.items[index].explicitURL = incoming.explicitURL }
+                if candidate.items[index].hasEmbeddedImage == nil { candidate.items[index].hasEmbeddedImage = incoming.hasEmbeddedImage }
+                if candidate.items[index].searchTextSynthesized == nil { candidate.items[index].searchTextSynthesized = incoming.searchTextSynthesized }
+            }
             let nextCount = candidate.items[index].effectiveCopyCount < Int.max - 1 ? candidate.items[index].effectiveCopyCount + 1 : Int.max - 1
             candidate.items[index].copyCount = nextCount
             candidate.items[index].occurrenceRevision = candidate.items[index].effectiveOccurrenceRevision + 1
@@ -269,6 +286,19 @@ public struct LibraryState: Codable, Equatable, Sendable {
                 candidate.items[index].copiedAt = incoming.copiedAt
                 candidate.items[index].source = incoming.source
                 candidate.items[index].isRecent = true
+                if candidate.items[index].singleLineDirectPasteEligible == nil {
+                    candidate.items[index].searchText = incoming.searchText
+                    candidate.items[index].searchTextTruncated = incoming.searchTextTruncated
+                    candidate.items[index].explicitURL = incoming.explicitURL
+                    candidate.items[index].singleLineDirectPasteEligible = incoming.singleLineDirectPasteEligible
+                    candidate.items[index].plainTextSingleLineDirectPasteEligible = incoming.plainTextSingleLineDirectPasteEligible
+                    candidate.items[index].hasEmbeddedImage = incoming.hasEmbeddedImage
+                    candidate.items[index].searchTextSynthesized = incoming.searchTextSynthesized
+                } else {
+                    if candidate.items[index].explicitURL == nil { candidate.items[index].explicitURL = incoming.explicitURL }
+                    if candidate.items[index].hasEmbeddedImage == nil { candidate.items[index].hasEmbeddedImage = incoming.hasEmbeddedImage }
+                    if candidate.items[index].searchTextSynthesized == nil { candidate.items[index].searchTextSynthesized = incoming.searchTextSynthesized }
+                }
                 let nextCount = candidate.items[index].effectiveCopyCount < Int.max - 1 ? candidate.items[index].effectiveCopyCount + 1 : Int.max - 1
                 candidate.items[index].copyCount = nextCount
                 candidate.items[index].occurrenceRevision = candidate.items[index].effectiveOccurrenceRevision + 1

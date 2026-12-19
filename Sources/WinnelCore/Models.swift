@@ -94,11 +94,64 @@ public struct ClipPayload: Codable, Equatable, Sendable {
         }
         return nil
     }
+    /// All distinct companion plain-text representations (`public.utf8-plain-text` and `public.text`),
+    /// excluding `public.url`, preserved in priority order.
+    public var companionPlainTexts: [String] {
+        var result: [String] = []
+        var seenTrimmed = Set<String>()
+        for type in ["public.utf8-plain-text", "public.text"] {
+            for value in representations where value.type == type {
+                guard let text = String(data: value.data, encoding: .utf8) else { continue }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if seenTrimmed.insert(trimmed).inserted {
+                    result.append(text)
+                }
+            }
+        }
+        return result
+    }
+    /// True if any stored representation is an image flavor (`public.png`, `public.tiff`, `public.jpeg`).
+    public var hasEmbeddedImage: Bool {
+        let imageTypes: Set<String> = ["public.png", "public.tiff", "public.jpeg"]
+        return representations.contains { imageTypes.contains($0.type) }
+    }
     /// Unified searchable plain text used by both ingestion excerpting and full-payload search hydration.
+    /// Includes every distinct companion text representation (`public.utf8-plain-text` and `public.text`)
+    /// alongside every distinct `public.url` on separate lines so searching finds any of them.
     public var searchableText: String? {
-        if let text = plainText { return text }
+        var parts = companionPlainTexts
+        var seenTrimmed = Set(parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        for value in representations where value.type == "public.url" {
+            guard let raw = String(data: value.data, encoding: .utf8) else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seenTrimmed.insert(trimmed).inserted {
+                parts.append(trimmed)
+            }
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: "\n")
+        }
         if !fileReferences.isEmpty { return fileReferences.map(\.displayName).joined(separator: ", ") }
         return nil
+    }
+    /// True when `searchableText` joins additional distinct representations beyond canonical `plainText`
+    /// (e.g. a clip carrying different `public.utf8-plain-text` and `public.text` strings), so outbound
+    /// text drag must use canonical `plainText` instead of synthesized `searchText`.
+    public var hasSynthesizedSearchText: Bool {
+        guard let search = searchableText, let canonical = plainText else { return false }
+        return search != canonical
+    }
+    /// Evaluates whether the payload that automatic `Plain Text by Default` would write passes Tier 1
+    /// single-line Direct Paste rules (linked images and files retain their original representations
+    /// and return `false`; URL clips prefer `public.url`).
+    public func isPlainTextByDefaultSingleLineEligible(kind: ClipKind) -> Bool {
+        let imageTypes: Set<String> = ["public.png", "public.tiff", "public.jpeg"]
+        if !fileReferences.isEmpty || representations.contains(where: { imageTypes.contains($0.type) }) {
+            return false
+        }
+        let candidate: String? = (kind == .url) ? (explicitURLString ?? plainText) : plainText
+        guard let candidate else { return false }
+        return PastePolicy.isSingleLineText(candidate)
     }
     /// True if any stored representation or file reference belongs to the given skipped-kind set.
     public func containsAnyKind(_ kinds: Set<ClipKind>) -> Bool {
@@ -499,6 +552,19 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     public var searchTextTruncated: Bool?
     public var copyCount: Int?
     public var occurrenceRevision: Int?
+    /// Authoritative bounded `public.url` value stored separately from `searchText` so titled links
+    /// drag their exact URL rather than parsing newline-joined searchable text.
+    public var explicitURL: String?
+    /// Exact ingestion-time `PastePolicy.isSingleLineTextPayload` result for Tier-1 UI/action parity.
+    public var singleLineDirectPasteEligible: Bool?
+    /// Exact ingestion-time Tier-1 single-line eligibility when `Plain Text by Default` is enabled.
+    public var plainTextSingleLineDirectPasteEligible: Bool?
+    /// True when the payload contains an embedded image flavor (e.g. Safari linked image: `public.url` + `public.png`)
+    /// so `Plain Text by Default` labels honestly reflect that the image representation is preserved.
+    public var hasEmbeddedImage: Bool?
+    /// True when `searchText` combines additional distinct text flavors beyond canonical `plainText`
+    /// so outbound text drag does not export synthesized multi-flavor text.
+    public var searchTextSynthesized: Bool?
     public var effectiveTags: [String] { tags ?? [] }
     public var effectiveCopyCount: Int { max(1, copyCount ?? 1) }
     public var effectiveOccurrenceRevision: Int { occurrenceRevision ?? 0 }
@@ -506,9 +572,23 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         ItemOccurrence(id: id, copiedAt: copiedAt, occurrenceRevision: effectiveOccurrenceRevision)
     }
     public var hasAnnotations: Bool { (title?.isEmpty == false) || (note?.isEmpty == false) || !(tags?.isEmpty ?? true) }
-    /// Fast O(1) UTF-8 check for whether full-payload search fallback may be needed (avoiding O(n) Character count).
+    /// Fast O(1) UTF-8 check for whether full-payload search/URL hydration may be needed.
+    /// Legacy `.url` items lacking v2 payload metadata are hydrated so companion text and `public.url`
+    /// both become searchable and draggable.
     public var mayNeedFullPayloadSearch: Bool {
-        searchTextTruncated == true || searchText.utf8.count >= Self.maxSearchTextUTF8Bytes
+        searchTextTruncated == true
+            || searchText.utf8.count >= Self.maxSearchTextUTF8Bytes
+            || ((kind == .text || kind == .richText) && searchTextSynthesized == true)
+            || (kind == .url && singleLineDirectPasteEligible == nil)
+    }
+
+    /// Validates and bounds an authoritative `public.url` string for compact manifest storage.
+    /// Rejects raw control characters and newlines before trimming spaces.
+    public static func normalizedStoredExplicitURL(_ raw: String?) -> String? {
+        guard let raw, LocalLinkInfo.validatedOpenURL(raw) != nil else { return nil }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !trimmed.isEmpty, trimmed.utf8.count <= maxSearchTextUTF8Bytes else { return nil }
+        return trimmed
     }
 
     /// Strips non-whitespace control characters, collapses whitespace runs to single spaces,
@@ -593,7 +673,7 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         return (out, false)
     }
 
-    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, title: String? = nil, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil, copyCount: Int? = nil, occurrenceRevision: Int? = nil) {
+    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, title: String? = nil, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil, copyCount: Int? = nil, occurrenceRevision: Int? = nil, explicitURL: String? = nil, singleLineDirectPasteEligible: Bool? = nil, plainTextSingleLineDirectPasteEligible: Bool? = nil, hasEmbeddedImage: Bool? = nil, searchTextSynthesized: Bool? = nil) {
         self.id = id
         self.copiedAt = copiedAt
         self.source = source
@@ -611,11 +691,16 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         self.tags = tags
         self.copyCount = copyCount
         self.occurrenceRevision = occurrenceRevision
+        self.explicitURL = Self.normalizedStoredExplicitURL(explicitURL)
+        self.singleLineDirectPasteEligible = singleLineDirectPasteEligible
+        self.plainTextSingleLineDirectPasteEligible = plainTextSingleLineDirectPasteEligible
+        self.hasEmbeddedImage = hasEmbeddedImage
+        self.searchTextSynthesized = searchTextSynthesized
     }
 
     /// Verbatim internal initializer used by `ManifestCodec` to decode persisted items without
     /// re-running preview/search bounding over thousands of already-stored strings.
-    internal init(verbatimID id: UUID, copiedAt: Date, source: SourceApplication, kind: ClipKind, textPreview: String, searchText: String, payloadByteCount: Int, fingerprint: String, isPinned: Bool, isRecent: Bool, title: String?, note: String?, tags: [String]?, searchTextTruncated: Bool?, copyCount: Int?, occurrenceRevision: Int?) {
+    internal init(verbatimID id: UUID, copiedAt: Date, source: SourceApplication, kind: ClipKind, textPreview: String, searchText: String, payloadByteCount: Int, fingerprint: String, isPinned: Bool, isRecent: Bool, title: String?, note: String?, tags: [String]?, searchTextTruncated: Bool?, copyCount: Int?, occurrenceRevision: Int?, explicitURL: String? = nil, singleLineDirectPasteEligible: Bool? = nil, plainTextSingleLineDirectPasteEligible: Bool? = nil, hasEmbeddedImage: Bool? = nil, searchTextSynthesized: Bool? = nil) {
         self.id = id
         self.copiedAt = copiedAt
         self.source = source
@@ -632,6 +717,11 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         self.searchTextTruncated = searchTextTruncated
         self.copyCount = copyCount
         self.occurrenceRevision = occurrenceRevision
+        self.explicitURL = explicitURL
+        self.singleLineDirectPasteEligible = singleLineDirectPasteEligible
+        self.plainTextSingleLineDirectPasteEligible = plainTextSingleLineDirectPasteEligible
+        self.hasEmbeddedImage = hasEmbeddedImage
+        self.searchTextSynthesized = searchTextSynthesized
     }
 }
 public struct StackMembership: Codable, Equatable, Sendable {

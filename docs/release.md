@@ -35,6 +35,14 @@ The disk image is both the download and Sparkle's update archive. Laying out its
 
 The script does not publish anything. Publishing attaches `Winnel-<version>.dmg`, `SHA256SUMS` and `appcast.xml` to a GitHub release tagged `v<version>`. Sparkle's feed URL resolves to the latest release's `appcast.xml`, so the release must be the latest one, not a draft or pre-release.
 
+## Homebrew Tap Cask
+
+A maintained Homebrew Cask template lives at `packaging/homebrew/winnel.rb` (`auto_updates true`, `depends_on macos: ">= :sonoma"`, `depends_on arch: :arm64`, `uninstall quit: "org.madeordinary.winnel"`, Sparkle `livecheck` pointing at `appcast.xml`, and a safe `zap` stanza that intentionally preserves both the user's encrypted vault and Keychain item). After publishing a signed GitHub release:
+
+1. Read the DMG checksum from `build/release/v<version>/SHA256SUMS`.
+2. Update `version` and `sha256` in `packaging/homebrew/winnel.rb` (and copy to the `madeordinary/homebrew-tap` `Casks/winnel.rb` repository).
+3. Verify the formula locally with `brew audit --cask --strict` and `brew style` before pushing to the tap.
+
 ## Gates that stay open
 
 - Native acceptance (keyboard, VoiceOver, real clipboard consent, lock/sleep, supported-app paste) and reference-device performance; see [verification](verification.md).

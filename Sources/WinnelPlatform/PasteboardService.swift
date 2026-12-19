@@ -187,8 +187,21 @@ public enum FileReferenceMetadata {
     }
 }
 
+public struct ClipboardWriteReceipt: Equatable, Sendable {
+    public let changeCount: Int
+    public let writeToken: UUID
+    public var markerType: NSPasteboard.PasteboardType {
+        NSPasteboard.PasteboardType("\(PasteboardService.writeTokenMarkerPrefix).\(writeToken.uuidString)")
+    }
+    public init(changeCount: Int, writeToken: UUID) {
+        self.changeCount = changeCount
+        self.writeToken = writeToken
+    }
+}
+
 @MainActor public final class PasteboardService {
     public static let ownMarker = NSPasteboard.PasteboardType("com.madeordinary.winnel.own-write")
+    nonisolated public static let writeTokenMarkerPrefix = "org.madeordinary.winnel.write-token"
     /// Outbound clipboard writes keep the fixed 20 MiB ceiling even when the user lowers their
     /// incoming capture limit, so previously saved larger items remain copyable.
     nonisolated public static let maxOutboundBytes = CapturePolicy.maxByteLimit
@@ -214,17 +227,30 @@ public enum FileReferenceMetadata {
     public func readSnapshot(source: SourceApplication = .init(), excluded: Set<String> = [], previousForegroundID: String? = nil) -> CaptureResult {
         SnapshotRead.read(pasteboard: pasteboard, policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID)
     }
-    private func buildOutboundItems(_ payload: ClipPayload) -> [NSPasteboardItem]? {
+    private func buildOutboundItems(_ payload: ClipPayload, writeToken: UUID? = nil) -> [NSPasteboardItem]? {
         guard let size = policy.serializedSize(payload), size <= Self.maxOutboundBytes else { return nil }
-        let item = NSPasteboardItem()
-        item.setData(Data(), forType: Self.ownMarker)
-        for value in payload.representations where CapturePolicy.allowedTypes.contains(value.type) { item.setData(value.data, forType: .init(value.type)) }
-        var items = payload.representations.contains(where: { CapturePolicy.allowedTypes.contains($0.type) }) ? [item] : []
+        let permittedRepresentations = payload.representations.filter { CapturePolicy.allowedTypes.contains($0.type) }
+        let tokenType = writeToken.map { NSPasteboard.PasteboardType("\(Self.writeTokenMarkerPrefix).\($0.uuidString)") }
+        var items: [NSPasteboardItem] = []
+        if !permittedRepresentations.isEmpty {
+            let item = NSPasteboardItem()
+            guard item.setData(Data(), forType: Self.ownMarker) else { return nil }
+            if let tokenType {
+                guard item.setData(Data(), forType: tokenType) else { return nil }
+            }
+            for value in permittedRepresentations {
+                guard item.setData(value.data, forType: .init(value.type)) else { return nil }
+            }
+            items.append(item)
+        }
         for file in payload.fileReferences {
             guard let url = URL(string: file.urlString), url.isFileURL else { continue }
             let reference = NSPasteboardItem()
-            reference.setData(Data(), forType: Self.ownMarker)
-            reference.setString(file.urlString, forType: .fileURL)
+            guard reference.setData(Data(), forType: Self.ownMarker),
+                  reference.setString(file.urlString, forType: .fileURL) else { return nil }
+            if items.isEmpty, let tokenType {
+                guard reference.setData(Data(), forType: tokenType) else { return nil }
+            }
             items.append(reference)
         }
         return items.isEmpty ? nil : items
@@ -233,6 +259,31 @@ public enum FileReferenceMetadata {
         guard let items = buildOutboundItems(payload) else { return false }
         pasteboard.prepareForNewContents(with: .currentHostOnly)
         return pasteboard.writeObjects(items)
+    }
+    /// Writes `payload` with a unique per-write metadata type (`org.madeordinary.winnel.write-token.<uuid>`)
+    /// and verifies purely via `types.contains(...)` (zero `data(forType:)` reads, avoiding macOS 15.4+
+    /// pasteboard privacy prompts) that the pasteboard generation still carries that exact write.
+    public func writeReturningReceipt(_ payload: ClipPayload) -> ClipboardWriteReceipt? {
+        let token = UUID()
+        guard let items = buildOutboundItems(payload, writeToken: token) else { return nil }
+        let receiptTemplate = ClipboardWriteReceipt(changeCount: 0, writeToken: token)
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        guard pasteboard.writeObjects(items) else { return nil }
+        let countAfterWrite = pasteboard.changeCount
+        guard let types = pasteboard.pasteboardItems?.first?.types,
+              types.contains(receiptTemplate.markerType),
+              pasteboard.changeCount == countAfterWrite else {
+            return nil
+        }
+        return ClipboardWriteReceipt(changeCount: countAfterWrite, writeToken: token)
+    }
+    /// Metadata-only verification (never calls `data(forType:)`) that the system pasteboard still
+    /// holds the exact generation and unique per-write marker produced by `writeReturningReceipt(_:)`.
+    public func matchesWriteReceipt(_ receipt: ClipboardWriteReceipt) -> Bool {
+        guard pasteboard.changeCount == receipt.changeCount else { return false }
+        guard let types = pasteboard.pasteboardItems?.first?.types,
+              types.contains(receipt.markerType) else { return false }
+        return pasteboard.changeCount == receipt.changeCount
     }
     /// Prepares outbound items first, then rechecks permission, blocked markers, and finally
     /// the pasteboard change counter immediately before replacing contents. Used by `{{clipboard}}`
@@ -251,13 +302,18 @@ public enum FileReferenceMetadata {
         pasteboard.prepareForNewContents(with: .currentHostOnly)
         return pasteboard.writeObjects(outboundItems) ? .written : .writeFailed
     }
-    @discardableResult public func clear(expectedChangeCount: Int) -> Bool {
-        guard changeCount == expectedChangeCount else { return false }
+    /// Clears the pasteboard only if its generation matches `expectedChangeCount`, returning the
+    /// exact new change count produced by `prepareForNewContents` so callers never attribute a
+    /// racing external copy to Winnel's own clear.
+    @discardableResult public func clearReturningChangeCount(expectedChangeCount: Int) -> Int? {
+        guard changeCount == expectedChangeCount else { return nil }
         // No atomic compare-and-clear API exists. Recheck immediately before the mutation;
         // another process can still race between this check and the OS call.
-        guard pasteboard.changeCount == expectedChangeCount else { return false }
-        pasteboard.prepareForNewContents(with: .currentHostOnly)
-        return true
+        guard pasteboard.changeCount == expectedChangeCount else { return nil }
+        return pasteboard.prepareForNewContents(with: .currentHostOnly)
+    }
+    @discardableResult public func clear(expectedChangeCount: Int) -> Bool {
+        clearReturningChangeCount(expectedChangeCount: expectedChangeCount) != nil
     }
     /// Non-reading pre-write check for snippet writes that consumed `{{clipboard}}`: verifies
     /// the pasteboard generation is unchanged and no item carries a blocked privacy marker.

@@ -7,13 +7,14 @@ import WinnelPlatform
 /// and an on-demand preview panel (⌘Y / eye button).
 struct PaletteView: View {
     @ObservedObject var model: AppModel
-    @AppStorage("palettePresentation") private var presentationRaw = "cards"
+    private let forcedPresentation: PalettePresentation?
     @State private var createStack = false
     @State private var combineTarget: CombineSheetTarget?
     @State private var orderSelection = false
     @State private var export = false
     @State private var showActions = false
     @State private var deleteItems: [ClipboardItem] = []
+    @State private var copyAndDeleteApproval: SavedDeletionApproval?
     @State private var unpinItem: ClipboardItem?
     @State private var annotateTarget: ItemSheetTarget?
     @State private var snippetEditorTarget: SnippetSheetTarget?
@@ -27,20 +28,26 @@ struct PaletteView: View {
     enum Presentation: String, CaseIterable {
         case cards, list
     }
-    private var presentation: Presentation {
-        get { Presentation(rawValue: presentationRaw) ?? .cards }
+    private var presentation: PalettePresentation {
+        forcedPresentation ?? model.state.settings.effectivePalettePresentation
+    }
+    private var textScale: CGFloat {
+        model.state.settings.effectiveInterfaceTextSize.scale
     }
 
     init(model: AppModel, initialPresentation: Presentation? = nil) {
         self.model = model
         if let initialPresentation {
-            _presentationRaw = AppStorage(wrappedValue: initialPresentation.rawValue, "palettePresentation")
+            self.forcedPresentation = initialPresentation == .list ? .list : .cards
+        } else {
+            self.forcedPresentation = nil
         }
     }
 
     struct DisplayedSnippetsSync: Equatable {
         let isSnippets: Bool
         let query: String
+        let folder: String?
         let openCount: Int
         let revision: Int
         let selectedID: UUID?
@@ -51,6 +58,7 @@ struct PaletteView: View {
         return DisplayedSnippetsSync(
             isSnippets: showingGrid,
             query: model.searchQuery,
+            folder: model.snippetFolderFilter,
             openCount: model.paletteOpenCount,
             revision: model.displayedPaletteSnippetsRevision,
             selectedID: showingGrid ? model.selectedSnippetID : nil,
@@ -90,8 +98,9 @@ struct PaletteView: View {
             }
             .onChange(of: model.recoveryMessage) { _, message in
                 if message != nil {
-                    createStack = false; combineTarget = nil; orderSelection = false; export = false; showActions = false; deleteItems = []; unpinItem = nil
+                    createStack = false; combineTarget = nil; orderSelection = false; export = false; showActions = false; deleteItems = []; copyAndDeleteApproval = nil; unpinItem = nil
                     annotateTarget = nil; snippetEditorTarget = nil; deleteSnippetTarget = nil
+                    model.pendingRemoveLastCaptureApproval = nil
                     model.palettePopoverActive = false
                     model.palettePreviewVisible = false
                     searchFocused = false
@@ -99,7 +108,20 @@ struct PaletteView: View {
                 }
             }
             .onChange(of: model.selectedIDs) { old, new in
-                model.selectionOrder = model.selectionOrder.filter { new.contains($0) } + model.visibleItems.filter { new.contains($0.id) && !old.contains($0.id) && !model.selectionOrder.contains($0.id) }.map(\.id)
+                let added = model.visibleItems.filter { new.contains($0.id) && !old.contains($0.id) && !model.selectionOrder.contains($0.id) }.map(\.id)
+                model.selectionOrder = model.selectionOrder.filter { new.contains($0) } + added
+                // Only native SwiftUI List mutates `selectedIDs` directly without calling `selectCard`
+                // or `toggleFocusedCardSelection`; in card grid mode, preserve the focused grid cursor
+                // across Space deselection.
+                if presentation == .list {
+                    if let newest = added.last {
+                        model.syncSelectionCursor(newest)
+                    } else if let current = model.selectionCursorID, !new.contains(current) {
+                        model.syncSelectionCursor(model.selectedItems.last?.id)
+                    } else if model.selectionCursorID == nil {
+                        model.syncSelectionCursor(model.selectedItems.last?.id)
+                    }
+                }
             }
             .onChange(of: model.selectedItems.first?.id, initial: true) { _, id in
                 if let id {
@@ -119,6 +141,16 @@ struct PaletteView: View {
         VStack(spacing: 0) {
             searchBar
             collectionPillBar
+            if model.libraryScope == .snippets {
+                SnippetFolderPillBar(folders: model.availableSnippetFolders, selectedFolder: $model.snippetFolderFilter)
+            } else {
+                ActiveFilterChipsBar(
+                    kindFilter: $model.kindFilter,
+                    sourceAppFilter: $model.sourceAppFilter,
+                    tagFilter: $model.tagFilter,
+                    availableSourceApps: model.availableSourceApps
+                )
+            }
             Divider().opacity(0.6)
             if model.editsLocked && model.recoveryMessage != nil {
                 ScrollView { RecoveryView(model: model).frame(maxWidth: .infinity, alignment: .leading) }
@@ -156,6 +188,7 @@ struct PaletteView: View {
             snippetEditorTarget: $snippetEditorTarget,
             deleteSnippetTarget: $deleteSnippetTarget,
             deleteItems: $deleteItems,
+            copyAndDeleteApproval: $copyAndDeleteApproval,
             unpinItem: $unpinItem
         )
     }
@@ -169,7 +202,7 @@ struct PaletteView: View {
         return model.selectedItems.filter { visibleIDs.contains($0.id) }
     }
     private var hasModalSheetOpen: Bool {
-        createStack || combineTarget != nil || orderSelection || export || !deleteItems.isEmpty || unpinItem != nil || annotateTarget != nil || snippetEditorTarget != nil || deleteSnippetTarget != nil
+        createStack || combineTarget != nil || orderSelection || export || !deleteItems.isEmpty || copyAndDeleteApproval != nil || model.pendingRemoveLastCaptureApproval != nil || unpinItem != nil || annotateTarget != nil || snippetEditorTarget != nil || deleteSnippetTarget != nil || model.pendingSnippetPrompt?.surface == .palette
     }
     private var canRunPaletteCommand: Bool {
         !isComposingText && !showActions && !model.editsLocked && !hasModalSheetOpen
@@ -211,10 +244,29 @@ struct PaletteView: View {
                 Button { model.searchQuery = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .buttonStyle(.plain).accessibilityLabel(String(localized: "Clear search", bundle: L10n.bundle))
             }
+            if model.ignoreNextCopyActive {
+                Button { model.cancelIgnoreNextCopy() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "eye.slash.fill").font(.system(size: 10.5, weight: .semibold)).accessibilityHidden(true)
+                        Text(String(localized: "Ignoring next", bundle: L10n.bundle)).font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).accessibilityHidden(true)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8).frame(height: 26)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(String(localized: "Ignoring your next copy. Click to cancel.", bundle: L10n.bundle))
+                .accessibilityLabel(String(localized: "Ignoring next copy. Activate to cancel.", bundle: L10n.bundle))
+            }
             if model.libraryScope != .snippets {
-                typeFilterMenu
-                sourceAppFilterMenu
-                tagFilterMenu
+                FilterMenusBar(
+                    kindFilter: $model.kindFilter,
+                    sourceAppFilter: $model.sourceAppFilter,
+                    tagFilter: $model.tagFilter,
+                    availableSourceApps: model.availableSourceApps,
+                    availableTags: model.availableTags
+                )
                 presentationToggle
             }
             captureMenu
@@ -231,93 +283,10 @@ struct PaletteView: View {
         .padding(.leading, 18).padding(.trailing, 14).frame(height: 52)
     }
 
-    private var typeFilterMenu: some View {
-        Menu {
-            Button { model.kindFilter = nil } label: {
-                HStack { Text(String(localized: "All types", bundle: L10n.bundle)); if model.kindFilter == nil { Image(systemName: "checkmark") } }
-            }
-            Divider()
-            ForEach(ClipKind.allCases, id: \.self) { kind in
-                Button { model.kindFilter = model.kindFilter == kind ? nil : kind } label: {
-                    Label(kind.label, systemImage: model.kindFilter == kind ? "checkmark" : kind.symbol)
-                }
-            }
-        } label: {
-            Image(systemName: model.kindFilter?.symbol ?? "line.3.horizontal.decrease")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(model.kindFilter != nil ? WinnelStyle.accent : .secondary)
-                .frame(width: 28, height: 28)
-                .background(model.kindFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(model.kindFilter != nil ? WinnelStyle.accent : .secondary)
-        .help(model.kindFilter.map { String(localized: "Type filter: \($0.label)", bundle: L10n.bundle) } ?? String(localized: "Filter by content type", bundle: L10n.bundle))
-        .accessibilityLabel(String(localized: "Filter by content type", bundle: L10n.bundle))
-    }
-
-    private var sourceAppFilterMenu: some View {
-        let apps = model.availableSourceApps
-        return Menu {
-            Button { model.sourceAppFilter = nil } label: {
-                HStack { Text(String(localized: "All apps", bundle: L10n.bundle)); if model.sourceAppFilter == nil { Image(systemName: "checkmark") } }
-            }
-            if !apps.isEmpty {
-                Divider()
-                ForEach(apps, id: \.id) { app in
-                    Button { model.sourceAppFilter = model.sourceAppFilter == app.id ? nil : app.id } label: {
-                        HStack {
-                            Text(app.name)
-                            if model.sourceAppFilter == app.id { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "app.badge")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(model.sourceAppFilter != nil ? WinnelStyle.accent : .secondary)
-                .frame(width: 28, height: 28)
-                .background(model.sourceAppFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(model.sourceAppFilter != nil ? WinnelStyle.accent : .secondary)
-        .help(String(localized: "Filter by source app", bundle: L10n.bundle))
-        .accessibilityLabel(String(localized: "Filter by source app", bundle: L10n.bundle))
-    }
-
-    private var tagFilterMenu: some View {
-        let tags = model.availableTags
-        return Menu {
-            Button { model.tagFilter = nil } label: {
-                HStack { Text(String(localized: "All tags", bundle: L10n.bundle)); if model.tagFilter == nil { Image(systemName: "checkmark") } }
-            }
-            if !tags.isEmpty {
-                Divider()
-                ForEach(tags, id: \.self) { tag in
-                    Button { model.tagFilter = model.tagFilter == tag ? nil : tag } label: {
-                        HStack {
-                            Text(verbatim: "#\(tag)")
-                            if model.tagFilter == tag { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "tag")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(model.tagFilter != nil ? WinnelStyle.accent : .secondary)
-                .frame(width: 28, height: 28)
-                .background(model.tagFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .tint(model.tagFilter != nil ? WinnelStyle.accent : .secondary)
-        .help(model.tagFilter.map { String(localized: "Tag filter: #\($0)", bundle: L10n.bundle) } ?? String(localized: "Filter by tag", bundle: L10n.bundle))
-        .accessibilityLabel(String(localized: "Filter by tag", bundle: L10n.bundle))
-    }
-
     private var presentationToggle: some View {
         Button {
-            presentationRaw = presentation == .cards ? Presentation.list.rawValue : Presentation.cards.rawValue
+            let next: PalettePresentation = presentation == .cards ? .list : .cards
+            model.updateSettings { $0.palettePresentation = next }
         } label: {
             Image(systemName: presentation == .cards ? "list.bullet" : "rectangle.grid.2x2")
                 .font(.system(size: 12.5, weight: .medium))
@@ -328,13 +297,14 @@ struct PaletteView: View {
         .buttonStyle(.plain)
         .help(presentation == .cards ? String(localized: "Switch to list view", bundle: L10n.bundle) : String(localized: "Switch to card grid", bundle: L10n.bundle))
         .accessibilityLabel(presentation == .cards ? String(localized: "Switch to list view", bundle: L10n.bundle) : String(localized: "Switch to card grid", bundle: L10n.bundle))
+        .accessibilityValue(presentation.label)
     }
 
     /// Capture state stays always visible as a pill; its menu sits beside it.
     private var captureMenu: some View {
         HStack(spacing: 4) {
             HStack(spacing: 5) {
-                Circle().fill(model.captureState == .active ? Color.green : Color.secondary).frame(width: 6.5, height: 6.5).accessibilityHidden(true)
+                CaptureStatusIndicator(captureState: model.captureState)
                 Text(model.captureState.label).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 9).frame(height: 26)
@@ -351,6 +321,14 @@ struct PaletteView: View {
                     Button(String(localized: "Pause for 15 minutes", bundle: L10n.bundle)) { model.pause(until: Date().addingTimeInterval(900)) }
                     Button(String(localized: "Pause for 1 hour", bundle: L10n.bundle)) { model.pause(until: Date().addingTimeInterval(3600)) }
                     Button(String(localized: "Pause until I resume", bundle: L10n.bundle)) { model.pause(until: nil) }
+                    Divider()
+                    Button(model.ignoreNextCopyActive ? String(localized: "Cancel Ignore Next Copy", bundle: L10n.bundle) : String(localized: "Ignore Next Copy (60s)", bundle: L10n.bundle)) {
+                        model.toggleIgnoreNextCopy()
+                    }
+                    Button(String(localized: "Remove Last Capture", bundle: L10n.bundle)) {
+                        _ = model.removeLastCapture()
+                    }
+                    .disabled(model.lastCapturedItem == nil)
                 }
                 Divider()
                 Button(String(localized: "Saved stacks", bundle: L10n.bundle)) { model.onShowLibrary?() }
@@ -513,12 +491,13 @@ struct PaletteView: View {
                                     isSelected: model.selectedSnippetID == snippet.id,
                                     isRecentlyCopied: model.lastCopiedSnippetID == snippet.id,
                                     shortcutNumber: index < 9 ? index + 1 : nil,
+                                    textScale: textScale,
                                     height: 132,
                                     onSelect: {
                                         model.selectedSnippetID = snippet.id
                                         gridFocused = true
                                     },
-                                    onCopy: { model.copySnippet(snippet) },
+                                    onCopy: { model.copySnippet(snippet, surface: .palette) },
                                     onEdit: { snippetEditorTarget = .edit(snippet.id) },
                                     onDelete: { deleteSnippetTarget = snippet }
                                 )
@@ -530,6 +509,12 @@ struct PaletteView: View {
                     .focusable()
                     .focused($gridFocused)
                     .focusEffectDisabled()
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(gridFocused ? WinnelStyle.accent.opacity(0.6) : Color.clear, lineWidth: 2)
+                            .padding(3)
+                            .allowsHitTesting(false)
+                    )
                     .onKeyPress(.leftArrow) {
                         guard canRunPaletteCommand else { return .ignored }
                         model.moveVisibleSelection(by: -1); return .handled
@@ -638,39 +623,7 @@ struct PaletteView: View {
                 ScrollView {
                     LazyVGrid(columns: gridItems, spacing: 12) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            ClipCardView(
-                                item: item,
-                                query: model.searchQuery,
-                                isSelected: model.selectedIDs.contains(item.id),
-                                isRecentlyCopied: model.lastCopiedItemID == item.id,
-                                selectionOrder: order[item.id],
-                                stackPosition: isStack ? index + 1 : nil,
-                                shortcutNumber: index < 9 ? index + 1 : nil,
-                                canLoadThumbnail: canLoadThumbnails,
-                                thumbnail: model.cardThumbnails[item.id],
-                                height: 132,
-                                onRequestThumbnail: { model.requestCardThumbnail(item.id) },
-                                onSelect: { extend in
-                                    selectCard(item.id, extend: extend)
-                                    gridFocused = true
-                                },
-                                onActivate: { activateCard(item.id) },
-                                onPreview: {
-                                    selectCard(item.id, extend: false)
-                                    model.palettePreviewVisible = true
-                                    model.loadPreview(item.id)
-                                },
-                                onTogglePin: { togglePin(item) },
-                                onDelete: { deleteItems = [item] },
-                                onCopyPlainText: { model.copyItem(item.id, asPlainText: true) },
-                                onCopyTransform: { transform in model.copyItem(item.id, transform: transform) },
-                                onCopyAndPin: { model.copyAndPinItem(item.id) },
-                                onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
-                                stacks: model.state.stacks,
-                                onAddToStack: { stackID in model.addItems([item.id], toStack: stackID) }
-                            )
-                            .draggable(WinnelItemDragID(itemID: item.id))
-                            .id(item.id)
+                            paletteCard(item: item, index: index, order: order, isStack: isStack, canLoadThumbnails: canLoadThumbnails)
                         }
                     }
                     .padding(14)
@@ -678,31 +631,20 @@ struct PaletteView: View {
                 .focusable()
                 .focused($gridFocused)
                 .focusEffectDisabled()
-                .onKeyPress(.leftArrow) {
-                    guard canRunPaletteCommand else { return .ignored }
-                    model.moveVisibleSelection(by: -1); return .handled
-                }
-                .onKeyPress(.rightArrow) {
-                    guard canRunPaletteCommand else { return .ignored }
-                    model.moveVisibleSelection(by: 1); return .handled
-                }
-                .onKeyPress(.upArrow) {
-                    guard canRunPaletteCommand else { return .ignored }
-                    model.moveVisibleSelection(by: -gridColumns); return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    guard canRunPaletteCommand else { return .ignored }
-                    model.moveVisibleSelection(by: gridColumns); return .handled
-                }
-                .onKeyPress(.return) {
-                    guard canRunPaletteCommand, !visibleSelectedItems.isEmpty else { return .ignored }
-                    primaryAction(); return .handled
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(gridFocused ? WinnelStyle.accent.opacity(0.6) : Color.clear, lineWidth: 2)
+                        .padding(3)
+                        .allowsHitTesting(false)
+                )
+                .onKeyPress { press in
+                    handleCardGridKeyPress(press)
                 }
                 .onAppear {
                     gridColumns = cols
                 }
                 .onChange(of: cols) { _, newCols in gridColumns = newCols }
-                .onChange(of: visibleSelectedItems.first?.id) { _, id in
+                .onChange(of: model.selectionCursorID ?? visibleSelectedItems.first?.id) { _, id in
                     if let id {
                         if reduceMotion { proxy.scrollTo(id) }
                         else { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
@@ -713,37 +655,96 @@ struct PaletteView: View {
         .accessibilityLabel(String(localized: "Clipboard cards. Command-click to select several.", bundle: L10n.bundle))
     }
 
+    private func handleCardGridKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard canRunPaletteCommand else { return .ignored }
+        let extend = press.modifiers.contains(.shift)
+        switch press.key {
+        case .leftArrow:
+            model.moveVisibleSelection(by: -1, extend: extend); return .handled
+        case .rightArrow:
+            model.moveVisibleSelection(by: 1, extend: extend); return .handled
+        case .upArrow:
+            model.moveVisibleSelection(by: -gridColumns, extend: extend); return .handled
+        case .downArrow:
+            model.moveVisibleSelection(by: gridColumns, extend: extend); return .handled
+        case .space:
+            model.toggleFocusedCardSelection(); return .handled
+        case .home:
+            model.jumpVisibleSelection(toEnd: false, extend: extend); return .handled
+        case .end:
+            model.jumpVisibleSelection(toEnd: true, extend: extend); return .handled
+        case .return:
+            guard !visibleSelectedItems.isEmpty else { return .ignored }
+            primaryAction(); return .handled
+        default:
+            if press.modifiers == .command, press.characters.lowercased() == "c", !visibleSelectedItems.isEmpty {
+                model.copySelected(); return .handled
+            }
+            return .ignored
+        }
+    }
+
     private var itemList: some View {
         let selected = visibleSelectedItems
         let multi = selected.count > 1
         let order = multi ? Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($1.id, $0 + 1) }) : [:]
+        let flatSections = sections
+        var shortcutByID: [UUID: Int] = [:]
+        for (idx, item) in flatSections.flatMap(\.items).prefix(9).enumerated() {
+            shortcutByID[item.id] = idx + 1
+        }
         return ScrollViewReader { proxy in
             List(selection: $model.selectedIDs) {
-                ForEach(sections) { section in
+                ForEach(flatSections) { section in
                     Section {
                         ForEach(section.items) { item in
-                            ItemRow(item: item, query: model.searchQuery, isSelected: model.selectedIDs.contains(item.id), order: order[item.id], thumbnail: model.cardThumbnails[item.id])
-                                .tag(item.id).id(item.id).listRowSeparator(.hidden)
-                                .onAppear { if item.kind == .image { model.requestCardThumbnail(item.id) } }
-                                .contextMenu {
-                                    Button(String(localized: "Copy", bundle: L10n.bundle)) { model.copyItem(item.id) }
-                                    Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { model.copyAndPinItem(item.id) }
-                                    if model.canCopyPlainText(item) {
+                            ItemRow(
+                                item: item,
+                                query: model.searchQuery,
+                                isSelected: model.selectedIDs.contains(item.id),
+                                order: order[item.id],
+                                shortcutNumber: shortcutByID[item.id],
+                                textScale: textScale,
+                                thumbnail: model.cardThumbnails[item.id]
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) { activateCard(item.id) }
+                            .draggable(model.dragPayload(for: item))
+                            .tag(item.id).id(item.id).listRowSeparator(.hidden)
+                            .onAppear { if item.kind == .image { model.requestCardThumbnail(item.id) } }
+                            .contextMenu {
+                                Button(model.willAutomaticallyCopyAsPlainText(item) ? String(localized: "Copy as Plain Text", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle)) { model.copyItem(item.id) }
+                                if model.willAutomaticallyCopyAsPlainText(item) {
+                                    Button(String(localized: "Copy Original Format", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: false) }
+                                }
+                                Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { model.copyAndPinItem(item.id) }
+                                Button(String(localized: "Copy & Delete", bundle: L10n.bundle)) { requestCopyAndDelete(item) }
+                                if model.canCopyPlainText(item) {
+                                    if !model.willAutomaticallyCopyAsPlainText(item) {
                                         Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true) }
-                                        Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
-                                            GroupedTransformMenuItems { transform in model.copyItem(item.id, transform: transform) }
+                                    }
+                                    Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
+                                        GroupedTransformMenuItems { transform in model.copyItem(item.id, transform: transform) }
+                                    }
+                                }
+                                Button(String(localized: "Preview", bundle: L10n.bundle)) {
+                                    selectCard(item.id, extend: false)
+                                    model.palettePreviewVisible = true
+                                    model.loadPreview(item.id)
+                                }
+                                Divider()
+                                Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { annotateTarget = ItemSheetTarget(id: item.id) }
+                                Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { togglePin(item) }
+                                if !model.state.stacks.isEmpty {
+                                    Menu(String(localized: "Add to Stack", bundle: L10n.bundle)) {
+                                        ForEach(model.state.stacks) { stack in
+                                            Button(stack.name) { model.addItems([item.id], toStack: stack.id) }
                                         }
                                     }
-                                    Button(String(localized: "Preview", bundle: L10n.bundle)) {
-                                        selectCard(item.id, extend: false)
-                                        model.palettePreviewVisible = true
-                                        model.loadPreview(item.id)
-                                    }
-                                    Divider()
-                                    Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { annotateTarget = ItemSheetTarget(id: item.id) }
-                                    Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { togglePin(item) }
-                                    Button(String(localized: "Delete everywhere…", bundle: L10n.bundle), role: .destructive) { deleteItems = [item] }
                                 }
+                                Divider()
+                                Button(String(localized: "Delete everywhere…", bundle: L10n.bundle), role: .destructive) { deleteItems = [item] }
+                            }
                         }
                     } header: {
                         Text(section.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
@@ -761,7 +762,57 @@ struct PaletteView: View {
         }
     }
 
+    private func paletteCard(item: ClipboardItem, index: Int, order: [UUID: Int], isStack: Bool, canLoadThumbnails: Bool) -> some View {
+        ClipCardView(
+            item: item,
+            query: model.searchQuery,
+            isSelected: model.selectedIDs.contains(item.id),
+            isRecentlyCopied: model.lastCopiedItemID == item.id,
+            selectionOrder: order[item.id],
+            stackPosition: isStack ? index + 1 : nil,
+            shortcutNumber: index < 9 ? index + 1 : nil,
+            canLoadThumbnail: canLoadThumbnails,
+            textScale: textScale,
+            plainTextByDefault: model.effectivePlainTextByDefault,
+            thumbnail: model.cardThumbnails[item.id],
+            height: 132,
+            onRequestThumbnail: { model.requestCardThumbnail(item.id) },
+            onSelect: { extend in
+                selectCard(item.id, extend: extend)
+                gridFocused = true
+            },
+            onActivate: { activateCard(item.id) },
+            onCopy: { model.copyItem(item.id) },
+            onPreview: {
+                selectCard(item.id, extend: false)
+                model.palettePreviewVisible = true
+                model.loadPreview(item.id)
+            },
+            onTogglePin: { togglePin(item) },
+            onDelete: { deleteItems = [item] },
+            onCopyPlainText: { model.copyItem(item.id, asPlainText: true) },
+            onCopyOriginalFormat: { model.copyItem(item.id, asPlainText: false) },
+            onCopyTransform: { transform in model.copyItem(item.id, transform: transform) },
+            onCopyAndPin: { model.copyAndPinItem(item.id) },
+            onCopyAndDelete: { requestCopyAndDelete(item) },
+            onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
+            stacks: model.state.stacks,
+            onAddToStack: { stackID in model.addItems([item.id], toStack: stackID) }
+        )
+        .draggable(model.dragPayload(for: item))
+        .id(item.id)
+    }
+
+    private func requestCopyAndDelete(_ item: ClipboardItem) {
+        if model.state.isSaved(item.id) {
+            copyAndDeleteApproval = model.makeSavedDeletionApproval(for: item)
+        } else {
+            model.copyAndDeleteItem(item.id)
+        }
+    }
+
     private func selectCard(_ id: UUID, extend: Bool) {
+        model.syncSelectionCursor(id)
         if extend {
             if model.selectedIDs.contains(id) {
                 model.selectedIDs.remove(id)
@@ -781,7 +832,8 @@ struct PaletteView: View {
 
     private func activateCard(_ id: UUID) {
         guard !isComposingText else { return }
-        if model.effectiveDefaultAction == .paste { model.pasteItem(id) } else { model.copyItem(id) }
+        let item = model.indexCache.itemsByID[id] ?? model.state.items.first(where: { $0.id == id })
+        if model.canDirectPasteItem(item) { model.pasteItem(id) } else { model.copyItem(id) }
     }
 
     // MARK: On-Demand Preview Inspector
@@ -808,6 +860,7 @@ struct PaletteView: View {
                             thumbnailImage: model.previewThumbnailImage,
                             thumbnailFinished: model.previewThumbnailFinished,
                             linkAction: model.previewLinkAction,
+                            textScale: textScale,
                             onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
                             onOpenLink: { model.openLinkItem(item.id) }
                         )
@@ -878,6 +931,7 @@ struct PaletteView: View {
                     model.palettePreviewVisible.toggle()
                 }
                 .disabled(!hasSelection)
+                .accessibilityValue(model.palettePreviewVisible ? String(localized: "Shown", bundle: L10n.bundle) : String(localized: "Hidden", bundle: L10n.bundle))
             }
             footerButton(String(localized: "Actions", bundle: L10n.bundle), key: "⌘K") {
                 if !isSnippets {
@@ -925,7 +979,14 @@ struct PaletteView: View {
     private var primaryTitle: String {
         if model.libraryScope == .snippets { return String(localized: "Copy Snippet", bundle: L10n.bundle) }
         if visibleSelectedItems.count > 1 { return String(localized: "Start Queue", bundle: L10n.bundle) }
-        return model.effectiveDefaultAction == .paste ? String(localized: "Paste", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle)
+        let selected = visibleSelectedItems.first
+        let plainDefault = selected.map { model.willAutomaticallyCopyAsPlainText($0) } ?? false
+        if model.canDirectPasteItem(selected), let appName = model.activePasteTargetName {
+            return plainDefault
+                ? String(localized: "Paste Plain Text into \(appName)", bundle: L10n.bundle)
+                : String(localized: "Paste into \(appName)", bundle: L10n.bundle)
+        }
+        return plainDefault ? String(localized: "Copy Plain Text", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle)
     }
 
     private func primaryAction() {
@@ -966,12 +1027,18 @@ struct PaletteView: View {
         }
         let items = visibleSelectedItems, single = items.count == 1
         let canCombine = Combination.canCombine(items)
+        let plainDefault = single && items.first.map { model.willAutomaticallyCopyAsPlainText($0) } == true
         var list: [PaletteAction] = [
-            .init(id: "copy", title: String(localized: "Copy", bundle: L10n.bundle), symbol: "doc.on.doc", shortcut: single && model.effectiveDefaultAction == .copy ? "↩" : "", enabled: single) { model.copySelected() },
+            .init(id: "copy", title: plainDefault ? String(localized: "Copy as Plain Text", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle), symbol: plainDefault ? "textformat" : "doc.on.doc", shortcut: single && !model.canDirectPasteItem(items.first) ? "↩" : "", enabled: single) { model.copySelected() },
             .init(id: "copy-and-pin", title: String(localized: "Copy & Pin", bundle: L10n.bundle), symbol: "pin.fill", enabled: single) {
                 if let item = items.first { model.copyAndPinItem(item.id) }
             },
-            .init(id: "plain", title: String(localized: "Copy as Plain Text", bundle: L10n.bundle), symbol: "textformat", shortcut: "⇧↩", enabled: single && model.canCopyPlainText) { model.copySelected(asPlainText: true) }
+            .init(id: "copy-and-delete", title: String(localized: "Copy & Delete", bundle: L10n.bundle), symbol: "trash.slash", enabled: single) {
+                if let item = items.first { requestCopyAndDelete(item) }
+            },
+            .init(id: "plain", title: plainDefault ? String(localized: "Copy Original Format", bundle: L10n.bundle) : String(localized: "Copy as Plain Text", bundle: L10n.bundle), symbol: plainDefault ? "doc.richtext" : "textformat", shortcut: "⇧↩", enabled: single && model.canCopyPlainText) {
+                model.copySelected(asPlainText: !plainDefault)
+            }
         ]
         if single, let item = items.first, model.canCopyPlainText(item) {
             let transformRows: [PaletteAction] = TextTransformGroup.allCases.flatMap { group in
@@ -994,7 +1061,11 @@ struct PaletteView: View {
                 submenu: transformRows
             ) {})
         }
-        if model.directPasteAvailable { list.append(.init(id: "paste", title: String(localized: "Paste", bundle: L10n.bundle), symbol: "arrow.down.doc", shortcut: single && model.effectiveDefaultAction == .paste ? "↩" : "", enabled: single) { model.pasteSelected() }) }
+        if model.directPasteAvailable {
+            let canPaste = single && model.canExplicitlyPasteItem(items.first)
+            let pasteTitle = canPaste ? (model.activePasteTargetName.map { String(localized: "Paste into \($0)", bundle: L10n.bundle) } ?? String(localized: "Paste", bundle: L10n.bundle)) : String(localized: "Paste", bundle: L10n.bundle)
+            list.append(.init(id: "paste", title: pasteTitle, symbol: "arrow.down.doc", shortcut: canPaste && model.canDirectPasteItem(items.first) ? "↩" : "", enabled: canPaste) { model.pasteSelected() })
+        }
         if single, let item = items.first {
             list.append(.init(id: "annotate", title: String(localized: "Edit Note & Tags…", bundle: L10n.bundle), symbol: "tag") { present { annotateTarget = ItemSheetTarget(id: item.id) } })
         }
@@ -1075,6 +1146,17 @@ struct PaletteView: View {
                 guard canRunPaletteCommand else { return }
                 cycleScope(by: 1)
             } label: { EmptyView() }.keyboardShortcut("]", modifiers: .command)
+            Button {
+                guard canRunPaletteCommand else { return }
+                if model.libraryScope == .snippets {
+                    if let snippet = model.selectedSnippet { deleteSnippetTarget = snippet }
+                    return
+                }
+                model.reconcilePaletteSelectionToVisible()
+                if !visibleSelectedItems.isEmpty { deleteItems = visibleSelectedItems }
+            } label: { EmptyView() }
+            .keyboardShortcut(.delete, modifiers: .command)
+            .disabled(!(canRunPaletteCommand && !searchFocused && (gridFocused || presentation == .list)))
         }
         .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true).allowsHitTesting(false)
     }
@@ -1083,7 +1165,10 @@ struct PaletteView: View {
         if item.isPinned && model.unpinWouldRemove(item.id) { unpinItem = item } else { model.togglePin(item.id) }
     }
     private var isComposingText: Bool { (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true }
-    private func defaultAction() { guard !isComposingText else { return }; if model.effectiveDefaultAction == .paste { model.pasteSelected() } else { model.copySelected() } }
+    private func defaultAction() {
+        guard !isComposingText else { return }
+        if model.canDirectPasteItem(visibleSelectedItems.first) { model.pasteSelected() } else { model.copySelected() }
+    }
 }
 
 private struct PaletteSheetsModifier: ViewModifier {
@@ -1096,16 +1181,69 @@ private struct PaletteSheetsModifier: ViewModifier {
     @Binding var snippetEditorTarget: SnippetSheetTarget?
     @Binding var deleteSnippetTarget: SavedSnippet?
     @Binding var deleteItems: [ClipboardItem]
+    @Binding var copyAndDeleteApproval: SavedDeletionApproval?
     @Binding var unpinItem: ClipboardItem?
+    @State private var presentedSnippetPrompt: SnippetPromptRequest?
+    @State private var presentedRemoveLastApproval: SavedDeletionApproval?
 
     func body(content: Content) -> some View {
         content
+            .onChange(of: model.pendingSnippetPrompt, initial: true) { _, new in
+                presentedSnippetPrompt = new?.surface == .palette ? new : nil
+            }
+            .onChange(of: model.pendingRemoveLastCaptureApproval, initial: true) { _, new in
+                presentedRemoveLastApproval = new
+            }
             .sheet(isPresented: $createStack) { NamedTextSheet(title: String(localized: "Create a saved stack", bundle: L10n.bundle), fieldLabel: String(localized: "Stack name", bundle: L10n.bundle), actionLabel: String(localized: "Create stack", bundle: L10n.bundle), initialValue: "") { model.createStack(name: $0) } }
             .sheet(item: $combineTarget) { target in CombinationSheet(model: model, initialToken: target.id, stackID: target.stackID) }
             .sheet(isPresented: $orderSelection) { SelectionOrderSheet(model: model) }
             .sheet(isPresented: $export) { ExportOptionsSheet(model: model) }
             .sheet(item: $annotateTarget) { target in AnnotationEditorSheet(model: model, itemID: target.id) }
             .sheet(item: $snippetEditorTarget) { target in SnippetEditorSheet(model: model, target: target) }
+            .sheet(item: $presentedSnippetPrompt) { request in
+                SnippetPromptSheet(model: model, request: request)
+            }
+            .alert(String(localized: "Remove last capture everywhere?", bundle: L10n.bundle), isPresented: Binding(
+                get: { presentedRemoveLastApproval != nil },
+                set: {
+                    if !$0 {
+                        if let dismissed = presentedRemoveLastApproval,
+                           model.pendingRemoveLastCaptureApproval == dismissed {
+                            model.pendingRemoveLastCaptureApproval = nil
+                        }
+                        presentedRemoveLastApproval = nil
+                    }
+                }
+            )) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) {
+                    if let dismissed = presentedRemoveLastApproval,
+                       model.pendingRemoveLastCaptureApproval == dismissed {
+                        model.pendingRemoveLastCaptureApproval = nil
+                    }
+                    presentedRemoveLastApproval = nil
+                }
+                Button(String(localized: "Remove Everywhere", bundle: L10n.bundle), role: .destructive) {
+                    if let approval = presentedRemoveLastApproval { model.confirmRemoveLastCapture(approval) }
+                    presentedRemoveLastApproval = nil
+                }
+            } message: {
+                if let approval = presentedRemoveLastApproval {
+                    let names = approval.affectedStackNames
+                    Text(String(localized: "Your last capture is saved. Remove it from recent history, pins, and affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names.joined(separator: ", ")). Original files and the system clipboard remain.", bundle: L10n.bundle))
+                }
+            }
+            .alert(String(localized: "Copy and delete this saved item?", bundle: L10n.bundle), isPresented: Binding(get: { copyAndDeleteApproval != nil }, set: { if !$0 { copyAndDeleteApproval = nil } })) {
+                Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { copyAndDeleteApproval = nil }
+                Button(String(localized: "Copy & Delete Everywhere", bundle: L10n.bundle), role: .destructive) {
+                    if let approval = copyAndDeleteApproval { model.copyAndDeleteItem(approval.id, savedApproval: approval) }
+                    copyAndDeleteApproval = nil
+                }
+            } message: {
+                if let approval = copyAndDeleteApproval {
+                    let names = approval.affectedStackNames
+                    Text(String(localized: "This copies the item to your clipboard first, then removes it from pins and affected stacks: \(names.isEmpty ? String(localized: "None", bundle: L10n.bundle) : names.joined(separator: ", ")).", bundle: L10n.bundle))
+                }
+            }
             .alert(String(localized: "Delete this snippet?", bundle: L10n.bundle), isPresented: Binding(get: { deleteSnippetTarget != nil }, set: { if !$0 { deleteSnippetTarget = nil } })) {
                 Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { deleteSnippetTarget = nil }
                 Button(String(localized: "Delete Snippet", bundle: L10n.bundle), role: .destructive) {
@@ -1143,177 +1281,129 @@ struct PaletteAction: Identifiable {
     let perform: () -> Void
 }
 
-/// The ⌘K list. Each row is a button, so a click or VoiceOver runs it; with the list focused,
-/// arrow keys move and Return runs the highlighted action. Unavailable actions stay visible with
-/// their reason instead of disappearing.
+/// The ⌘K list. Supports live typing filter, arrow navigation, submenus, and Return to run.
 struct PaletteActionsList: View {
     let actions: [PaletteAction]
     let run: (PaletteAction) -> Void
     @State private var selection: String?
+    @State private var filterText = ""
     @State private var activeSubmenu: (title: String, items: [PaletteAction])? = nil
-    @FocusState private var focused: Bool
+    @FocusState private var filterFocused: Bool
 
     private var displayedActions: [PaletteAction] {
-        guard let sub = activeSubmenu else { return actions }
-        let back = PaletteAction(
-            id: "__back__",
-            title: String(localized: "Back to Actions", bundle: L10n.bundle),
-            symbol: "chevron.left"
-        ) {}
-        return [back] + sub.items
+        let base: [PaletteAction]
+        if let sub = activeSubmenu {
+            let back = PaletteAction(
+                id: "__back__",
+                title: String(localized: "Back to Actions", bundle: L10n.bundle),
+                symbol: "chevron.left"
+            ) {}
+            base = [back] + sub.items
+        } else {
+            base = actions
+        }
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return base }
+        return base.filter { action in
+            action.id == "__back__"
+                || action.title.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                || (action.note?.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil)
+        }
     }
 
     var body: some View {
         let rows = displayedActions
-        List(rows, selection: $selection) { action in
-            Button { activate(action) } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: action.symbol).frame(width: 18).foregroundStyle(action.destructive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary)).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(action.title).foregroundStyle(action.destructive ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
-                        if let note = action.note { Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField(String(localized: "Filter actions…", bundle: L10n.bundle), text: $filterText)
+                    .textFieldStyle(.plain).font(.system(size: 12.5))
+                    .focused($filterFocused)
+                    .onSubmit {
+                        if let action = rows.first(where: { $0.id == selection && $0.enabled }) ?? rows.first(where: { $0.id != "__back__" && $0.enabled }) {
+                            activate(action)
+                        }
                     }
-                    Spacer(minLength: 8)
-                    if !action.shortcut.isEmpty { Text(verbatim: action.shortcut).font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true) }
+                    .onKeyPress(.downArrow) { moveSelection(in: rows, delta: 1); return .handled }
+                    .onKeyPress(.upArrow) { moveSelection(in: rows, delta: -1); return .handled }
+                    .onKeyPress(.leftArrow) {
+                        guard activeSubmenu != nil, filterText.isEmpty else { return .ignored }
+                        activeSubmenu = nil
+                        selection = actions.first(where: \.enabled)?.id
+                        return .handled
+                    }
+                    .accessibilityLabel(String(localized: "Filter actions", bundle: L10n.bundle))
+                if !filterText.isEmpty {
+                    Button { filterText = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary) }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "Clear action filter", bundle: L10n.bundle))
                 }
-                .font(.system(size: 13)).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).disabled(!action.enabled).tag(action.id)
-            .accessibilityLabel(action.note.map { "\(action.title). \($0)" } ?? action.title)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            Divider().opacity(0.6)
+            List(rows, selection: $selection) { action in
+                Button { activate(action) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: action.symbol).frame(width: 18).foregroundStyle(action.destructive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary)).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(action.title).foregroundStyle(action.destructive ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
+                            if let note = action.note { Text(note).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                        }
+                        Spacer(minLength: 8)
+                        if !action.shortcut.isEmpty { Text(verbatim: action.shortcut).font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true) }
+                    }
+                    .font(.system(size: 13)).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(!action.enabled).tag(action.id)
+                .accessibilityLabel(action.note.map { "\(action.title). \($0)" } ?? action.title)
+            }
+            .listStyle(.inset).scrollContentBackground(.hidden)
+            .onKeyPress(.return) {
+                guard (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                if let action = rows.first(where: { $0.id == selection && $0.enabled }) ?? rows.first(where: { $0.id != "__back__" && $0.enabled }) {
+                    activate(action); return .handled
+                }
+                return .ignored
+            }
+            .onKeyPress(.leftArrow) {
+                guard activeSubmenu != nil, filterText.isEmpty else { return .ignored }
+                activeSubmenu = nil
+                selection = actions.first(where: \.enabled)?.id
+                return .handled
+            }
         }
-        .listStyle(.inset).scrollContentBackground(.hidden)
-        .focused($focused)
-        .onKeyPress(.return) {
-            guard let action = rows.first(where: { $0.id == selection }), action.enabled else { return .ignored }
-            activate(action); return .handled
+        .frame(width: 330, height: min(CGFloat(max(rows.count, 2)) * 34 + 58, 460))
+        .onAppear { selection = rows.first(where: \.enabled)?.id; filterFocused = true }
+        .onChange(of: filterText) { _, _ in
+            selection = displayedActions.first(where: { $0.id != "__back__" && $0.enabled })?.id ?? displayedActions.first(where: \.enabled)?.id
         }
-        .onKeyPress(.leftArrow) {
-            guard activeSubmenu != nil else { return .ignored }
-            activeSubmenu = nil
-            selection = actions.first(where: \.enabled)?.id
-            return .handled
+    }
+
+    private func moveSelection(in rows: [PaletteAction], delta: Int) {
+        let enabled = rows.filter(\.enabled)
+        guard !enabled.isEmpty else { return }
+        if let current = selection, let idx = enabled.firstIndex(where: { $0.id == current }) {
+            let next = min(max(idx + delta, 0), enabled.count - 1)
+            selection = enabled[next].id
+        } else {
+            selection = delta >= 0 ? enabled.first?.id : enabled.last?.id
         }
-        .frame(width: 330, height: min(CGFloat(rows.count) * 34 + 24, 440))
-        .onAppear { selection = actions.first(where: \.enabled)?.id; focused = true }
     }
 
     private func activate(_ action: PaletteAction) {
         if action.id == "__back__" {
             activeSubmenu = nil
+            filterText = ""
             selection = actions.first(where: \.enabled)?.id
             return
         }
         if let submenu = action.submenu {
             activeSubmenu = (action.title, submenu)
+            filterText = ""
             selection = submenu.first(where: \.enabled)?.id
             return
         }
         run(action)
-    }
-}
-
-struct PayloadPreviewView: View {
-    let item: ClipboardItem
-    let payload: ClipPayload?
-    let thumbnailData: Data?
-    var thumbnailImage: NSImage? = nil
-    let thumbnailFinished: Bool
-    var linkAction: PreviewLinkAction? = nil
-    var onCopyColorFormat: ((ColorFormat) -> Void)? = nil
-    var onOpenLink: (() -> Void)? = nil
-
-    var body: some View {
-        if let payload {
-            if item.kind == .image {
-                Group {
-                    if let image = thumbnailImage ?? thumbnailData.flatMap(NSImage.init(data:)) {
-                        Image(nsImage: image).resizable().scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: 260)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .accessibilityLabel(String(localized: "Bounded captured image preview", bundle: L10n.bundle))
-                    } else if thumbnailFinished {
-                        Label(String(localized: "Image preview unavailable", bundle: L10n.bundle), systemImage: "photo.badge.exclamationmark").foregroundStyle(.secondary)
-                    } else {
-                        ProgressView(String(localized: "Preparing bounded image preview…", bundle: L10n.bundle))
-                    }
-                }
-            } else if item.kind == .files {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(payload.fileReferences.enumerated()), id: \.offset) { _, file in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(nsImage: LocalIconCache.shared.fileIcon(displayName: file.displayName))
-                                .resizable().interpolation(.high).scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(WinnelStyle.displayText(file.displayName)).font(.system(size: 13, weight: .semibold))
-                                Text(WinnelStyle.displayText(file.urlString)).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                Text(file.availability.label).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Text(String(localized: "File references only. Winnel does not copy the file contents.", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
-                }
-            } else if item.kind == .url {
-                let excerpt = payload.boundedURLText()
-                let displayRaw = excerpt?.text ?? item.textPreview
-                let isTruncated = excerpt?.isTruncated == true
-                let info = LocalLinkInfo(rawString: displayRaw)
-                VStack(alignment: .leading, spacing: 10) {
-                    if let info {
-                        HStack(spacing: 10) {
-                            Text(info.monogram).font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
-                                .frame(width: 32, height: 32)
-                                .background(WinnelStyle.linkTint(index: info.tintIndex), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(info.displayHost).font(.system(size: 14, weight: .semibold))
-                                Text(info.scheme.uppercased()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Text(WinnelStyle.displayText(displayRaw)).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    if isTruncated {
-                        Text(String(localized: "Showing a bounded URL excerpt. Copy and Open use the complete captured URL.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                    }
-                    if let linkAction, let onOpenLink {
-                        Button { onOpenLink() } label: {
-                            Label(linkAction == .mail ? String(localized: "Open in Mail", bundle: L10n.bundle) : String(localized: "Open in Browser", bundle: L10n.bundle), systemImage: "arrow.up.right")
-                        }.controlSize(.small)
-                    }
-                }
-            } else {
-                let excerpt = payload.boundedPlainText()
-                if let text = excerpt?.text, excerpt?.isTruncated == false, let literal = ColorLiteral(hexLiteral: text) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(.sRGB, red: literal.red, green: literal.green, blue: literal.blue, opacity: literal.alpha))
-                            .frame(maxWidth: .infinity).frame(height: 76)
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.secondary.opacity(0.3), lineWidth: 0.5))
-                            .accessibilityLabel(String(localized: "Color swatch for \(literal.hexString)", bundle: L10n.bundle))
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(ColorFormat.allCases, id: \.self) { format in
-                                let value = literal.formatted(format)
-                                HStack(spacing: 8) {
-                                    Text(format.label).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary).frame(width: 38, alignment: .leading)
-                                    Text(value).font(.system(size: 11.5, design: .monospaced)).textSelection(.enabled).lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    if let onCopyColorFormat {
-                                        Button { onCopyColorFormat(format) } label: {
-                                            Image(systemName: "doc.on.doc").font(.system(size: 11))
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .help(String(localized: "Copy \(format.label)", bundle: L10n.bundle))
-                                        .accessibilityLabel(String(localized: "Copy \(format.label) \(value)", bundle: L10n.bundle))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Text(WinnelStyle.displayText(excerpt?.text ?? item.textPreview)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    if excerpt?.isTruncated == true { Text(String(localized: "Showing a bounded text excerpt. Copy and Export still use the complete captured content.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary) }
-                }
-            }
-        } else { ProgressView(String(localized: "Loading preview…", bundle: L10n.bundle)) }
     }
 }
 

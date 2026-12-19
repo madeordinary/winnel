@@ -42,6 +42,7 @@ final class PalettePanel: NSPanel {
         model.onDismissOnboarding = { [weak self] in self?.showPalette(); self?.onboarding?.orderOut(nil) }
         // @Published emits before the new value is stored; refresh on the next main-queue turn.
         model.$captureState.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
+        model.$ignoreNextCopyActive.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
         model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
         model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
         // Next registers only on ready/not-ready transitions, so a taken Next shortcut doesn't
@@ -162,17 +163,26 @@ final class PalettePanel: NSPanel {
         localKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let keyCode = event.keyCode
             let modifiers = event.modifierFlags
+            let chars = event.charactersIgnoringModifiers
             let handled = MainActor.assumeIsolated {
                 guard let self else { return false }
                 let hasMarkedText = (self.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
                 if self.panel?.isKeyWindow == true, self.panel?.attachedSheet == nil,
                    !self.model.palettePopoverActive, self.shortcuts.mode == .active, !self.model.editsLocked {
                     if PaletteKeyboard.copiesPlainText(keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
-                        self.model.copyVisibleSelected(asPlainText: true)
+                        self.model.copyVisibleSelectedInvertedPlainText()
                         return true
                     }
                     if let index = PaletteKeyboard.quickCopyIndex(keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
                         self.model.quickInvokeVisibleItem(at: index)
+                        return true
+                    }
+                    if let delta = PaletteKeyboard.controlNavigationDelta(charactersIgnoringModifiers: chars, keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
+                        self.model.moveVisibleSelection(by: delta)
+                        return true
+                    }
+                    if PaletteKeyboard.focusesSearch(charactersIgnoringModifiers: chars, keyCode: keyCode, modifiers: modifiers, hasMarkedText: hasMarkedText) {
+                        self.model.requestPaletteFocus()
                         return true
                     }
                 }
@@ -330,6 +340,12 @@ final class PalettePanel: NSPanel {
                     item.representedObject = until
                 }
                 pause.submenu = submenu
+                let ignoreTitle = model.ignoreNextCopyActive
+                    ? String(localized: "Cancel Ignore Next Copy", bundle: L10n.bundle)
+                    : String(localized: "Ignore Next Copy (60s)", bundle: L10n.bundle)
+                add(ignoreTitle, action: #selector(toggleIgnoreNextCopy), to: menu, symbol: model.ignoreNextCopyActive ? "eye.slash.fill" : "eye.slash")
+                let removeLast = add(String(localized: "Remove Last Capture", bundle: L10n.bundle), action: #selector(removeLastCapture), to: menu, symbol: "trash")
+                removeLast.isEnabled = model.lastCapturedItem != nil
             } else {
                 add(String(localized: "Resume Capture", bundle: L10n.bundle), action: #selector(toggleCapture), to: menu, symbol: "play.fill")
             }
@@ -341,6 +357,17 @@ final class PalettePanel: NSPanel {
         menu.addItem(.separator()); add(String(localized: "Quit Winnel", bundle: L10n.bundle), action: #selector(quit), to: menu)
     }
     @objc private func pauseFromMenu(_ sender: NSMenuItem) { model.pause(until: sender.representedObject as? Date) }
+    @objc private func toggleIgnoreNextCopy() { model.toggleIgnoreNextCopy() }
+    @objc private func removeLastCapture() {
+        if let approval = model.removeLastCapture() {
+            if panel?.attachedSheet != nil || !showPalette() {
+                if model.pendingRemoveLastCaptureApproval?.id == approval.id {
+                    model.pendingRemoveLastCaptureApproval = nil
+                }
+                model.status = String(localized: "Close the open dialog before removing the last capture.", bundle: L10n.bundle)
+            }
+        }
+    }
     @objc private func turnOffCapture() { model.disableCapture() }
     @discardableResult private func add(_ title: String, action: Selector?, to menu: NSMenu, symbol: String? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self
@@ -375,13 +402,13 @@ final class PalettePanel: NSPanel {
     private func togglePalette() {
         if let panel, panel.isVisible, panel.isOnActiveSpace, panel.isKeyWindow, panel.attachedSheet == nil { dismissPalette() } else { showPalette() }
     }
-    func showPalette() {
-        guard NSApp.modalWindow == nil else { return }
+    @discardableResult func showPalette() -> Bool {
+        guard NSApp.modalWindow == nil else { return false }
         model.monitor.pollNow()
-        model.capturePaletteTarget()
-        // Only a fresh opening starts a new session. Re-focusing a visible palette, or opening it
-        // while a sheet still depends on the shared selection, keeps the user's query and selection.
+        // Only a fresh opening captures a paste target and starts a new session. Re-focusing an
+        // already-visible palette keeps the original captured target, query and selection intact.
         let inFront = panel?.isVisible == true && panel?.isOnActiveSpace == true
+        if !inFront { model.capturePaletteTarget() }
         if !inFront, panel?.attachedSheet == nil, library?.attachedSheet == nil { model.prepareForPaletteOpen() }
         else { model.requestPaletteFocus() }
         let createdPanel = panel == nil
@@ -412,7 +439,7 @@ final class PalettePanel: NSPanel {
                 placingPalette = false
             }
         }
-        guard let panel else { return }
+        guard let panel else { return false }
         // The panel is key before anything animates: typing works from the first frame.
         // Opening is a brief fade (none with Reduce Motion); closing is always immediate.
         if !inFront && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -428,6 +455,7 @@ final class PalettePanel: NSPanel {
             panel.makeKeyAndOrderFront(nil)
         }
         watchForClickAway()
+        return true
     }
     static let defaultPaletteSize = NSSize(width: 780, height: 540)
     static let minimumPaletteSize = NSSize(width: 440, height: 320)
@@ -444,6 +472,8 @@ final class PalettePanel: NSPanel {
         stopWatchingForClickAway()
         model.clearDisplayedPaletteSnippets()
         model.clearDisplayedPaletteItems()
+        model.clearPaletteTarget(invalidate: cancelPendingCopy)
+        if model.pendingSnippetPrompt?.surface == .palette { model.pendingSnippetPrompt = nil }
         if cancelPendingCopy { model.cancelPendingClipboardAction() }
         model.palettePopoverActive = false
         model.palettePreviewVisible = false
@@ -518,9 +548,7 @@ final class PalettePanel: NSPanel {
         for section in SettingsSection.allCases {
             let controller = NSHostingController(rootView: SettingsView(model: model, initialSection: section))
             controller.title = section.label
-            // Without this the tab controller sizes the window to a default 500 × 500 and the
-            // 620 × 560 form is cut off on every side.
-            controller.sizingOptions = [.preferredContentSize]
+            controller.sizingOptions = [.minSize]
             let item = NSTabViewItem(viewController: controller)
             item.label = section.label
             item.image = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.label)
@@ -528,7 +556,9 @@ final class PalettePanel: NSPanel {
         }
         tabs.selectedTabViewItemIndex = SettingsSection.allCases.firstIndex(of: .capture) ?? 0
         let window = NSWindow(contentViewController: tabs)
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.contentMinSize = NSSize(width: 580, height: 480)
+        window.setContentSize(NSSize(width: 640, height: 580))
         window.toolbarStyle = .preference
         window.isReleasedWhenClosed = false; window.isRestorable = false; window.center()
         window.collectionBehavior.insert(.moveToActiveSpace)

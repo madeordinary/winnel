@@ -322,6 +322,7 @@ struct SnippetEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var title = ""
+    @State private var folderText = ""
     @State private var bodyText = ""
     @State private var openingUpdatedAt: Date? = nil
     @State private var initialized = false
@@ -340,6 +341,13 @@ struct SnippetEditorSheet: View {
     private var titleBytes: Int {
         title.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
     }
+    private var folderBytes: Int {
+        folderText.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+    }
+    private var folderIsValid: Bool {
+        folderText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (try? ClipboardAnnotationPolicy.normalizeSnippetFolder(folderText)) != nil
+    }
     private var bodyBytes: Int {
         bodyText.utf8.count
     }
@@ -348,6 +356,8 @@ struct SnippetEditorSheet: View {
         if editingID != nil && existingSnippet == nil { return false }
         return titleBytes > 0
             && titleBytes <= ClipboardAnnotationPolicy.maxSnippetTitleUTF8Bytes
+            && folderIsValid
+            && folderBytes <= ClipboardAnnotationPolicy.maxSnippetFolderUTF8Bytes
             && !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && bodyBytes <= ClipboardAnnotationPolicy.maxSnippetBodyUTF8Bytes
     }
@@ -389,6 +399,37 @@ struct SnippetEditorSheet: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
+                        Text(String(localized: "Folder (optional)", bundle: L10n.bundle)).font(.headline)
+                        Spacer()
+                        Text(String(localized: "\(folderBytes) / \(ClipboardAnnotationPolicy.maxSnippetFolderUTF8Bytes) bytes", bundle: L10n.bundle))
+                            .font(.caption).monospacedDigit()
+                            .foregroundStyle(folderBytes > ClipboardAnnotationPolicy.maxSnippetFolderUTF8Bytes || !folderIsValid ? .red : .secondary)
+                    }
+                    TextField(
+                        text: $folderText,
+                        prompt: Text(String(localized: "e.g. Work, Support, Release", bundle: L10n.bundle))
+                    ) {
+                        Text(String(localized: "Snippet folder", bundle: L10n.bundle))
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(saving)
+                    .accessibilityLabel(String(localized: "Snippet folder", bundle: L10n.bundle))
+                    let existingFolders = model.availableSnippetFolders
+                    if !existingFolders.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(existingFolders, id: \.self) { folder in
+                                    Button(folder) { folderText = folder }
+                                        .controlSize(.small)
+                                        .disabled(saving)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
                         Text(String(localized: "Template Body", bundle: L10n.bundle)).font(.headline)
                         Spacer()
                         Text(String(localized: "\(bodyBytes) / \(ClipboardAnnotationPolicy.maxSnippetBodyUTF8Bytes) bytes", bundle: L10n.bundle))
@@ -407,7 +448,7 @@ struct SnippetEditorSheet: View {
                     HStack(spacing: 6) {
                         Text(String(localized: "Insert:", bundle: L10n.bundle))
                             .font(.caption).foregroundStyle(.secondary)
-                        ForEach(["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}"], id: \.self) { token in
+                        ForEach(["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}", "{{prompt:Name}}"], id: \.self) { token in
                             Button(token) { bodyText += token }
                                 .controlSize(.small)
                                 .font(.system(size: 11, design: .monospaced))
@@ -415,7 +456,7 @@ struct SnippetEditorSheet: View {
                         }
                     }
 
-                    Text(String(localized: "No background keystroke expansion. {{clipboard}} inserts plain text only, skips private copies, and requires verified capture whenever app exclusions are active.", bundle: L10n.bundle))
+                    Text(String(localized: "No background keystroke expansion. Use {{prompt:Name}} to fill in arguments before copying. {{clipboard}} inserts plain text only, skips private copies, and requires verified capture whenever app exclusions are active.", bundle: L10n.bundle))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -450,6 +491,7 @@ struct SnippetEditorSheet: View {
             initialized = true
             if let existing = existingSnippet {
                 title = existing.title
+                folderText = existing.folder ?? ""
                 bodyText = existing.body
                 openingUpdatedAt = existing.updatedAt
             }
@@ -465,7 +507,7 @@ struct SnippetEditorSheet: View {
         saving = true
         errorMessage = nil
         if let editingID {
-            model.updateSnippet(id: editingID, title: title, body: bodyText, expectedUpdatedAt: openingUpdatedAt) { result in
+            model.updateSnippet(id: editingID, title: title, body: bodyText, folder: folderText, updateFolder: true, expectedUpdatedAt: openingUpdatedAt) { result in
                 saving = false
                 switch result {
                 case .success: dismiss()
@@ -473,7 +515,7 @@ struct SnippetEditorSheet: View {
                 }
             }
         } else {
-            model.createSnippet(title: title, body: bodyText) { result in
+            model.createSnippet(title: title, body: bodyText, folder: folderText) { result in
                 saving = false
                 switch result {
                 case .success: dismiss()
@@ -484,6 +526,132 @@ struct SnippetEditorSheet: View {
     }
 }
 
+/// Modal fill-in sheet for snippets containing `{{prompt:Name}}` placeholders.
+/// Renders single-pass preview locally without reading NSPasteboard until Copy Snippet is pressed.
+struct SnippetPromptSheet: View {
+    @ObservedObject var model: AppModel
+    let request: SnippetPromptRequest
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var values: [String: String] = [:]
+    @FocusState private var focusedField: String?
+
+    private var usesClipboard: Bool {
+        SnippetRenderer.containsClipboardPlaceholder(request.snippet.body)
+    }
+
+    private var previewText: String? {
+        guard !usesClipboard else { return nil }
+        var filled: [String: String] = [:]
+        for name in request.promptNames {
+            filled[name] = values[name] ?? ""
+        }
+        return try? SnippetRenderer.render(
+            request.snippet.body,
+            context: SnippetRenderContext(promptValues: filled)
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WinnelSectionHeader(
+                title: WinnelStyle.displayText(request.snippet.title),
+                subtitle: String(localized: "Fill in the arguments below, then copy the rendered snippet.", bundle: L10n.bundle),
+                symbol: "text.insert"
+            )
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(request.promptNames, id: \.self) { name in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(name).font(.headline)
+                            TextField(
+                                text: Binding(
+                                    get: { values[name] ?? "" },
+                                    set: { values[name] = $0 }
+                                ),
+                                prompt: Text(String(localized: "Enter \(name)", bundle: L10n.bundle))
+                            ) {
+                                Text(name)
+                            }
+                            .textFieldStyle(.roundedBorder)
+                            .focused($focusedField, equals: name)
+                            .onSubmit {
+                                if name == request.promptNames.last { submit() }
+                                else if let idx = request.promptNames.firstIndex(of: name),
+                                        request.promptNames.indices.contains(idx + 1) {
+                                    focusedField = request.promptNames[idx + 1]
+                                }
+                            }
+                            .accessibilityLabel(name)
+                        }
+                    }
+
+                    if let previewText {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(localized: "Preview", bundle: L10n.bundle))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(WinnelStyle.displayText(previewText))
+                                .font(.system(.callout, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(WinnelStyle.paperEdge, lineWidth: 0.75))
+                        }
+                    } else if usesClipboard {
+                        Text(String(localized: "{{clipboard}} will be read and verified only when you click Copy Snippet.", bundle: L10n.bundle))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxHeight: 280)
+
+            HStack {
+                Spacer()
+                Button(String(localized: "Cancel", bundle: L10n.bundle)) {
+                    model.cancelSnippetPrompt(requestID: request.id)
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(String(localized: "Copy Snippet", bundle: L10n.bundle)) {
+                    submit()
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 460, idealWidth: 500)
+        .background(WinnelStyle.canvas)
+        .tint(WinnelStyle.accent)
+        .onAppear {
+            for name in request.promptNames where values[name] == nil {
+                values[name] = ""
+            }
+            focusedField = request.promptNames.first
+        }
+        .onChange(of: model.editorInvalidationGeneration) { _, _ in
+            model.cancelSnippetPrompt(requestID: request.id)
+            dismiss()
+        }
+        .onDisappear {
+            model.cancelSnippetPrompt(requestID: request.id)
+        }
+    }
+
+    private func submit() {
+        var filled: [String: String] = [:]
+        for name in request.promptNames {
+            filled[name] = values[name] ?? ""
+        }
+        let submitted = model.submitSnippetPrompt(requestID: request.id, values: filled)
+        if !submitted { model.cancelSnippetPrompt(requestID: request.id) }
+        dismiss()
+    }
+}
+
 /// Visual card for a local SavedSnippet in both Palette and Library views.
 struct SnippetCardView: View {
     let snippet: SavedSnippet
@@ -491,6 +659,7 @@ struct SnippetCardView: View {
     let isSelected: Bool
     var isRecentlyCopied = false
     var shortcutNumber: Int? = nil
+    var textScale: CGFloat = 1.0
     var height: CGFloat = 132
     var onSelect: () -> Void
     var onCopy: () -> Void
@@ -499,9 +668,13 @@ struct SnippetCardView: View {
 
     @State private var isHovered = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var usesClipboard: Bool {
         SnippetRenderer.containsClipboardPlaceholder(snippet.body)
+    }
+    private var hasPrompts: Bool {
+        !SnippetRenderer.promptNames(in: snippet.body).isEmpty
     }
 
     var body: some View {
@@ -513,31 +686,46 @@ struct SnippetCardView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(WinnelStyle.accent)
                         .accessibilityHidden(true)
-                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(snippet.title), query: query, font: .system(size: 12.5, weight: .semibold)))
-                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(snippet.title), query: query, font: .system(size: 12.5 * textScale, weight: .semibold)))
+                        .font(.system(size: 12.5 * textScale, weight: .semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                 }
-                Text(WinnelStyle.highlighted(WinnelStyle.displayText(snippet.body), query: query, font: .system(size: 11.5, design: .monospaced)))
-                    .font(.system(size: 11.5, design: .monospaced))
+                Text(WinnelStyle.highlighted(WinnelStyle.displayText(snippet.body), query: query, font: .system(size: 11.5 * textScale, design: .monospaced)))
+                    .font(.system(size: 11.5 * textScale, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(height > 140 ? 4 : 3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 HStack(spacing: 5) {
-                    if usesClipboard {
-                        Label(String(localized: "Uses clipboard", bundle: L10n.bundle), systemImage: "clipboard")
-                            .font(.system(size: 10, weight: .medium))
+                    if let folder = snippet.folder, !folder.isEmpty {
+                        Label(folder, systemImage: "folder")
+                            .font(.system(size: 10 * textScale, weight: .medium))
+                            .foregroundStyle(WinnelStyle.accent)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                            .background(WinnelStyle.accent.opacity(0.12), in: Capsule())
+                    }
+                    if hasPrompts {
+                        Label(String(localized: "Prompts", bundle: L10n.bundle), systemImage: "text.insert")
+                            .font(.system(size: 10 * textScale, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                    } else {
+                    }
+                    if usesClipboard {
+                        Label(String(localized: "Uses clipboard", bundle: L10n.bundle), systemImage: "clipboard")
+                            .font(.system(size: 10 * textScale, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if !hasPrompts && !usesClipboard && snippet.folder == nil {
                         Text(String(localized: "Template", bundle: L10n.bundle))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 10.5 * textScale, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
                     if let shortcutNumber, (1...9).contains(shortcutNumber) {
                         Text(verbatim: "⌘\(shortcutNumber)")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .font(.system(size: 10 * textScale, weight: .semibold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5).padding(.vertical, 1.5)
@@ -575,7 +763,10 @@ struct SnippetCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? WinnelStyle.accent : WinnelStyle.cardBorder(for: scheme), lineWidth: isSelected ? 2 : 0.75)
+                .strokeBorder(
+                    isSelected ? WinnelStyle.accent : (contrast == .increased ? Color.primary.opacity(0.45) : WinnelStyle.cardBorder(for: scheme)),
+                    lineWidth: isSelected ? (contrast == .increased ? 2.5 : 2) : (contrast == .increased ? 1.25 : 0.75)
+                )
         )
         .shadow(color: Color.black.opacity(scheme == .dark ? (isSelected ? 0.35 : 0.22) : (isSelected ? 0.12 : 0.05)), radius: isSelected ? 6 : 2, y: 1)
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -589,7 +780,7 @@ struct SnippetCardView: View {
             Button(String(localized: "Delete Snippet…", bundle: L10n.bundle), role: .destructive) { onDelete() }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "Snippet: \(WinnelStyle.displayText(snippet.title)). \(WinnelStyle.displayText(String(snippet.body.prefix(160))))", bundle: L10n.bundle))
+        .accessibilityLabel(snippetAccessibilityLabel)
         .accessibilityHint(String(localized: "Double-click or press Return to render and copy this snippet.", bundle: L10n.bundle))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityActions {
@@ -597,6 +788,21 @@ struct SnippetCardView: View {
             Button(String(localized: "Edit Snippet…", bundle: L10n.bundle)) { onEdit() }
             Button(String(localized: "Delete Snippet…", bundle: L10n.bundle)) { onDelete() }
         }
+    }
+
+    private var snippetAccessibilityLabel: String {
+        var parts = [String(localized: "Snippet: \(WinnelStyle.displayText(snippet.title))", bundle: L10n.bundle)]
+        if let folder = snippet.folder, !folder.isEmpty {
+            parts.append(String(localized: "Folder \(folder)", bundle: L10n.bundle))
+        }
+        if hasPrompts {
+            parts.append(String(localized: "Has interactive prompts", bundle: L10n.bundle))
+        }
+        if usesClipboard {
+            parts.append(String(localized: "Uses clipboard", bundle: L10n.bundle))
+        }
+        parts.append(WinnelStyle.displayText(String(snippet.body.prefix(160))))
+        return parts.joined(separator: ". ")
     }
 
     private func miniButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {

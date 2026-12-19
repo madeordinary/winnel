@@ -53,7 +53,7 @@ final class ManifestCodecAndSearchTests: XCTestCase {
 
         let encoded = try ManifestCodec.encode(state)
         XCTAssertTrue(ManifestCodec.isBinaryManifest(encoded))
-        XCTAssertEqual(encoded.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, 0x02]))
+        XCTAssertEqual(encoded.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, ManifestCodec.binaryFormatVersion]))
 
         let decoded = try ManifestCodec.decode(encoded)
         XCTAssertEqual(decoded, state)
@@ -76,11 +76,25 @@ final class ManifestCodecAndSearchTests: XCTestCase {
             XCTAssertEqual(error as? ManifestCodecError, .unsupportedVersion)
         }
 
-        // Future binary header byte (WNLM\x03) must report .unsupportedVersion.
-        let futureBinaryHeader = Data([0x57, 0x4E, 0x4C, 0x4D, 0x03]) + Data("bplist00".utf8)
+        // Future binary header byte (WNLM\x04) must report .unsupportedVersion.
+        let futureBinaryHeader = Data([0x57, 0x4E, 0x4C, 0x4D, 0x04]) + Data("bplist00".utf8)
         XCTAssertThrowsError(try ManifestCodec.decode(futureBinaryHeader)) { error in
             XCTAssertEqual(error as? ManifestCodecError, .unsupportedVersion)
         }
+
+        // Frozen immutable WNLM\x02 (UInt16 item flags) byte fixture produced under the c2ffbc6
+        // format (independent of the current WNLM\x03 encoder) must remain decodable verbatim.
+        let frozenV2Base64 = "V05MTQIAAAACAAAAAAAJAAAJAAAAAC0AAAkAAAABAAAAAAD0A4CAgAqAgID6AQAAAAAAAAAAAAABERERESIiMzNERFVVVVVVVQEADxEREREiIjMzRERVVVVVVVVBxYIUQAAAAAABQAVmcC12Mg5MZWdhY3kgdjIgaXRlbQ5MZWdhY3kgdjIgaXRlbRFjb20uZXhhbXBsZS5ub3RlcwVOb3RlcwAA"
+        let frozenV2Data = try XCTUnwrap(Data(base64Encoded: frozenV2Base64))
+        XCTAssertEqual(frozenV2Data.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, 0x02]))
+        XCTAssertTrue(ManifestCodec.isBinaryManifest(frozenV2Data))
+        let decodedLegacyV2 = try ManifestCodec.decode(frozenV2Data)
+        XCTAssertEqual(decodedLegacyV2.items.count, 1)
+        XCTAssertEqual(decodedLegacyV2.items[0].id, UUID(uuidString: "11111111-2222-3333-4444-555555555555"))
+        XCTAssertEqual(decodedLegacyV2.lastUserCopyID, UUID(uuidString: "11111111-2222-3333-4444-555555555555"))
+        XCTAssertEqual(decodedLegacyV2.items[0].textPreview, "Legacy v2 item")
+        XCTAssertEqual(decodedLegacyV2.items[0].source.bundleIdentifier, "com.example.notes")
+        XCTAssertTrue(decodedLegacyV2.items[0].isPinned)
 
         // Binary WNLM\x02 containing schemaVersion 3 in header must report .unsupportedVersion.
         let futureBinarySchema = Data([0x57, 0x4E, 0x4C, 0x4D, 0x02, 0x00, 0x00, 0x00, 0x03])

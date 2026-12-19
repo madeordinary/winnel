@@ -6,11 +6,11 @@ It is a native Swift app (SwiftUI and AppKit) that keeps everything on your Mac,
 
 ## What it does
 
-- **Find an earlier copy.** Press ⌥⌘V in any app (default on new installs; existing installs keep their saved shortcut, and the menu bar shows your active shortcut). A palette opens high on the screen your pointer is on, ready to type (including `#tag` exact tag search). Press Return to copy, then ⌘V where you want it. Shift-Return copies plain text without changing what was saved.
-- **Transform, annotate, and reuse locally.** Copy plain text transformed (case/whitespace, line sort/dedupe, pretty/minify JSON, tracking-parameter URL cleaning, URL-to-Markdown link, strip Markdown), attach encrypted notes and `#tags`, use single-step **Copy & Pin**, or keep explicit-copy local **Snippets** (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`) that expand only when you copy them from Winnel—never while typing in other apps.
-- **Keep what matters.** Pin an item, or save several as an ordered **stack**. Stacks live in the Library, where you can reorder, attach a source link, combine text and links into one block, or export to Markdown or JSON.
-- **Paste in order.** Start a queue from a selection or a stack; each ⌥⌘N (default on new installs; existing installs keep their saved shortcut, shown in the active queue menu) puts the next item on the clipboard from any app, and the menu bar shows your place (for example 2/4).
-- **Forget by default.** Recent copies are removed after 24 hours or 200 items (you can choose 1 hour, 7 days, or memory only). Pins, stacks and saved snippets stay until you remove them; adding a note or tag does not silently pin a recent copy.
+- **Find an earlier copy instantly.** Press ⌥⌘V in any app (default on new installs; existing installs keep their saved shortcut, and the menu bar shows your active shortcut). A palette opens high on the screen your pointer is on, ready to type with Search v2 operators (`app:`, `type:`, `tag:`, `stack:`, `has:note`, `has:tag`, `is:pinned`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`), `#tag` exact search, `#HEX` color search, typo-tolerant fuzzy matching, and a bounded RAM-only full-text index across up to 5,000 recent copies. Press Return to copy (or paste when opt-in Direct Paste is enabled), then ⌘V where you want it. Shift-Return toggles plain-text vs original formatting.
+- **Transform, annotate, and reuse locally.** Copy plain text transformed (case/whitespace, line sort/dedupe, pretty/minify JSON, tracking-parameter URL cleaning, URL-to-Markdown link, strip Markdown), attach encrypted custom **Titles**, notes, and `#tags`, use single-step **Copy & Pin** or copy-first **Copy & Delete**, arm **Ignore Next Copy** or **Remove Last Capture**, or organize explicit-copy local **Snippets** in **folders** with interactive **`{{prompt:Name}}`** arguments alongside `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}`—expanding only when you copy them from Winnel, never while typing in other apps.
+- **Keep what matters.** Pin an item, or save several as an ordered **stack**. Stacks live in the Library, where you can reorder, attach a source link, combine text and links into one block, or export to Markdown or JSON. Complete text and URL clips can also be dragged out in memory to other apps without writing temporary files to disk.
+- **Paste in order (or opt-in Direct Paste).** Start a queue from a selection or a stack; each ⌥⌘N puts the next item on the clipboard from any app, and the menu bar shows your place (for example 2/4). Optional **Two-Tier Direct Paste** (off by default in **Settings › Shortcuts**) defaults to a **Strict Allowlist** and offers an explicit **Safe Text Fields** opt-in using `Edit › Paste` menu dispatch—while always blocking terminals, password managers, secure fields, integrated terminals, and focus changes.
+- **Forget by default.** Recent copies are removed after 24 hours or 200 items (configurable up to 1 hour, 24 hours, 7 days, 30 days, 90 days, or memory only, and 200 / 500 / 1,000 / 5,000 recent copies with optional move-existing-to-top deduplication). Pins, stacks and saved snippets stay until you remove them; adding a title, note or tag does not silently pin a recent copy.
 
 Winnel never changes how ⌘V works. A short "Copied" pop-up under the menu bar confirms each copy without showing what you copied.
 
@@ -32,13 +32,15 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 | Action | Keys |
 |---|---|
 | Open the palette | ⌥⌘V (default on new installs; change it in Settings) |
-| Move through results | ↑ ↓ ← → |
+| Move through results / next & previous | ↑ ↓ ← → or ⌃N / ⌃P (Home / End jump to first / last) |
+| Multi-select cards | ⌘-click, ⇧Arrows, or Space (when grid is focused) |
+| Focus search bar | ⌘F |
 | Switch tabs (Pinned, History, All, Snippets, Stacks) | ⌘[ / ⌘] |
-| Copy (or expand Snippet) / Copy as plain text | Return / ⇧Return |
-| All actions for the selection | ⌘K |
-| Quick copy visible items 1–9 | ⌘1–⌘9 |
+| Copy (or Paste / expand Snippet) / Toggle plain vs original format | Return / ⇧Return |
+| All actions (with live filter) | ⌘K |
+| Quick copy or paste visible items 1–9 | ⌘1–⌘9 |
 | Toggle preview panel | ⌘Y |
-| Save as stack, Pin, Export, Combine | ⌘S, ⌘P, ⌘E, ⌘M |
+| Save as stack, Pin, Export, Combine, Delete | ⌘S, ⌘P, ⌘E, ⌘M, ⌘⌫ |
 | Next queue item, from any app | ⌥⌘N (default on new installs; change it in Settings) |
 | Move an item in a stack | ⌥⌘↑ ⌥⌘↓ |
 | Close | Esc |
@@ -56,7 +58,7 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 - Press **`⌥⌘V`** from any app to open the Quick Palette on the display your pointer is on.
 - Start typing immediately to search across clip text, notes, and `#tags`.
 - Use the top pills (**Pinned**, **History**, **All**, **Snippets**, and your **Saved Stacks**) or press **`⌘[`** / **`⌘]`** to switch views, and use the filter menus to narrow by content type, source app, or tag.
-- Press **`Return`** (or **`⌘1`–`⌘9`**) to place the selected item on the clipboard, then press **`⌘V`** where you want to paste it. Press **`⇧Return`** to copy as plain text without altering the stored rich clip. Press **`⌘Y`** to toggle the preview pane.
+- Press **`Return`** (or **`⌘1`–`⌘9`**) to copy the selected item (or send a paste request when opt-in Direct Paste is enabled), then press **`⌘V`** if you copied manually. Press **`⇧Return`** to toggle plain-text vs original formatting without altering the stored rich clip. Press **`⌘Y`** to toggle the preview pane.
 
 ### 3. Transform text & Copy & Pin
 - Select a clip and press **`⌘K`** (or right-click the card, or use the Library inspector) to open its actions:
@@ -74,8 +76,9 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 
 ### 5. Local Snippets (Quick Templates)
 - Switch to the **Snippets** tab in the Palette or Library to create and organize reusable text templates (email sign-offs, commands, checklists, replies).
-- Snippets support four placeholders that expand when you copy the snippet:
+- Snippets can be grouped into optional **folders** and support five placeholders that expand when you copy the snippet:
   - `{{date}}`, `{{time}}`, `{{datetime}}` — current local date/time
+  - `{{prompt:Name}}` — interactive fill-in arguments requested in a local sheet before copying
   - `{{clipboard}}` — current clipboard plain text (respects your app exclusions and concealed/private clipboard rules)
 - Press **`Return`** or **`⌘1`–`⌘9`** in the Snippets tab to expand and copy a snippet, then press **`⌘V`** to paste. Snippets never monitor keystrokes or auto-type in other apps.
 
@@ -92,7 +95,7 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 
 ## Status
 
-This is v0.2 (Wave 1 + Phase 1 hardening on the local-only roadmap). The automated offline test suite (run with network access denied), the English localization catalog check, the packaging checks, and 58 light/dark/accessibility synthetic renders pass, and earlier builds have been exercised natively with synthetic data. Full native checks of keyboard and VoiceOver use, the floating panel's focus and glass on each macOS version, and an observed end-to-end Sparkle update between two signed releases remain open. Direct paste into other apps stays off until specific apps are verified; Winnel copies and you press ⌘V.
+This is v0.3.0-dev (Phase 2: storage v2 binary manifest, Search v2 + bounded RAM full-text index, opt-in Two-Tier Direct Paste, Snippet folders & `{{prompt:Name}}` arguments, Plain Text by Default, Ignore Next Copy, Copy & Delete, accessibility polish, and Homebrew Cask template). The automated offline test suite (run with network access denied), the 6,000-item Release stress benchmark, the English localization catalog check, packaging checks, and synthetic offscreen renders pass. Full native checks of keyboard and VoiceOver use, live third-party Direct Paste empirical trials (declared empirical compatibility set remains `[]`), the floating panel's focus and glass on each macOS version, and an observed end-to-end Sparkle update between two signed releases remain open.
 
 The [verification summary](docs/verification.md), [requirement evidence](docs/requirement-evidence.md), [comparison](docs/comparison.md), and [changelog](CHANGELOG.md) record what has and hasn't been observed. The [design direction](docs/ui-revamp.md) explains the interface choices, and [SECURITY.md](SECURITY.md) covers vulnerability reporting and release verification.
 

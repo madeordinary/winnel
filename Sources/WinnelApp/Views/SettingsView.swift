@@ -25,6 +25,8 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
     let section: SettingsSection
     @State private var exclusion = ""
+    @State private var directPasteAllowEntry = ""
+    @State private var directPasteDenyEntry = ""
     @State private var clearing: ClearAction?
     @State private var pendingClearWindow: ClearRecentWindow?
     @State private var pendingRetention: Retention?
@@ -71,7 +73,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 620, height: 560)
+        .frame(minWidth: 580, idealWidth: 640, minHeight: 480, idealHeight: 580)
         .tint(WinnelStyle.accent)
         .onAppear { model.refreshClipboardAccessStatus() }
         .alert(clearTitle, isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } })) {
@@ -111,8 +113,12 @@ struct SettingsView: View {
                 }
                 LabeledContent(String(localized: "Status", bundle: L10n.bundle)) {
                     HStack(spacing: 10) {
-                        Label { Text(model.captureState.label) } icon: { Circle().fill(model.captureState == .active ? Color.green : Color.secondary).frame(width: 7, height: 7) }
-                            .accessibilityLabel(String(localized: "Capture status: \(model.captureState.label)", bundle: L10n.bundle))
+                        HStack(spacing: 6) {
+                            CaptureStatusIndicator(captureState: model.captureState)
+                            Text(model.captureState.label)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(String(localized: "Capture status: \(model.captureState.label)", bundle: L10n.bundle))
                         if model.lifecycleSuspended || model.captureState == .paused {
                             Button(String(localized: "Resume", bundle: L10n.bundle)) { if model.lifecycleSuspended { model.endSuspensionFromUser() } else { model.resumeCaptureFromUser() } }
                         } else {
@@ -241,21 +247,110 @@ struct SettingsView: View {
             }
         case .shortcuts:
             Section {
-                if model.directPasteAvailable {
-                    Picker(String(localized: "Return action", bundle: L10n.bundle), selection: setting(\.defaultAction)) { Text(String(localized: "Copy", bundle: L10n.bundle)).tag(ItemAction.copy); Text(String(localized: "Paste", bundle: L10n.bundle)).tag(ItemAction.paste) }
-                    Toggle(String(localized: "Enable direct paste in compatible apps", bundle: L10n.bundle), isOn: setting(\.directPasteEnabled))
-                    LabeledContent(model.accessibilityGranted ? String(localized: "Accessibility available", bundle: L10n.bundle) : String(localized: "Accessibility unavailable — Copy still works", bundle: L10n.bundle)) {
-                        Button(String(localized: "Accessibility settings…", bundle: L10n.bundle)) { model.requestAccessibility() }
+                Toggle(isOn: Binding(
+                    get: { model.state.settings.effectivePlainTextByDefault },
+                    set: { enabled in model.updateSettings { $0.plainTextByDefault = enabled } }
+                )) {
+                    Text(String(localized: "Copy and paste as plain text by default", bundle: L10n.bundle))
+                    Text(String(localized: "Applies to text, rich text and links. Images and file references keep their original format. Press Shift-Return to copy the original format.", bundle: L10n.bundle))
+                }
+                Toggle(isOn: setting(\.directPasteEnabled)) {
+                    Text(String(localized: "Enable direct paste (opt-in)", bundle: L10n.bundle))
+                    Text(String(localized: "Off by default. When disabled or when a target isn’t verified, Winnel copies safely for manual Command-V.", bundle: L10n.bundle))
+                }
+                Picker(String(localized: "Return action", bundle: L10n.bundle), selection: setting(\.defaultAction)) {
+                    Text(String(localized: "Copy", bundle: L10n.bundle)).tag(ItemAction.copy)
+                    Text(String(localized: "Paste", bundle: L10n.bundle)).tag(ItemAction.paste)
+                }
+                .disabled(!model.directPasteAvailable)
+                if model.state.settings.directPasteEnabled {
+                    Picker(String(localized: "Direct paste mode", bundle: L10n.bundle), selection: Binding(
+                        get: { model.state.settings.effectiveDirectPasteMode },
+                        set: { mode in model.updateSettings { $0.directPasteMode = mode } }
+                    )) {
+                        ForEach(DirectPasteMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
                     }
-                } else {
-                    LabeledContent(String(localized: "Return action", bundle: L10n.bundle), value: String(localized: "Copy", bundle: L10n.bundle))
+                    LabeledContent(model.accessibilityGranted
+                                   ? String(localized: "Accessibility available", bundle: L10n.bundle)
+                                   : String(localized: "Accessibility unavailable — Copy still works", bundle: L10n.bundle)) {
+                        HStack(spacing: 8) {
+                            Button(String(localized: "Request Access…", bundle: L10n.bundle)) { model.requestAccessibility() }
+                            Button(String(localized: "Open Settings…", bundle: L10n.bundle)) { openAccessibilitySettings() }
+                        }
+                    }
+                    if model.state.settings.effectiveDirectPasteMode == .strictAllowlist, !model.postEventAccessGranted {
+                        Text(String(localized: "Winnel prefers each app’s Edit › Paste menu item. Allowlisted apps without a standard Paste menu item also require macOS Post Event access.", bundle: L10n.bundle))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             } header: {
                 Text(String(localized: "Copy and paste", bundle: L10n.bundle))
             } footer: {
-                Text(model.directPasteAvailable
-                     ? String(localized: "Winnel revalidates the app, process, window and focused control. Secure fields, terminals and uncertain targets use manual Copy. Queue Next validates your current target each time and sends no Tab or Return. Ordinary Command-V is unchanged.", bundle: L10n.bundle)
-                     : String(localized: "Direct paste is not available yet: no app has been verified for it. Return copies the selected item; then press Command-V where you want it. Winnel does not ask for Accessibility permission until direct paste can work.", bundle: L10n.bundle))
+                Text(String(localized: "Strict allowlist only pastes into apps you explicitly allow below. Safe text fields (opt-in) also allows single-line editable text controls in non-terminal apps via Edit › Paste only. Terminals, password managers, secure fields, integrated terminals and focus changes always fall back to manual Copy. No third-party app is pre-declared compatible without live trials; test each allowlisted app carefully.", bundle: L10n.bundle))
+            }
+            if model.state.settings.directPasteEnabled {
+                Section {
+                    ForEach(model.effectiveDirectPasteAllowlist.sorted(), id: \.self) { identifier in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(appName(identifier) ?? identifier)
+                                if appName(identifier) != nil { Text(identifier).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                            }
+                            Spacer()
+                            Button { model.removeDirectPasteAllowlistBundle(identifier) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(String(localized: "Remove \(appName(identifier) ?? identifier) from direct paste allowlist", bundle: L10n.bundle))
+                        }
+                    }
+                    if model.effectiveDirectPasteAllowlist.isEmpty {
+                        Text(String(localized: "No allowlisted apps yet.", bundle: L10n.bundle)).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button(String(localized: "Add App…", bundle: L10n.bundle), action: chooseDirectPasteAllowApp)
+                        TextField(String(localized: "Or type a bundle identifier, e.g. com.apple.TextEdit", bundle: L10n.bundle), text: $directPasteAllowEntry)
+                            .labelsHidden()
+                            .accessibilityLabel(String(localized: "Direct paste allowlist bundle identifier", bundle: L10n.bundle))
+                            .onSubmit(addDirectPasteAllowEntry)
+                        Button(String(localized: "Add", bundle: L10n.bundle), action: addDirectPasteAllowEntry)
+                            .disabled(directPasteAllowEntry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } header: {
+                    Text(String(localized: "Direct paste allowlist", bundle: L10n.bundle))
+                } footer: {
+                    Text(String(localized: "Allowlisted apps support single-line, multi-line and media direct paste after AX verification. Terminals, password managers and Winnel can never be allowlisted.", bundle: L10n.bundle))
+                }
+                Section {
+                    ForEach(model.state.settings.effectiveDirectPasteDenylist.sorted(), id: \.self) { identifier in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(appName(identifier) ?? identifier)
+                                if appName(identifier) != nil { Text(identifier).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                            }
+                            Spacer()
+                            Button { model.removeDirectPasteDenylistBundle(identifier) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(String(localized: "Remove \(appName(identifier) ?? identifier) from direct paste denylist", bundle: L10n.bundle))
+                        }
+                    }
+                    if model.state.settings.effectiveDirectPasteDenylist.isEmpty {
+                        Text(String(localized: "No custom direct paste exclusions.", bundle: L10n.bundle)).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button(String(localized: "Add App…", bundle: L10n.bundle), action: chooseDirectPasteDenyApp)
+                        TextField(String(localized: "Or type a bundle identifier, e.g. com.example.app", bundle: L10n.bundle), text: $directPasteDenyEntry)
+                            .labelsHidden()
+                            .accessibilityLabel(String(localized: "Direct paste denylist bundle identifier", bundle: L10n.bundle))
+                            .onSubmit(addDirectPasteDenyEntry)
+                        Button(String(localized: "Add", bundle: L10n.bundle), action: addDirectPasteDenyEntry)
+                            .disabled(directPasteDenyEntry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } header: {
+                    Text(String(localized: "Never direct paste into", bundle: L10n.bundle))
+                } footer: {
+                    Text(String(localized: "Separate from Capture privacy exclusions. Apps listed here always fall back to manual Copy even in Safe text fields mode.", bundle: L10n.bundle))
+                }
             }
             Section {
                 ShortcutSettingsView(model: model)
@@ -279,6 +374,14 @@ struct SettingsView: View {
                 )) {
                     Text(String(localized: "High center (remembered per display)", bundle: L10n.bundle)).tag(false)
                     Text(String(localized: "Near pointer", bundle: L10n.bundle)).tag(true)
+                }
+                Picker(String(localized: "Interface text size", bundle: L10n.bundle), selection: Binding(
+                    get: { model.state.settings.effectiveInterfaceTextSize },
+                    set: { size in model.updateSettings { $0.interfaceTextSize = size } }
+                )) {
+                    ForEach(InterfaceTextSize.allCases, id: \.self) { size in
+                        Text(size.label).tag(size)
+                    }
                 }
                 Toggle(String(localized: "Show floating queue card", bundle: L10n.bundle), isOn: Binding(
                     get: { model.state.settings.effectiveShowFloatingQueueCard },
@@ -345,6 +448,37 @@ struct SettingsView: View {
         var settings = model.state.settings; settings.excludedBundleIdentifiers.formUnion(identifiers); model.updateSettings(settings)
     }
     private func addExclusion() { let identifier = exclusion.trimmingCharacters(in: .whitespacesAndNewlines); guard !identifier.isEmpty else { return }; var settings = model.state.settings; settings.excludedBundleIdentifiers.insert(identifier); model.updateSettings(settings); exclusion = "" }
+    private func chooseDirectPasteAllowApp() {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.application]; panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true); panel.prompt = String(localized: "Allow", bundle: L10n.bundle); panel.message = String(localized: "Choose apps to allow for Direct Paste.", bundle: L10n.bundle)
+        guard panel.runModal() == .OK else { return }
+        let identifiers = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
+        guard !identifiers.isEmpty else { model.status = String(localized: "That app has no bundle identifier.", bundle: L10n.bundle); return }
+        for id in identifiers { _ = model.addDirectPasteAllowlistBundle(id) }
+    }
+    private func addDirectPasteAllowEntry() {
+        if model.addDirectPasteAllowlistBundle(directPasteAllowEntry) { directPasteAllowEntry = "" }
+    }
+    private func chooseDirectPasteDenyApp() {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.application]; panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true); panel.prompt = String(localized: "Block", bundle: L10n.bundle); panel.message = String(localized: "Choose apps that should never receive Direct Paste.", bundle: L10n.bundle)
+        guard panel.runModal() == .OK else { return }
+        let identifiers = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
+        guard !identifiers.isEmpty else { model.status = String(localized: "That app has no bundle identifier.", bundle: L10n.bundle); return }
+        for id in identifiers { _ = model.addDirectPasteDenylistBundle(id) }
+    }
+    private func addDirectPasteDenyEntry() {
+        if model.addDirectPasteDenylistBundle(directPasteDenyEntry) { directPasteDenyEntry = "" }
+    }
+    private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+           NSWorkspace.shared.open(url) {
+            return
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
+            NSWorkspace.shared.open(url)
+        }
+    }
     private var clearTitle: String { switch clearing { case .recent: String(localized: "Clear Recent?", bundle: L10n.bundle); case .all: String(localized: "Delete all Winnel data?", bundle: L10n.bundle); case .clipboard: String(localized: "Clear the current system clipboard?", bundle: L10n.bundle); case nil: "" } }
     private var clearButton: String { switch clearing { case .recent: String(localized: "Clear Recent", bundle: L10n.bundle); case .all: String(localized: "Delete All Data", bundle: L10n.bundle); case .clipboard: String(localized: "Clear clipboard", bundle: L10n.bundle); case nil: "" } }
     private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins, saved stacks and saved snippets remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, notes, tags, stacks, saved snippets, indexes, previews and pending queues from Winnel. Settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }

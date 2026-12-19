@@ -57,7 +57,7 @@ extension NSScreen {
 /// What a successful Winnel write reports. It never carries clipboard content, so nothing
 /// copied appears outside the palette (for example during screen sharing).
 enum CopyFeedback: Equatable {
-    case copied, copiedPlain, pasteSent, queueStep(Int, Int), queuePasteSent(Int, Int), queueFinished(Int)
+    case copied, copiedPlain, pasteSent, pasteTimedOut, queueStep(Int, Int), queuePasteSent(Int, Int), queueFinished(Int)
 }
 
 /// A short "Copied" pop-up under the menu bar, where macOS shows its own status pop-ups. It never
@@ -73,7 +73,7 @@ enum CopyFeedback: Equatable {
 
     func show(_ feedback: CopyFeedback) {
         let content = Self.content(feedback)
-        hosting.rootView = FeedbackPill(title: content.title, detail: content.detail, symbol: content.symbol)
+        hosting.rootView = FeedbackPill(title: content.title, detail: content.detail, symbol: content.symbol, isWarning: feedback == .pasteTimedOut)
         let size = hosting.fittingSize
         let panel = self.panel ?? makePanel()
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
@@ -90,7 +90,8 @@ enum CopyFeedback: Equatable {
             .announcement: [content.title, content.detail].filter { !$0.isEmpty }.joined(separator: ". "),
             .priority: NSAccessibilityPriorityLevel.high.rawValue
         ])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        let displayDuration: TimeInterval = feedback == .pasteTimedOut ? 2.5 : 1.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + displayDuration) { [weak self] in
             guard let self, self.generation == current, let panel = self.panel else { return }
             if reduceMotion { panel.orderOut(nil); return }
             NSAnimationContext.runAnimationGroup({ $0.duration = 0.2; panel.animator().alphaValue = 0 }) { [weak self] in
@@ -120,6 +121,7 @@ enum CopyFeedback: Equatable {
         case .copied: (String(localized: "Copied", bundle: L10n.bundle), String(localized: "Paste with ⌘V", bundle: L10n.bundle), "checkmark")
         case .copiedPlain: (String(localized: "Copied as plain text", bundle: L10n.bundle), String(localized: "Formatting removed", bundle: L10n.bundle), "textformat")
         case .pasteSent: (String(localized: "Paste sent", bundle: L10n.bundle), "", "arrow.down.doc")
+        case .pasteTimedOut: (String(localized: "Paste timed out", bundle: L10n.bundle), String(localized: "Check destination before pasting again", bundle: L10n.bundle), "exclamationmark.triangle.fill")
         case let .queueStep(position, count): (String(localized: "Copied \(position) of \(count)", bundle: L10n.bundle), String(localized: "Paste with ⌘V", bundle: L10n.bundle), "square.stack")
         case let .queuePasteSent(position, count): (String(localized: "Paste sent \(position) of \(count)", bundle: L10n.bundle), "", "square.stack")
         case let .queueFinished(count): (String(localized: "Queue finished", bundle: L10n.bundle), L10n.itemCount(count), "checkmark")
@@ -131,10 +133,11 @@ struct FeedbackPill: View {
     let title: String
     let detail: String
     let symbol: String
+    var isWarning = false
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: symbol).font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-                .frame(width: 24, height: 24).background(Color.accentColor, in: Circle())
+                .frame(width: 24, height: 24).background(isWarning ? Color.orange : Color.accentColor, in: Circle())
             Text(title).font(.system(size: 13, weight: .semibold))
             if !detail.isEmpty { Text(detail).font(.system(size: 13)).foregroundStyle(.secondary) }
         }

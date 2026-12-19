@@ -116,10 +116,55 @@ actor LibraryRepository {
         try Task.checkCancellation()
         return payload
     }
-    /// Reads searchable plain text for a single live item inside the repository FIFO, then immediately
-    /// releases the FIFO so coalescing background search hydration never starves captures or copies.
+    enum CopyAndDeletePayloadResult {
+        case authorized(ClipPayload)
+        case missing
+        case stale
+        case becameSaved
+        case savedReferencesChanged
+    }
+    /// Atomically verifies inside the repository FIFO that the item is live, matches its exact
+    /// occurrence token, and matches either unsaved status or the reviewed saved-deletion approval
+    /// BEFORE reading the payload for Copy & Delete (preventing clipboard writes on stale approvals).
+    func payloadForCopyAndDelete(
+        _ id: UUID,
+        occurrence: ItemOccurrence,
+        savedApproval: (wasPinned: Bool, affectedStackIDs: Set<UUID>)?
+    ) async throws -> CopyAndDeletePayloadResult {
+        await acquire(); defer { release() }
+        try Task.checkCancellation()
+        func evaluateAuthorization() -> CopyAndDeletePayloadResult? {
+            guard let live = state.items.first(where: { $0.id == id }) else { return .missing }
+            guard live.occurrenceToken == occurrence else { return .stale }
+            if let approval = savedApproval {
+                let liveStacks = Set(state.affectedStacks(for: id).map(\.id))
+                guard live.isPinned == approval.wasPinned, liveStacks == approval.affectedStackIDs else {
+                    return .savedReferencesChanged
+                }
+            } else if state.isSaved(id) {
+                return .becameSaved
+            }
+            return nil
+        }
+        if let rejection = evaluateAuthorization() { return rejection }
+        await beforePayloadRead?(id)
+        try Task.checkCancellation()
+        if let rejection = evaluateAuthorization() { return rejection }
+        let payload: ClipPayload
+        do { payload = try await payloadUnlocked(id) } catch { noteFailure(error, payloadID: id); throw error }
+        try Task.checkCancellation()
+        return .authorized(payload)
+    }
+    /// Reads searchable plain text and authoritative URL metadata for a single live item inside
+    /// the repository FIFO, then immediately releases the FIFO so coalescing background search
+    /// hydration never starves captures or copies.
     /// Returns `nil` harmlessly when the item expired or was deleted; fails closed on vault corruption.
-    func payloadTextForSearch(_ id: UUID) async throws -> (text: String?, revision: Int)? {
+    func snippetMatchesInFIFO(_ expected: SavedSnippet) async -> Bool {
+        await acquire(); defer { release() }
+        guard writeAuthorization == .granted else { return false }
+        return state.effectiveSnippets.first(where: { $0.id == expected.id }) == expected
+    }
+    func payloadTextForSearch(_ id: UUID) async throws -> (text: String?, plainText: String?, explicitURL: String?, revision: Int)? {
         await acquire(); defer { release() }
         try Task.checkCancellation()
         guard state.items.contains(where: { $0.id == id }) else { return nil }
@@ -130,7 +175,134 @@ actor LibraryRepository {
         let payload: ClipPayload
         do { payload = try await payloadUnlocked(id) } catch { noteFailure(error, payloadID: id); throw error }
         try Task.checkCancellation()
-        return (payload.searchableText, readRevision)
+        let validatedFullURL: String? = payload.explicitURLString.flatMap { raw in
+            guard LocalLinkInfo.validatedOpenURL(raw) != nil else { return nil }
+            let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return (payload.searchableText, payload.plainText, validatedFullURL, readRevision)
+    }
+    /// Non-blocking, zero-rewrite in-memory backfill for legacy `.url` items lacking v2 metadata.
+    /// Reads each legacy URL payload in its own brief FIFO transaction (so foreground captures never
+    /// stall or drop), then revalidates exact occurrences and applies the derived metadata strictly
+    /// in memory — untouched v1 vaults keep byte-identical ciphertext on disk until the next ordinary
+    /// persistent save naturally commits the enriched metadata.
+    func backfillLegacyURLMetadataIfNeeded(
+        isStillAuthorized: @Sendable () async -> Bool = { true }
+    ) async throws -> RepositorySnapshot? {
+        let candidates: [(id: UUID, occurrence: ItemOccurrence)]
+        do {
+            await acquire(); defer { release() }
+            guard writeAuthorization == .granted, await isStillAuthorized(), !Task.isCancelled else { return nil }
+            candidates = state.items
+                .filter { $0.kind == .url && $0.singleLineDirectPasteEligible == nil }
+                .map { ($0.id, $0.occurrenceToken) }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        struct BackfillMetadata {
+            let id: UUID
+            let occurrence: ItemOccurrence
+            let searchText: String
+            let searchTextTruncated: Bool?
+            let explicitURL: String?
+            let singleLineEligible: Bool
+            let plainSingleLineEligible: Bool
+            let hasEmbeddedImage: Bool
+            let searchTextSynthesized: Bool
+        }
+        var updates: [BackfillMetadata] = []
+        updates.reserveCapacity(candidates.count)
+        // Maintain a revision-bound ID->index map across per-item FIFO reads so large legacy
+        // backfills stay strictly O(N) rather than quadratic.
+        var cachedIndexRevision = -1
+        var indexByID: [UUID: Int] = [:]
+
+        for candidate in candidates {
+            guard await isStillAuthorized(), !Task.isCancelled else { return nil }
+            let payload: ClipPayload?
+            do {
+                await acquire(); defer { release() }
+                guard writeAuthorization == .granted, await isStillAuthorized(), !Task.isCancelled else { return nil }
+                if cachedIndexRevision != revision {
+                    indexByID = Dictionary(uniqueKeysWithValues: state.items.enumerated().map { ($1.id, $0) })
+                    cachedIndexRevision = revision
+                }
+                guard let liveIdx = indexByID[candidate.id],
+                      state.items.indices.contains(liveIdx),
+                      state.items[liveIdx].id == candidate.id,
+                      state.items[liveIdx].occurrenceToken == candidate.occurrence,
+                      state.items[liveIdx].kind == .url,
+                      state.items[liveIdx].singleLineDirectPasteEligible == nil else {
+                    continue
+                }
+                do { payload = try await payloadUnlocked(candidate.id) } catch { noteFailure(error, payloadID: candidate.id); throw error }
+            }
+            guard let payload else { continue }
+            let text = payload.searchableText ?? ""
+            let bounded = ClipboardItem.boundedUTF8(text, maxUTF8Bytes: ClipboardItem.maxSearchTextUTF8Bytes, maxCharacters: ClipboardItem.maxSearchTextCharacters)
+            updates.append(BackfillMetadata(
+                id: candidate.id,
+                occurrence: candidate.occurrence,
+                searchText: bounded.text,
+                searchTextTruncated: bounded.truncated ? true : nil,
+                explicitURL: ClipboardItem.normalizedStoredExplicitURL(payload.explicitURLString),
+                singleLineEligible: PastePolicy.isSingleLineTextPayload(payload),
+                plainSingleLineEligible: payload.isPlainTextByDefaultSingleLineEligible(kind: .url),
+                hasEmbeddedImage: payload.hasEmbeddedImage,
+                searchTextSynthesized: payload.hasSynthesizedSearchText
+            ))
+        }
+        guard !updates.isEmpty else { return nil }
+
+        await acquire(); defer { release() }
+        guard writeAuthorization == .granted, await isStillAuthorized(), !Task.isCancelled else { return nil }
+        // Budget string-field expansion (`searchText` + `explicitURL`) against BOTH the 32 MiB
+        // manifest ceiling AND remaining total vault storage/staging headroom so backfilling
+        // thousands of legacy URLs near the 2 GiB vault cap can never block subsequent deletions.
+        let existingManifestBytes = (try? ManifestCodec.encode(state.persistentSnapshot()).count) ?? 0
+        let manifestTargetBudget = max(0, (vaultLimits.manifestBytes * 3) / 4)
+        let manifestHeadroom = max(0, manifestTargetBudget - existingManifestBytes)
+        let currentVaultUsage = (try? await vault.usageBytes()) ?? vaultLimits.totalBytes
+        // Recheck authorization across the `vault.usageBytes()` suspension point before mutating state.
+        guard writeAuthorization == .granted, await isStillAuthorized(), !Task.isCancelled else { return nil }
+        // Atomic commit stages the new manifest beside the existing vault files and may upgrade
+        // legacy v2 UInt16 flags to v3 UInt32 flags (+2 bytes/item).
+        let stagingReserve = existingManifestBytes + (state.items.count * 2) + 65_536
+        let storageHeadroom = max(0, (vaultLimits.totalBytes - currentVaultUsage - stagingReserve) / 2)
+        var remainingStringHeadroom = min(manifestHeadroom, storageHeadroom)
+        let updatesByID = Dictionary(uniqueKeysWithValues: updates.map { ($0.id, $0) })
+        var changed = false
+        for index in state.items.indices {
+            let id = state.items[index].id
+            guard let update = updatesByID[id],
+                  state.items[index].occurrenceToken == update.occurrence,
+                  state.items[index].kind == .url,
+                  state.items[index].singleLineDirectPasteEligible == nil else {
+                continue
+            }
+            let addedSearchBytes = max(0, update.searchText.utf8.count - state.items[index].searchText.utf8.count)
+            let addedURLBytes = update.explicitURL.map { $0.utf8.count + 4 } ?? 0
+            let totalAdded = addedSearchBytes + addedURLBytes
+            if totalAdded <= remainingStringHeadroom {
+                state.items[index].searchText = update.searchText
+                state.items[index].searchTextTruncated = update.searchTextTruncated
+                state.items[index].explicitURL = update.explicitURL
+                remainingStringHeadroom -= totalAdded
+            } else {
+                // Keep existing compact `searchText` and mark truncated so RAM FullTextSearchIndex
+                // hydrates it on demand without pushing the manifest toward the 32 MiB cap.
+                state.items[index].searchTextTruncated = true
+            }
+            state.items[index].singleLineDirectPasteEligible = update.singleLineEligible
+            state.items[index].plainTextSingleLineDirectPasteEligible = update.plainSingleLineEligible
+            state.items[index].hasEmbeddedImage = update.hasEmbeddedImage
+            state.items[index].searchTextSynthesized = update.searchTextSynthesized
+            changed = true
+        }
+        guard changed else { return nil }
+        revision += 1
+        return .init(state: state, usage: (try? await vault.usageBytes()) ?? 0, revision: revision)
     }
     func load(now: Date, allowInteractiveKey: Bool = false) async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
@@ -151,6 +323,11 @@ actor LibraryRepository {
             }
             guard loaded.isStructurallyValid(maxPayloadBytes: max(vaultLimits.payloadBytes, CapturePolicy.maxByteLimit)) else {
                 throw VaultError.corruptData
+            }
+            // Sanitize stored `explicitURL` hints in memory rather than rejecting the vault if URL
+            // validation rules tighten in a future release or OS update.
+            for index in loaded.items.indices {
+                loaded.items[index].explicitURL = ClipboardItem.normalizedStoredExplicitURL(loaded.items[index].explicitURL)
             }
             let diskState = loaded
             // Reopening after a recoverable failure is not a new session. Keep RAM-only
@@ -379,7 +556,20 @@ actor LibraryRepository {
         let text = payload.searchableText ?? ""
         let image = kind == .image ? payload.representations.first { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) } : nil
         let preview = image.map { CapturePolicy().imageDescriptor($0.data, type: $0.type) ?? "Image" } ?? text
-        let item = ClipboardItem(copiedAt: now, source: source, kind: kind, textPreview: preview, searchText: text, payloadByteCount: encoded.count, fingerprint: payload.fingerprint)
+        let item = ClipboardItem(
+            copiedAt: now,
+            source: source,
+            kind: kind,
+            textPreview: preview,
+            searchText: text,
+            payloadByteCount: encoded.count,
+            fingerprint: payload.fingerprint,
+            explicitURL: payload.explicitURLString,
+            singleLineDirectPasteEligible: PastePolicy.isSingleLineTextPayload(payload),
+            plainTextSingleLineDirectPasteEligible: payload.isPlainTextByDefaultSingleLineEligible(kind: kind),
+            hasEmbeddedImage: payload.hasEmbeddedImage,
+            searchTextSynthesized: payload.hasSynthesizedSearchText
+        )
         var candidate = state
         let ingestion = try candidate.ingest(item, now: now, sessionRetainedIDs: sessionIDs)
         if candidate.settings.retention == .ramOnly {

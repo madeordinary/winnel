@@ -455,4 +455,374 @@ final class PlatformTests: XCTestCase {
         let cocoaRTF = Data("{\\rtf1\\ansi\\pardeftab720\\chcbpat2\\strokewidth0\\dn2 Hello Cocoa}".utf8)
         XCTAssertEqual(policy.plainTextFromSafeRTF(cocoaRTF), "Hello Cocoa")
     }
+
+    private final class SyntheticAXNode {
+        let id: String
+        var menuBar: SyntheticAXNode?
+        var childrenResult: (AXError, [SyntheticAXNode]?)
+        var cmdCharResult: (AXAttributeReadStatus, String?)
+        var cmdModifiersResult: (AXError, Int?)
+        var cmdVirtualKeyResult: (AXError, Int?)
+        var enabledResult: (AXError, Bool?)
+        var enabledDelayMs: Int
+        init(
+            id: String,
+            menuBar: SyntheticAXNode? = nil,
+            childrenResult: (AXError, [SyntheticAXNode]?) = (.attributeUnsupported, nil),
+            cmdCharResult: (AXAttributeReadStatus, String?) = (.unsupported, nil),
+            cmdModifiersResult: (AXError, Int?) = (.attributeUnsupported, nil),
+            cmdVirtualKeyResult: (AXError, Int?) = (.attributeUnsupported, nil),
+            enabledResult: (AXError, Bool?) = (.success, true),
+            enabledDelayMs: Int = 0
+        ) {
+            self.id = id
+            self.menuBar = menuBar
+            self.childrenResult = childrenResult
+            self.cmdCharResult = cmdCharResult
+            self.cmdModifiersResult = cmdModifiersResult
+            self.cmdVirtualKeyResult = cmdVirtualKeyResult
+            self.enabledResult = enabledResult
+            self.enabledDelayMs = enabledDelayMs
+        }
+    }
+
+    private struct SyntheticAXMenuReader: PasteMenuAXReader {
+        func elementAttribute(_ element: SyntheticAXNode, _ name: String, deadline: ContinuousClock.Instant) -> (status: AXError, element: SyntheticAXNode?) {
+            guard ContinuousClock.now < deadline else { return (.cannotComplete, nil) }
+            if name == kAXMenuBarAttribute {
+                return element.menuBar.map { (.success, $0) } ?? (.attributeUnsupported, nil)
+            }
+            return (.attributeUnsupported, nil)
+        }
+        func childElements(_ element: SyntheticAXNode, deadline: ContinuousClock.Instant) -> (status: AXError, elements: [SyntheticAXNode]?) {
+            guard ContinuousClock.now < deadline else { return (.cannotComplete, nil) }
+            return element.childrenResult
+        }
+        func readStringAttribute(_ element: SyntheticAXNode, _ name: String, deadline: ContinuousClock.Instant) -> (status: AXAttributeReadStatus, value: String?) {
+            guard ContinuousClock.now < deadline else { return (.failed, nil) }
+            if name == kAXMenuItemCmdCharAttribute { return element.cmdCharResult }
+            return (.unsupported, nil)
+        }
+        func readIntAttribute(_ element: SyntheticAXNode, _ name: String, deadline: ContinuousClock.Instant) -> (status: AXError, value: Int?) {
+            guard ContinuousClock.now < deadline else { return (.cannotComplete, nil) }
+            if name == kAXMenuItemCmdModifiersAttribute { return element.cmdModifiersResult }
+            if name == kAXMenuItemCmdVirtualKeyAttribute { return element.cmdVirtualKeyResult }
+            return (.attributeUnsupported, nil)
+        }
+        func readBoolAttribute(_ element: SyntheticAXNode, _ name: String, deadline: ContinuousClock.Instant) -> (status: AXError, value: Bool?) {
+            guard ContinuousClock.now < deadline else { return (.cannotComplete, nil) }
+            if name == kAXEnabledAttribute {
+                if element.enabledDelayMs > 0 {
+                    usleep(useconds_t(element.enabledDelayMs * 1_000))
+                }
+                return element.enabledResult
+            }
+            return (.attributeUnsupported, nil)
+        }
+        func prepareMatchedElement(_ element: SyntheticAXNode) -> SyntheticAXNode { element }
+    }
+
+    @MainActor func testScanPasteMenuItemFailsClosedOnErrorsTruncationAmbiguityAndDeadlines() {
+        let reader = SyntheticAXMenuReader()
+        func wrapMenus(_ menus: [[SyntheticAXNode]]) -> SyntheticAXNode {
+            let apple = SyntheticAXNode(id: "apple", childrenResult: (.success, []))
+            let barItems = [apple] + menus.enumerated().map { idx, items in
+                let submenu = SyntheticAXNode(id: "sub-\(idx)", childrenResult: (.success, items))
+                return SyntheticAXNode(id: "bar-\(idx)", childrenResult: (.success, [submenu]))
+            }
+            let menuBar = SyntheticAXNode(id: "menubar", childrenResult: (.success, barItems))
+            return SyntheticAXNode(id: "app", menuBar: menuBar)
+        }
+        func pasteItem(_ id: String = "paste", enabled: Bool = true, delayMs: Int = 0) -> SyntheticAXNode {
+            SyntheticAXNode(
+                id: id,
+                childrenResult: (.noValue, nil),
+                cmdCharResult: (.present, "V"),
+                cmdModifiersResult: (.success, 0),
+                cmdVirtualKeyResult: (.noValue, nil),
+                enabledResult: (.success, enabled),
+                enabledDelayMs: delayMs
+            )
+        }
+        let generousDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+
+        // 1. Modifier timeout/failure on a "V" item must return .indeterminate (never .confirmedAbsent).
+        let modTimeoutItem = SyntheticAXNode(
+            id: "mod-timeout",
+            cmdCharResult: (.present, "V"),
+            cmdModifiersResult: (.cannotComplete, nil)
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[modTimeoutItem]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Modifier read error must return .indeterminate")
+        }
+
+        // 2. Virtual-key read error on a candidate must return .indeterminate (never .enabled).
+        let vkErrItem = SyntheticAXNode(
+            id: "vk-err",
+            cmdCharResult: (.present, "V"),
+            cmdModifiersResult: (.success, 0),
+            cmdVirtualKeyResult: (.cannotComplete, nil)
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[vkErrItem]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Virtual-key read error must return .indeterminate")
+        }
+
+        // 3. Children read error on a candidate must return .indeterminate (never .enabled).
+        let childErrItem = SyntheticAXNode(
+            id: "child-err",
+            childrenResult: (.cannotComplete, nil),
+            cmdCharResult: (.present, "V"),
+            cmdModifiersResult: (.success, 0),
+            cmdVirtualKeyResult: (.noValue, nil)
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[childErrItem]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Children read error must return .indeterminate")
+        }
+
+        // 4. Disabled Paste item beyond maxMenuItemsPerMenu (80) must return .indeterminate (never .confirmedAbsent).
+        let filler = (0..<80).map { SyntheticAXNode(id: "filler-\($0)") }
+        let overflowMenu = filler + [pasteItem("late-disabled", enabled: false)]
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([overflowMenu]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Exceeded menu item cap must return .indeterminate")
+        }
+
+        // 5. One valid match in Menu 1 + AX read error in Menu 2 must return .indeterminate (could hide duplicate ⌘V).
+        let failingMenu2Item = SyntheticAXNode(id: "bad-item", cmdCharResult: (.failed, nil))
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[pasteItem()], [failingMenu2Item]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("AX error in later menu after finding one match must return .indeterminate")
+        }
+
+        // 6. Deadline overrun during final kAXEnabledAttribute read must return .indeterminate (never .enabled).
+        let slowPaste = pasteItem("slow-paste", enabled: true, delayMs: 40)
+        let tightDeadline = ContinuousClock.now.advanced(by: .milliseconds(15))
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[slowPaste]]), reader: reader, requireEnabled: true, deadline: tightDeadline) {} else {
+            XCTFail("Deadline overrun during enabled-state read must return .indeterminate")
+        }
+
+        // 7. Unavailable container children must return .indeterminate (never .confirmedAbsent or .enabled).
+        let unreadableMenuBarItem = SyntheticAXNode(id: "bar-unreadable", childrenResult: (.noValue, nil))
+        let validEditMenu = SyntheticAXNode(id: "bar-edit", childrenResult: (.success, [SyntheticAXNode(id: "sub-edit", childrenResult: (.success, [pasteItem("ok", enabled: true)]))]))
+        let appWithUnreadableLaterMenu = SyntheticAXNode(
+            id: "app-unreadable-later",
+            menuBar: SyntheticAXNode(id: "mb", childrenResult: (.success, [SyntheticAXNode(id: "apple", childrenResult: (.success, [])), validEditMenu, unreadableMenuBarItem]))
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: appWithUnreadableLaterMenu, reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Unavailable container children in later menu must return .indeterminate even after 1 match")
+        }
+
+        // 8. Nested submenu containing a disabled Paste item must be inspected (returns .disabled, never .confirmedAbsent).
+        let nestedSubmenu = SyntheticAXNode(id: "nested-sub", childrenResult: (.success, [pasteItem("nested-disabled", enabled: false)]))
+        let parentItem = SyntheticAXNode(id: "submenu-parent", childrenResult: (.success, [nestedSubmenu]))
+        if case .disabled = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[parentItem]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Nested disabled Paste item inside submenu must be detected as .disabled")
+        }
+
+        // 9. Disabled ⌘V in first menu (index 0) must NOT be skipped; disabled ⌘V with virtual key 9 must return .indeterminate.
+        let menu0WithDisabledPaste = SyntheticAXNode(id: "bar-0", childrenResult: (.success, [SyntheticAXNode(id: "sub-0", childrenResult: (.success, [pasteItem("m0-disabled", enabled: false)]))]))
+        let appWithMenu0Paste = SyntheticAXNode(id: "app-m0", menuBar: SyntheticAXNode(id: "mb0", childrenResult: (.success, [menu0WithDisabledPaste])))
+        if case .disabled = PasteTargetService.scanPasteMenuItem(in: appWithMenu0Paste, reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Disabled ⌘V in menu index 0 must be detected as .disabled")
+        }
+        let vk9DisabledPaste = SyntheticAXNode(
+            id: "vk9-disabled",
+            childrenResult: (.noValue, nil),
+            cmdCharResult: (.present, "V"),
+            cmdModifiersResult: (.success, 0),
+            cmdVirtualKeyResult: (.success, 9),
+            enabledResult: (.success, false)
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[vk9DisabledPaste]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("⌘V item reporting non-zero virtual key (e.g. 9) must fail closed as .indeterminate")
+        }
+        // Virtual-key-only Command shortcut (no CmdChar, virtual key 9, Command modifiers 0) must ALSO return .indeterminate,
+        // while unrelated virtual-key special shortcuts like ⌘⌫ (vk 51) must NOT poison a clean menu scan.
+        let vkOnlyDisabledPaste = SyntheticAXNode(
+            id: "vk-only-disabled",
+            childrenResult: (.noValue, nil),
+            cmdCharResult: (.unsupported, nil),
+            cmdModifiersResult: (.success, 0),
+            cmdVirtualKeyResult: (.success, 9),
+            enabledResult: (.success, false)
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[vkOnlyDisabledPaste]]), reader: reader, requireEnabled: true, deadline: generousDeadline, commandVKeyCode: 9) {} else {
+            XCTFail("Virtual-key-only Command+V shortcut without CmdChar must fail closed as .indeterminate")
+        }
+        // Custom layout mapping keyCode 0 to V must also fail closed when a menu item has vk == 0 + Command modifier.
+        let vkZeroPaste = SyntheticAXNode(
+            id: "vk-zero-paste",
+            childrenResult: (.noValue, nil),
+            cmdCharResult: (.unsupported, nil),
+            cmdModifiersResult: (.success, 0),
+            cmdVirtualKeyResult: (.success, 0),
+            enabledResult: (.success, false)
+        )
+        if case .indeterminate = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[vkZeroPaste]]), reader: reader, requireEnabled: true, deadline: generousDeadline, commandVKeyCode: 0) {} else {
+            XCTFail("Virtual-key 0 matching layout Command+V keyCode 0 must fail closed as .indeterminate")
+        }
+        let cmdDeleteSpecialItem = SyntheticAXNode(
+            id: "cmd-delete",
+            childrenResult: (.noValue, nil),
+            cmdCharResult: (.unsupported, nil),
+            cmdModifiersResult: (.success, 0),
+            cmdVirtualKeyResult: (.success, 51),
+            enabledResult: (.success, true)
+        )
+        if case .enabled(let found) = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[cmdDeleteSpecialItem, pasteItem("ok-with-delete", enabled: true)]]), reader: reader, requireEnabled: true, deadline: generousDeadline, commandVKeyCode: 9) {
+            XCTAssertEqual(found.id, "ok-with-delete")
+        } else {
+            XCTFail("Unrelated Command+Delete (vk 51) menu item must not make an otherwise clean menu scan indeterminate")
+        }
+        // Under IME/nil layout resolution, ⌘⌫ (vk 51) + enabled Paste must still allow menuItemAXPress!
+        if case .enabled(let found) = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[cmdDeleteSpecialItem, pasteItem("ok-under-ime", enabled: true)]]), reader: reader, requireEnabled: true, deadline: generousDeadline, commandVKeyCode: nil) {
+            XCTAssertEqual(found.id, "ok-under-ime")
+        } else {
+            XCTFail("Under nil/IME commandVKeyCode, ⌘⌫ (vk 51) + Paste must still return .enabled")
+        }
+
+        // 10. Clean cases still return exact .confirmedAbsent, .disabled, and .enabled.
+        if case .confirmedAbsent = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[SyntheticAXNode(id: "copy", cmdCharResult: (.present, "C"))]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Clean menu without ⌘V must return .confirmedAbsent")
+        }
+        if case .disabled = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[pasteItem("disabled", enabled: false)]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {} else {
+            XCTFail("Clean disabled ⌘V must return .disabled")
+        }
+        if case .enabled(let found) = PasteTargetService.scanPasteMenuItem(in: wrapMenus([[pasteItem("ok", enabled: true)]]), reader: reader, requireEnabled: true, deadline: generousDeadline) {
+            XCTAssertEqual(found.id, "ok")
+        } else {
+            XCTFail("Clean enabled ⌘V must return .enabled")
+        }
+    }
+
+    @MainActor func testIgnoreNextCopyReconcilesAcrossPauseSuspendExpiryRearmAndMetadataRace() async {
+        let board = NSPasteboard(name: .init("winnel-ignore-r2-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let service = PasteboardService(pasteboard: board)
+        var captured: [String] = []
+        var consumedCount = 0
+        var expiredCount = 0
+        let monitor = CaptureMonitor(
+            service: service,
+            onCapture: { payload, _ in captured.append(payload.plainText ?? "") },
+            permissionStatus: { .allowed },
+            frontmostApplicationProvider: { ("com.example.notes", "Notes") }
+        )
+        monitor.onIgnoreNextCopyConsumed = { consumedCount += 1 }
+        monitor.onIgnoreNextCopyExpired = { expiredCount += 1 }
+        monitor.enable()
+
+        // 1. Unpolled sensitive copy before pause() must still be recorded in ignoredChangeCount across resume().
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents(); board.setString("secret-before-pause", forType: .string)
+        let pausedSecretCount = board.changeCount
+        monitor.pause()
+        XCTAssertFalse(monitor.ignoreNextCopyActive)
+        XCTAssertEqual(consumedCount, 1)
+        monitor.resume()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: pausedSecretCount, currentExclusions: []), "Paused unpolled ignored copy must remain blocked for {{clipboard}} after resume")
+        XCTAssertTrue(monitor.isIgnoredChangeCount(pausedSecretCount))
+
+        // 2. Unpolled sensitive copy before suspend() must remain blocked after resume().
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents(); board.setString("secret-before-suspend", forType: .string)
+        let suspendedSecretCount = board.changeCount
+        monitor.suspend()
+        monitor.resume()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: suspendedSecretCount, currentExclusions: []))
+
+        // 3. Copy made inside the armed window but polled after expiry must be ignored, not captured.
+        let t0 = Date()
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60, now: t0))
+        board.clearContents(); board.setString("secret-just-before-expiry", forType: .string)
+        let preExpiryCount = board.changeCount
+        let expiredBefore = expiredCount
+        monitor.poll(now: t0.addingTimeInterval(61))
+        monitor.poll(now: t0.addingTimeInterval(62))
+        await monitor.waitForPendingRead()
+        XCTAssertEqual(expiredCount, expiredBefore, "Pre-expiry copy should be consumed rather than expired")
+        XCTAssertFalse(captured.contains("secret-just-before-expiry"))
+        XCTAssertTrue(monitor.isIgnoredChangeCount(preExpiryCount))
+
+        // 4. Unpolled copy before re-arming stays ignored while fresh arm waits for the next copy.
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents(); board.setString("secret-before-rearm", forType: .string)
+        let rearmSecretCount = board.changeCount
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        XCTAssertTrue(monitor.isIgnoredChangeCount(rearmSecretCount))
+        XCTAssertTrue(monitor.ignoreNextCopyActive)
+
+        // 5. Metadata race: external copy arrives between sampling changeCount and reading pasteboardItems.
+        board.clearContents() // empty non-qualifying change first
+        var injectedRace = false
+        monitor.beforeIgnoreNextCopyMetadataInspection = {
+            guard !injectedRace else { return }
+            injectedRace = true
+            board.clearContents()
+            board.setString("racing-secret", forType: .string)
+        }
+        monitor.poll()
+        monitor.beforeIgnoreNextCopyMetadataInspection = nil
+        let racingCount = board.changeCount
+        XCTAssertTrue(injectedRace)
+        XCTAssertFalse(monitor.ignoreNextCopyActive, "Qualifying racing copy must consume Ignore Next Copy on its actual generation")
+        XCTAssertTrue(monitor.isIgnoredChangeCount(racingCount), "Ignored generation must match the racing external copy, not the stale empty generation")
+        monitor.poll(); monitor.poll()
+        await monitor.waitForPendingRead()
+        XCTAssertFalse(captured.contains("racing-secret"))
+
+        // 6. External empty clearContents() while armed stays ARMED during live polling (so a
+        //    password-manager auto-clear does not burn the one-shot), while blocking {{clipboard}}
+        //    on that generation, consuming a subsequent copy, AND failing closed if canceled while empty.
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents()
+        let emptyExternalCount = board.changeCount
+        monitor.poll()
+        XCTAssertTrue(monitor.ignoreNextCopyActive, "External empty clear must keep Ignore Next Copy armed during polling")
+        XCTAssertTrue(monitor.isIgnoredChangeCount(emptyExternalCount))
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: emptyExternalCount, currentExclusions: []))
+        // Canceling while unresolved empty still fails closed on that generation for {{clipboard}}.
+        _ = monitor.disarmIgnoreNextCopy()
+        XCTAssertTrue(monitor.isIgnoredChangeCount(emptyExternalCount))
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: emptyExternalCount, currentExclusions: []))
+
+        // If a real copy arrives AFTER an external clear while still armed, that real copy is ignored.
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents()
+        monitor.poll()
+        XCTAssertTrue(monitor.ignoreNextCopyActive)
+        board.setString("secret-after-auto-clear", forType: .string)
+        let afterClearCount = board.changeCount
+        monitor.poll(); monitor.poll()
+        await monitor.waitForPendingRead()
+        XCTAssertFalse(monitor.ignoreNextCopyActive)
+        XCTAssertTrue(monitor.isIgnoredChangeCount(afterClearCount))
+        XCTAssertFalse(captured.contains("secret-after-auto-clear"))
+
+        // 7. Explicit Cancel (disarmIgnoreNextCopy) after an unpolled sensitive copy must STILL protect it.
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents(); board.setString("secret-before-cancel", forType: .string)
+        let canceledSecretCount = board.changeCount
+        let consumedOnCancel = monitor.disarmIgnoreNextCopy()
+        XCTAssertTrue(consumedOnCancel, "Canceling Ignore Next Copy after an unpolled external copy must reconcile and protect it")
+        XCTAssertTrue(monitor.isIgnoredChangeCount(canceledSecretCount))
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: canceledSecretCount, currentExclusions: []))
+        monitor.poll(); monitor.poll()
+        await monitor.waitForPendingRead()
+        XCTAssertFalse(captured.contains("secret-before-cancel"))
+
+        // 7. clearReturningChangeCount returns exact change count; writeReturningReceipt verifies per-write token.
+        let beforeClear = board.changeCount
+        let clearCount = service.clearReturningChangeCount(expectedChangeCount: beforeClear)
+        XCTAssertNotNil(clearCount)
+        XCTAssertEqual(clearCount, board.changeCount)
+
+        let writePayload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("verified-write".utf8))])
+        let receipt = try? XCTUnwrap(service.writeReturningReceipt(writePayload))
+        XCTAssertNotNil(receipt)
+        if let receipt {
+            XCTAssertTrue(service.matchesWriteReceipt(receipt))
+            board.clearContents(); board.setString("external-overwrite", forType: .string)
+            XCTAssertFalse(service.matchesWriteReceipt(receipt), "External clipboard change must invalidate write receipt")
+        }
+        monitor.stop()
+    }
 }

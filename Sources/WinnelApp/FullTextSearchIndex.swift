@@ -7,6 +7,8 @@ import Foundation
 @MainActor final class FullTextSearchIndex {
     private struct Entry {
         let text: String?
+        let plainText: String?
+        let explicitURL: String?
         let estimatedBytes: Int
         var lastUsedTick: UInt64
     }
@@ -18,6 +20,10 @@ import Foundation
     private var entries: [UUID: Entry] = [:]
     /// Copy-on-write mirror of non-nil cached text passed to `SearchEngine` in O(1).
     private(set) var searchableTextByID: [UUID: String] = [:]
+    /// Copy-on-write mirror of canonical `plainText` for hydrated items (separate from combined search text).
+    private(set) var plainTextByID: [UUID: String] = [:]
+    /// Copy-on-write mirror of validated `public.url` values for hydrated legacy/long URL items.
+    private(set) var explicitURLByID: [UUID: String] = [:]
     private(set) var totalEstimatedBytes = 0
     private(set) var generation: UInt64 = 0
     private var tick: UInt64 = 0
@@ -50,9 +56,11 @@ import Foundation
     }
 
     /// Estimates Swift String heap footprint including UTF-16/bridging overhead and dictionary slot cost.
-    static func estimatedMemoryBytes(for text: String?) -> Int {
-        guard let text else { return 64 }
-        return max(text.utf8.count, text.utf16.count * 2) + 128
+    static func estimatedMemoryBytes(for text: String?, plainText: String? = nil, explicitURL: String? = nil) -> Int {
+        let textBytes = text.map { max($0.utf8.count, $0.utf16.count * 2) + 128 } ?? 64
+        let plainBytes = (plainText != nil && plainText != text) ? (max(plainText!.utf8.count, plainText!.utf16.count * 2) + 64) : 0
+        let urlBytes = explicitURL.map { max($0.utf8.count, $0.utf16.count * 2) + 64 } ?? 0
+        return textBytes + plainBytes + urlBytes
     }
 
     enum StoreOutcome: Equatable {
@@ -65,8 +73,8 @@ import Foundation
     /// and `maxEntries` WITHOUT evicting earlier entries cached during the same cold scan.
     /// Returns `true` if cached in RAM, `false` if left uncached (caller still preserves its `RankedMatch`).
     @discardableResult
-    func storeIfRoom(_ text: String?, for id: UUID) -> Bool {
-        let bytes = Self.estimatedMemoryBytes(for: text)
+    func storeIfRoom(_ text: String?, plainText: String? = nil, explicitURL: String? = nil, for id: UUID) -> Bool {
+        let bytes = Self.estimatedMemoryBytes(for: text, plainText: plainText, explicitURL: explicitURL)
         guard bytes <= maxSingleEntryBytes, bytes <= maxEstimatedBytes else {
             return false
         }
@@ -78,9 +86,15 @@ import Foundation
             return false
         }
         tick &+= 1
-        entries[id] = Entry(text: text, estimatedBytes: bytes, lastUsedTick: tick)
+        entries[id] = Entry(text: text, plainText: plainText, explicitURL: explicitURL, estimatedBytes: bytes, lastUsedTick: tick)
         if let text, !text.isEmpty {
             searchableTextByID[id] = text
+        }
+        if let plainText, !plainText.isEmpty {
+            plainTextByID[id] = plainText
+        }
+        if let explicitURL, !explicitURL.isEmpty {
+            explicitURLByID[id] = explicitURL
         }
         totalEstimatedBytes += bytes
         return true
@@ -90,19 +104,27 @@ import Foundation
     /// Returns whether the entry was stored cleanly, stored after evicting an older LRU entry,
     /// or was too large to pin (caller may still evaluate it transiently).
     @discardableResult
-    func store(_ text: String?, for id: UUID) -> StoreOutcome {
-        let bytes = Self.estimatedMemoryBytes(for: text)
+    func store(_ text: String?, plainText: String? = nil, explicitURL: String? = nil, for id: UUID) -> StoreOutcome {
+        let bytes = Self.estimatedMemoryBytes(for: text, plainText: plainText, explicitURL: explicitURL)
         guard bytes <= maxSingleEntryBytes, bytes <= maxEstimatedBytes else {
             return .tooLargeToPin
         }
         if let previous = entries.removeValue(forKey: id) {
             totalEstimatedBytes = max(0, totalEstimatedBytes - previous.estimatedBytes)
             searchableTextByID.removeValue(forKey: id)
+            plainTextByID.removeValue(forKey: id)
+            explicitURLByID.removeValue(forKey: id)
         }
         tick &+= 1
-        entries[id] = Entry(text: text, estimatedBytes: bytes, lastUsedTick: tick)
+        entries[id] = Entry(text: text, plainText: plainText, explicitURL: explicitURL, estimatedBytes: bytes, lastUsedTick: tick)
         if let text, !text.isEmpty {
             searchableTextByID[id] = text
+        }
+        if let plainText, !plainText.isEmpty {
+            plainTextByID[id] = plainText
+        }
+        if let explicitURL, !explicitURL.isEmpty {
+            explicitURLByID[id] = explicitURL
         }
         totalEstimatedBytes += bytes
         let evicted = evictIfNeeded(protecting: id)
@@ -118,6 +140,8 @@ import Foundation
                 totalEstimatedBytes = max(0, totalEstimatedBytes - removed.estimatedBytes)
             }
             searchableTextByID.removeValue(forKey: id)
+            plainTextByID.removeValue(forKey: id)
+            explicitURLByID.removeValue(forKey: id)
         }
     }
 
@@ -125,6 +149,8 @@ import Foundation
         generation &+= 1
         entries.removeAll(keepingCapacity: false)
         searchableTextByID.removeAll(keepingCapacity: false)
+        plainTextByID.removeAll(keepingCapacity: false)
+        explicitURLByID.removeAll(keepingCapacity: false)
         totalEstimatedBytes = 0
     }
 
@@ -142,6 +168,8 @@ import Foundation
             guard let victimID = oldestID, let removed = entries.removeValue(forKey: victimID) else { break }
             totalEstimatedBytes = max(0, totalEstimatedBytes - removed.estimatedBytes)
             searchableTextByID.removeValue(forKey: victimID)
+            plainTextByID.removeValue(forKey: victimID)
+            explicitURLByID.removeValue(forKey: victimID)
             evictedAny = true
         }
         return evictedAny

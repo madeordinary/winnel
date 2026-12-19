@@ -55,4 +55,34 @@ enum PaletteKeyboard {
         let map: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7, 25: 8]
         return map[keyCode]
     }
+    /// Layout-aware Control+N (next) / Control+P (previous) item navigation with ANSI keyCode
+    /// fallback on non-Latin keyboard layouts.
+    static func controlNavigationDelta(charactersIgnoringModifiers: String?, keyCode: UInt16? = nil, modifiers: NSEvent.ModifierFlags, hasMarkedText: Bool) -> Int? {
+        guard !hasMarkedText,
+              modifiers.intersection([.command, .control, .option, .shift]) == .control else { return nil }
+        if let ch = charactersIgnoringModifiers?.lowercased(), ch.count == 1,
+           let scalar = ch.unicodeScalars.first, (0x61...0x7A).contains(scalar.value) {
+            switch ch {
+            case "n": return 1
+            case "p": return -1
+            default: return nil
+            }
+        }
+        switch keyCode {
+        case 45: return 1  // ANSI N
+        case 35: return -1 // ANSI P
+        default: return nil
+        }
+    }
+    /// Layout-aware Command+F focuses the Palette search bar, with ANSI keyCode fallback on
+    /// non-Latin keyboard layouts.
+    static func focusesSearch(charactersIgnoringModifiers: String?, keyCode: UInt16? = nil, modifiers: NSEvent.ModifierFlags, hasMarkedText: Bool) -> Bool {
+        guard !hasMarkedText,
+              modifiers.intersection([.command, .control, .option, .shift]) == .command else { return false }
+        if let ch = charactersIgnoringModifiers?.lowercased(), ch.count == 1,
+           let scalar = ch.unicodeScalars.first, (0x61...0x7A).contains(scalar.value) {
+            return ch == "f"
+        }
+        return keyCode == 3 // ANSI F
+    }
 }

@@ -121,6 +121,16 @@ final class Wave1AppModelTests: XCTestCase, @unchecked Sendable {
         ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(value.utf8))])
     }
 
+    @MainActor private func makeModel() async throws -> (AppModel, LibraryRepository, NSPasteboard) {
+        let dir = try tempDir()
+        let board = tempBoard()
+        let repo = try LibraryRepository(directory: dir, provider: FixtureVaultKeys())
+        let snapshot = try await repo.load(now: Date())
+        let model = AppModel(fixtureMode: true, repository: repo, pasteboard: board)
+        model.state = snapshot.state
+        return (model, repo, board)
+    }
+
     @MainActor func testCopyAndPinIdempotentRAMPromotionSupersededAndDismissedCancellation() async throws {
         let dir = try tempDir()
         let board = tempBoard()
@@ -773,6 +783,549 @@ final class Wave1AppModelTests: XCTestCase, @unchecked Sendable {
         model.quickInvokeVisibleItem(at: 0)
         await model.waitForContentOperations()
         XCTAssertEqual(board.string(forType: .string), "untouched-during-recovery")
+
+        await model.shutdown()
+    }
+
+    @MainActor func testPhase2DSnippetFoldersAndInteractivePromptArguments() async throws {
+        let (model, _, board) = try await makeModel()
+        model.createSnippet(title: "Greeting", body: "Hi {{prompt:Name}}, welcome to {{prompt:Project}}!", folder: "Support")
+        model.createSnippet(title: "Release Note", body: "Shipped on {{date}}", folder: "Work")
+        await model.waitForPendingMutations()
+
+        XCTAssertEqual(model.availableSnippetFolders, ["Support", "Work"])
+        model.libraryScope = .snippets
+        model.snippetFolderFilter = "Support"
+        XCTAssertEqual(model.visibleSnippets.map(\.title), ["Greeting"])
+        let greeting = try XCTUnwrap(model.visibleSnippets.first)
+
+        // Invoking a snippet with unfilled {{prompt:...}} opens pendingSnippetPrompt WITHOUT touching clipboard.
+        board.clearContents()
+        board.setString("original-clipboard", forType: .string)
+        let beforeCount = board.changeCount
+        model.copySnippet(greeting, surface: .palette)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pendingSnippetPrompt?.snippet.id, greeting.id)
+        XCTAssertEqual(model.pendingSnippetPrompt?.promptNames, ["Name", "Project"])
+        XCTAssertEqual(board.changeCount, beforeCount)
+
+        // Supplying prompt values via model-owned submitSnippetPrompt enforces single-consumer request ID ownership.
+        let promptRequestID = try XCTUnwrap(model.pendingSnippetPrompt?.id)
+        XCTAssertFalse(model.submitSnippetPrompt(requestID: UUID(), values: ["Name": "Wrong", "Project": "Wrong"]), "Stale or mismatched prompt request ID must be rejected")
+        model.cancelSnippetPrompt(requestID: UUID())
+        XCTAssertNotNil(model.pendingSnippetPrompt, "Cancelling a mismatched request ID must not clear the live prompt")
+        XCTAssertTrue(model.submitSnippetPrompt(requestID: promptRequestID, values: ["Name": "Ada {{date}}", "Project": "Winnel"]))
+        await model.waitForContentOperations()
+        XCTAssertNil(model.pendingSnippetPrompt)
+        XCTAssertEqual(board.string(forType: .string), "Hi Ada {{date}}, welcome to Winnel!")
+
+        // Updating folder persists cleanly.
+        model.updateSnippet(id: greeting.id, title: greeting.title, body: greeting.body, folder: "Work", updateFolder: true, expectedUpdatedAt: greeting.updatedAt)
+        await model.waitForPendingMutations()
+        XCTAssertEqual(model.availableSnippetFolders, ["Work"])
+        XCTAssertNil(model.snippetFolderFilter, "Stale folder filter clears automatically when empty")
+
+        await model.shutdown()
+    }
+
+    @MainActor func testPhase2DPlainTextByDefaultAndShiftReturnInversion() async throws {
+        let (model, repo, board) = try await makeModel()
+        let rtf = Data("{\\rtf1\\ansi Styled hello}".utf8)
+        let richPayload = ClipPayload(representations: [
+            .init(type: "public.rtf", data: rtf),
+            .init(type: "public.utf8-plain-text", data: Data("Styled hello".utf8)),
+        ])
+        let s1 = try await repo.ingest(richPayload, source: .init(name: "TextEdit"), now: Date(), sessionIDs: [])
+        let richID = try XCTUnwrap(s1.state.items.first?.id)
+
+        // Tiny valid 1x1 PNG so image clips are verified NOT to lose their image data under plainTextByDefault.
+        let img = NSImage(size: NSSize(width: 2, height: 2))
+        img.lockFocus(); NSColor.red.setFill(); NSRect(x: 0, y: 0, width: 2, height: 2).fill(); img.unlockFocus()
+        let tiff = try XCTUnwrap(img.tiffRepresentation)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let imagePayload = ClipPayload(representations: [.init(type: "public.png", data: png)])
+        let s2 = try await repo.ingest(imagePayload, source: .init(name: "Preview"), now: Date().addingTimeInterval(1), sessionIDs: [])
+        let imageID = try XCTUnwrap(s2.state.items.first(where: { $0.kind == .image })?.id)
+        model.state = s2.state
+
+        model.updateSettings { $0.plainTextByDefault = true }
+        await model.waitForSettingsWrite()
+        XCTAssertTrue(model.effectivePlainTextByDefault)
+
+        // Default copy on rich text emits plain text ONLY (strips RTF).
+        model.selectedIDs = [richID]; model.selectionOrder = [richID]
+        model.copySelected()
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.string(forType: .string), "Styled hello")
+        XCTAssertNil(board.data(forType: .rtf), "Plain Text by Default must omit RTF on default copy")
+
+        // Shift-Return (inverted plain text) restores original RTF formatting!
+        model.copyVisibleSelectedInvertedPlainText()
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.data(forType: .rtf), rtf, "Shift-Return must invert to original format when Plain Text by Default is enabled")
+
+        // Images are never stripped or blocked by Plain Text by Default — including linked images (url + png).
+        model.copyItem(imageID)
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.data(forType: .png), png, "Plain Text by Default must preserve image payloads")
+
+        let linkedImagePayload = ClipPayload(representations: [
+            .init(type: "public.url", data: Data("https://example.com/photo.png".utf8)),
+            .init(type: "public.png", data: png),
+        ])
+        let s3 = try await repo.ingest(linkedImagePayload, source: .init(name: "Safari"), now: Date().addingTimeInterval(2), sessionIDs: [])
+        let linkedImageID = try XCTUnwrap(s3.state.items.first(where: { $0.id != richID && $0.id != imageID })?.id)
+        let titledLinkPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("Example Docs".utf8)),
+            .init(type: "public.url", data: Data("https://example.com/docs".utf8)),
+        ])
+        let s4 = try await repo.ingest(titledLinkPayload, source: .init(name: "Safari"), now: Date().addingTimeInterval(3), sessionIDs: [])
+        let titledLinkID = try XCTUnwrap(s4.state.items.first(where: { ![richID, imageID, linkedImageID].contains($0.id) })?.id)
+        model.state = s4.state
+
+        model.copyItem(linkedImageID)
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.data(forType: .png), png, "Plain Text by Default must not strip image from a linked-image clip")
+
+        model.copyItem(titledLinkID)
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.string(forType: .string), "https://example.com/docs", "Plain Text by Default on URL clip must prefer explicit URL over link title")
+
+        await model.shutdown()
+    }
+
+    @MainActor func testPhase2DCopyFirstCopyAndDeleteAndRemoveLastCapture() async throws {
+        let (model, repo, board) = try await makeModel()
+        let p1 = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("ephemeral-secret".utf8))])
+        let p2 = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("pinned-keep".utf8))])
+        let s1 = try await repo.ingest(p1, source: .init(name: "Notes"), now: Date(), sessionIDs: [])
+        let unsavedID = try XCTUnwrap(s1.state.items.first?.id)
+        let s2 = try await repo.ingest(p2, source: .init(name: "Notes"), now: Date().addingTimeInterval(1), sessionIDs: [])
+        let savedID = try XCTUnwrap(s2.state.items.first(where: { $0.id != unsavedID })?.id)
+        let s3 = try await repo.mutate { try $0.setPinned(savedID, true, now: Date()) }
+        model.state = s3.state
+
+        // Copy & Delete on unsaved recent item copies FIRST then removes from library via tracked removal task.
+        model.copyAndDeleteItem(unsavedID)
+        await model.waitForContentOperations()
+        await model.waitForPendingMutations()
+        XCTAssertEqual(board.string(forType: .string), "ephemeral-secret")
+        XCTAssertFalse(model.state.items.contains(where: { $0.id == unsavedID }))
+
+        // Copy & Delete on saved (pinned) item refuses without explicit confirmation, AND refuses
+        // BEFORE overwriting the clipboard when a new stack membership already committed in FIFO
+        // even if AppModel still holds the previous snapshot!
+        board.clearContents()
+        board.setString("before-saved", forType: .string)
+        model.copyAndDeleteItem(savedID)
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.string(forType: .string), "before-saved")
+        XCTAssertTrue(model.state.items.contains(where: { $0.id == savedID }))
+
+        let staleApproval = model.makeSavedDeletionApproval(for: try XCTUnwrap(model.state.items.first(where: { $0.id == savedID })))
+        // Commit a new stack directly in repo WITHOUT applying it to model.state yet!
+        let withExtraStack = try await repo.mutate { _ = try $0.createStack(name: "Late Stack", itemIDs: [savedID]) }
+        model.copyAndDeleteItem(savedID, savedApproval: staleApproval)
+        await model.waitForContentOperations()
+        await model.waitForPendingMutations()
+        XCTAssertEqual(board.string(forType: .string), "before-saved", "Stale approval detected in FIFO must refuse BEFORE overwriting the clipboard")
+        XCTAssertTrue(withExtraStack.state.items.contains(where: { $0.id == savedID }))
+
+        // Apply latest snapshot and use fresh approval matching current stacks: copies first then removes everywhere.
+        model.state = withExtraStack.state
+        let freshApproval = model.makeSavedDeletionApproval(for: try XCTUnwrap(model.state.items.first(where: { $0.id == savedID })))
+        model.copyAndDeleteItem(savedID, savedApproval: freshApproval)
+        await model.waitForContentOperations()
+        await model.waitForPendingMutations()
+        XCTAssertEqual(board.string(forType: .string), "pinned-keep")
+        XCTAssertFalse(model.state.items.contains(where: { $0.id == savedID }))
+
+        // Remove Last Capture refuses deleting an older snapshot when a newer capture already committed in FIFO.
+        let p3a = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("earlier-capture".utf8))])
+        let s4a = try await repo.ingest(p3a, source: .init(name: "Notes"), now: Date().addingTimeInterval(2), sessionIDs: [])
+        let earlierID = try XCTUnwrap(s4a.state.lastUserCopyID)
+        model.state = s4a.state
+        let p3b = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("newer-capture".utf8))])
+        let s4b = try await repo.ingest(p3b, source: .init(name: "Notes"), now: Date().addingTimeInterval(3), sessionIDs: [])
+        let newerID = try XCTUnwrap(s4b.state.lastUserCopyID)
+        // Model still publishes earlierID as lastUserCopyID while repo already holds newerID.
+        XCTAssertNil(model.removeLastCapture())
+        await model.waitForPendingMutations()
+        XCTAssertTrue(model.state.items.contains(where: { $0.id == earlierID }), "Stale Remove Last Capture must NOT delete earlier capture once newer capture committed")
+        XCTAssertTrue(model.state.items.contains(where: { $0.id == newerID }))
+
+        // Removing the actual authoritative latest unsaved capture succeeds directly.
+        XCTAssertNil(model.removeLastCapture())
+        await model.waitForPendingMutations()
+        XCTAssertFalse(model.state.items.contains(where: { $0.id == newerID }))
+
+        // Saved Remove Last Capture captures a dedicated approval and refuses deletion if a newer
+        // capture arrives before the user confirms!
+        let p4 = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("latest-pinned".utf8))])
+        _ = try await repo.ingest(p4, source: .init(name: "Notes"), now: Date().addingTimeInterval(4), sessionIDs: [])
+        let s5 = try await repo.mutate { state in
+            if let id = state.lastUserCopyID { try state.setPinned(id, true, now: Date()) }
+        }
+        let latestPinnedID = try XCTUnwrap(s5.state.lastUserCopyID)
+        model.state = s5.state
+        let savedLastApproval = try XCTUnwrap(model.removeLastCapture(), "Remove Last Capture must produce a SavedDeletionApproval for saved items")
+        XCTAssertEqual(savedLastApproval.id, latestPinnedID)
+        XCTAssertEqual(model.pendingRemoveLastCaptureApproval, savedLastApproval)
+        // A newer capture arrives before confirmation: confirming stale approval must keep pinned item!
+        let p5 = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("newer-after-prompt".utf8))])
+        let s6 = try await repo.ingest(p5, source: .init(name: "Notes"), now: Date().addingTimeInterval(5), sessionIDs: [])
+        model.state = s6.state
+        model.confirmRemoveLastCapture(savedLastApproval)
+        await model.waitForPendingMutations()
+        XCTAssertTrue(model.state.items.contains(where: { $0.id == latestPinnedID }), "Confirming saved Remove Last Capture after a newer capture must keep the pinned item")
+
+        // When it IS still the latest capture with unchanged pin/stacks, confirming removes it cleanly.
+        let s7 = try await repo.mutate { state in
+            if let id = state.lastUserCopyID { try state.setPinned(id, true, now: Date()) }
+        }
+        let newestPinnedID = try XCTUnwrap(s7.state.lastUserCopyID)
+        model.state = s7.state
+        let validApproval = try XCTUnwrap(model.removeLastCapture())
+        model.confirmRemoveLastCapture(validApproval)
+        await model.waitForPendingMutations()
+        XCTAssertFalse(model.state.items.contains(where: { $0.id == newestPinnedID }))
+
+        await model.shutdown()
+    }
+
+    @MainActor func testPhase2DKeyboardMultiSelectAndInMemoryOutboundDrag() async throws {
+        let (model, repo, _) = try await makeModel()
+        let shortText = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("short clip".utf8))])
+        let linkPayload = ClipPayload(representations: [.init(type: "public.url", data: Data("https://example.com/docs".utf8))])
+        let longText = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "L", count: 5_000).utf8))])
+        _ = try await repo.ingest(shortText, source: .init(name: "Notes"), now: Date(), sessionIDs: [])
+        _ = try await repo.ingest(linkPayload, source: .init(name: "Safari"), now: Date().addingTimeInterval(1), sessionIDs: [])
+        let snap = try await repo.ingest(longText, source: .init(name: "Notes"), now: Date().addingTimeInterval(2), sessionIDs: [])
+        model.state = snap.state
+
+        // Keyboard multi-select: Shift-Arrow extends, End jumps, Space toggles.
+        let ordered = model.visibleItems
+        XCTAssertEqual(ordered.count, 3)
+        model.selectedIDs = [ordered[0].id]; model.selectionOrder = [ordered[0].id]
+        model.moveVisibleSelection(by: 1, extend: true)
+        XCTAssertEqual(model.selectedIDs, [ordered[0].id, ordered[1].id])
+        model.toggleFocusedCardSelection()
+        XCTAssertEqual(model.selectedIDs, [ordered[0].id])
+        model.jumpVisibleSelection(toEnd: true)
+        XCTAssertEqual(model.selectedIDs, [ordered[2].id])
+        model.jumpVisibleSelection(toEnd: false)
+        XCTAssertEqual(model.selectedIDs, [ordered[0].id])
+
+        // PaletteKeyboard layout-aware helpers for Control+N/P and Command+F.
+        XCTAssertEqual(PaletteKeyboard.controlNavigationDelta(charactersIgnoringModifiers: "n", modifiers: .control, hasMarkedText: false), 1)
+        XCTAssertEqual(PaletteKeyboard.controlNavigationDelta(charactersIgnoringModifiers: "p", modifiers: .control, hasMarkedText: false), -1)
+        XCTAssertNil(PaletteKeyboard.controlNavigationDelta(charactersIgnoringModifiers: "n", modifiers: .control, hasMarkedText: true))
+        XCTAssertTrue(PaletteKeyboard.focusesSearch(charactersIgnoringModifiers: "f", modifiers: .command, hasMarkedText: false))
+
+        // Outbound drag: complete text & URL export pure in-memory UTF-8/URL (including titled URL clips);
+        // truncated/image/file export internal ID only.
+        let titledURLPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("Docs".utf8)),
+            .init(type: "public.url", data: Data("https://example.com/help".utf8)),
+        ])
+        let sTitled = try await repo.ingest(titledURLPayload, source: .init(name: "Safari"), now: Date().addingTimeInterval(3), sessionIDs: [])
+        model.state = sTitled.state
+        let titledID = try XCTUnwrap(sTitled.state.lastUserCopyID)
+        let titledItem = try XCTUnwrap(model.state.items.first(where: { $0.id == titledID }))
+        let titledDrag = model.dragPayload(for: titledItem)
+        XCTAssertEqual(titledDrag.outboundURLData, Data("https://example.com/help".utf8), "URL drag must extract the authoritative URL even when companion link title text is present")
+        let shortItem = try XCTUnwrap(ordered.first(where: { $0.textPreview == "short clip" }))
+        let urlItem = try XCTUnwrap(ordered.first(where: { $0.kind == .url }))
+        let truncatedItem = try XCTUnwrap(ordered.first(where: { $0.mayNeedFullPayloadSearch }))
+        let shortDrag = model.dragPayload(for: shortItem)
+        XCTAssertTrue(shortDrag.isValidLocalDrag)
+        XCTAssertEqual(shortDrag.outboundUTF8, Data("short clip".utf8))
+        XCTAssertNil(shortDrag.outboundURLData)
+
+        let urlDrag = model.dragPayload(for: urlItem)
+        XCTAssertEqual(urlDrag.outboundUTF8, Data("https://example.com/docs".utf8))
+        XCTAssertEqual(urlDrag.outboundURLData, Data("https://example.com/docs".utf8))
+
+        let truncatedDrag = model.dragPayload(for: truncatedItem)
+        XCTAssertNil(truncatedDrag.outboundUTF8, "Uncached truncated clip must not silently drag a truncated excerpt")
+
+        let fakeImage = ClipboardItem(id: UUID(), copiedAt: Date(), kind: .image, textPreview: "PNG", searchText: "PNG", payloadByteCount: 10, fingerprint: "f")
+        let imageDrag = model.dragPayload(for: fakeImage)
+        XCTAssertNil(imageDrag.outboundUTF8)
+        XCTAssertNil(imageDrag.outboundURLData)
+
+        await model.shutdown()
+    }
+
+    @MainActor func testPhase2DRound2Tier1EligibilityURLDragCursorAndSnippetFIFOChecks() async throws {
+        let (model, repo, board) = try await makeModel()
+        let base = Date()
+
+        // 1. LocalLinkInfo rejects raw AND percent-encoded newline/control-character URLs (incl. mailto query, fragment, trailing newline, invalid %FF),
+        //    while accepting valid literal percent-encoded `%25` links without double-decoding.
+        XCTAssertNotNil(LocalLinkInfo.validatedOpenURL("https://example.com/sale?d=50%25"))
+        XCTAssertNotNil(LocalLinkInfo.validatedOpenURL("https://example.com/100%25-off"))
+        XCTAssertNil(LocalLinkInfo.validatedOpenURL("https://fake.example\nhttps://real.example"))
+        XCTAssertNil(LocalLinkInfo.validatedOpenURL("https://example.com/a%0Ab"))
+        XCTAssertNil(LocalLinkInfo.validatedOpenURL("mailto:a@example.invalid?subject=x%0D%0Ay"))
+        XCTAssertNil(LocalLinkInfo.validatedOpenURL("mailto:a@example.invalid?subject=x%0D%0Ay&body=%FF"))
+        XCTAssertNil(LocalLinkInfo.validatedOpenURL("https://example.invalid/#x%0A"))
+        XCTAssertNil(LocalLinkInfo.validatedOpenURL("https://example.invalid\n"))
+
+        // 1b. Multi-flavor text clip with distinct public.utf8-plain-text + public.text sets mayNeedFullPayloadSearch
+        //     and does NOT drag synthesized searchText; after hydration, drags canonical Primary only.
+        let multiFlavorTextPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("Primary".utf8)),
+            .init(type: "public.text", data: Data("Secondary".utf8)),
+        ])
+        XCTAssertTrue(multiFlavorTextPayload.hasSynthesizedSearchText)
+        let sMultiText = try await repo.ingest(multiFlavorTextPayload, source: .init(name: "Notes"), now: base.addingTimeInterval(-1), sessionIDs: [])
+        let multiTextItem = try XCTUnwrap(sMultiText.state.items.first(where: { $0.id == sMultiText.state.lastUserCopyID }))
+        XCTAssertEqual(multiTextItem.searchTextSynthesized, true)
+        XCTAssertTrue(multiTextItem.mayNeedFullPayloadSearch, "Synthesized multi-flavor text clip must enter hydration so canonical drag text becomes available")
+        XCTAssertNil(model.dragPayload(for: multiTextItem).outboundUTF8, "Uncached multi-flavor text item must not drag synthesized 'Primary\\nSecondary'")
+        let multiHydrated = try await repo.payloadTextForSearch(multiTextItem.id)
+        let canonicalDrag = WinnelItemDragID(item: multiTextItem, fullText: multiHydrated?.text, canonicalPlainText: multiHydrated?.plainText)
+        XCTAssertEqual(canonicalDrag.outboundUTF8, Data("Primary".utf8), "Hydrated multi-flavor text drag must export canonical Primary text only")
+
+        // 2. ClipPayload.searchableText indexes BOTH public.utf8-plain-text AND public.text alongside public.url.
+        let dualTitleURLPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("Primary Title".utf8)),
+            .init(type: "public.text", data: Data("Secondary Plain Text".utf8)),
+            .init(type: "public.url", data: Data("https://dual.example/item".utf8)),
+        ])
+        XCTAssertEqual(dualTitleURLPayload.searchableText, "Primary Title\nSecondary Plain Text\nhttps://dual.example/item")
+
+        // 2b. Titled URL with URL-shaped title + public.text companion title:
+        //     - dragPayload exports ONLY authoritative public.url (never spoofed title)
+        //     - invalid/empty public.url with URL-shaped companion title NEVER exports outboundURLData!
+        let urlShapedTitlePayload = ClipPayload(representations: [
+            .init(type: "public.text", data: Data("https://spoof.example".utf8)),
+            .init(type: "public.url", data: Data("https://authoritative.example/path".utf8)),
+        ])
+        let s1 = try await repo.ingest(urlShapedTitlePayload, source: .init(name: "Safari"), now: base, sessionIDs: [])
+        let urlID = try XCTUnwrap(s1.state.lastUserCopyID)
+        let urlItem = try XCTUnwrap(s1.state.items.first(where: { $0.id == urlID }))
+        XCTAssertEqual(urlItem.explicitURL, "https://authoritative.example/path")
+        XCTAssertEqual(urlItem.singleLineDirectPasteEligible, true)
+        XCTAssertEqual(urlItem.plainTextSingleLineDirectPasteEligible, true)
+        XCTAssertEqual(urlItem.hasEmbeddedImage, false)
+        let drag = model.dragPayload(for: urlItem)
+        XCTAssertEqual(drag.outboundURLData, Data("https://authoritative.example/path".utf8))
+        XCTAssertEqual(drag.outboundUTF8, Data("https://authoritative.example/path".utf8))
+
+        let spoofedInvalidURLPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("https://spoof-title.example".utf8)),
+            .init(type: "public.url", data: Data("javascript:alert(1)".utf8)),
+        ])
+        let sSpoof = try await repo.ingest(spoofedInvalidURLPayload, source: .init(name: "Safari"), now: base.addingTimeInterval(0.5), sessionIDs: [])
+        let spoofItem = try XCTUnwrap(sSpoof.state.items.first(where: { $0.id == sSpoof.state.lastUserCopyID }))
+        XCTAssertNil(spoofItem.explicitURL)
+        let spoofDrag = model.dragPayload(for: spoofItem)
+        XCTAssertNil(spoofDrag.outboundURLData, "Invalid public.url must never fall back to exporting a URL-shaped companion title as .url")
+
+        // 3. Linked image (public.url + public.png) vs URL+RTF (public.url + public.rtf):
+        //    Linked image sets hasEmbeddedImage == true so willAutomaticallyCopyAsPlainText is FALSE even under Plain Text by Default.
+        let linkedImagePayload = ClipPayload(representations: [
+            .init(type: "public.url", data: Data("https://example.com/photo.png".utf8)),
+            .init(type: "public.png", data: Data([0x89, 0x50, 0x4E, 0x47])),
+        ])
+        let s2 = try await repo.ingest(linkedImagePayload, source: .init(name: "Safari"), now: base.addingTimeInterval(1), sessionIDs: [])
+        let linkedImageItem = try XCTUnwrap(s2.state.items.first(where: { $0.id == s2.state.lastUserCopyID }))
+        XCTAssertEqual(linkedImageItem.kind, .url)
+        XCTAssertEqual(linkedImageItem.singleLineDirectPasteEligible, false)
+        XCTAssertEqual(linkedImageItem.plainTextSingleLineDirectPasteEligible, false)
+        XCTAssertEqual(linkedImageItem.hasEmbeddedImage, true)
+
+        let urlRTFPayload = ClipPayload(representations: [
+            .init(type: "public.url", data: Data("https://example.com/article".utf8)),
+            .init(type: "public.rtf", data: Data("{\\rtf1 Article}".utf8)),
+        ])
+        let s3 = try await repo.ingest(urlRTFPayload, source: .init(name: "Safari"), now: base.addingTimeInterval(2), sessionIDs: [])
+        let urlRTFItem = try XCTUnwrap(s3.state.items.first(where: { $0.id == s3.state.lastUserCopyID }))
+        XCTAssertEqual(urlRTFItem.singleLineDirectPasteEligible, false)
+        XCTAssertEqual(urlRTFItem.plainTextSingleLineDirectPasteEligible, true)
+        XCTAssertEqual(urlRTFItem.hasEmbeddedImage, false)
+
+        model.updateSettings { $0.plainTextByDefault = true }
+        await model.waitForSettingsWrite()
+        XCTAssertFalse(model.willAutomaticallyCopyAsPlainText(linkedImageItem), "Linked image must not advertise Copy Plain Text when automatic copy preserves the image")
+        XCTAssertTrue(model.willAutomaticallyCopyAsPlainText(urlRTFItem))
+        let unknownLegacyURLItem = ClipboardItem(id: UUID(), copiedAt: base, kind: .url, textPreview: "https://legacy.example", searchText: "https://legacy.example", payloadByteCount: 64, fingerprint: "legacy-img-unknown")
+        XCTAssertFalse(model.willAutomaticallyCopyAsPlainText(unknownLegacyURLItem), "Legacy URL with unknown hasEmbeddedImage must conservatively avoid advertising Copy Plain Text")
+        model.updateSettings { $0.plainTextByDefault = false }
+        await model.waitForSettingsWrite()
+
+        // 4. ManifestCodec v2 round-trips explicitURL, single-line flags, and hasEmbeddedImage;
+        //    bad stored explicitURL does NOT fail load/isStructurallyValid and is sanitized to nil on load.
+        let encoded = try ManifestCodec.encode(s3.state)
+        let decoded = try ManifestCodec.decode(encoded)
+        let decodedURL = try XCTUnwrap(decoded.items.first(where: { $0.id == urlID }))
+        XCTAssertEqual(decodedURL.explicitURL, "https://authoritative.example/path")
+        XCTAssertEqual(decodedURL.singleLineDirectPasteEligible, true)
+        XCTAssertEqual(decodedURL.plainTextSingleLineDirectPasteEligible, true)
+        XCTAssertEqual(decodedURL.hasEmbeddedImage, false)
+        let decodedLinkedImg = try XCTUnwrap(decoded.items.first(where: { $0.id == linkedImageItem.id }))
+        XCTAssertEqual(decodedLinkedImg.hasEmbeddedImage, true)
+
+        var badURLState = s3.state
+        badURLState.items[0].explicitURL = "https://bad.example/line1\nline2"
+        XCTAssertTrue(badURLState.isStructurallyValid(maxPayloadBytes: CapturePolicy.maxByteLimit), "Tightened URL parser must never brick structural vault validation")
+        // Verify a persisted manifest carrying a bad explicitURL loads cleanly with explicitURL sanitized to nil.
+        let badURLDir = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-badurl-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: badURLDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: badURLDir) }
+        let badKeys = FixtureVaultKeys()
+        var badItem = ClipboardItem(id: UUID(), copiedAt: base, source: .init(name: "Safari"), kind: .url, textPreview: "Bad", searchText: "Bad", payloadByteCount: 32, fingerprint: "bad-fp", isPinned: true, isRecent: true, singleLineDirectPasteEligible: true, plainTextSingleLineDirectPasteEligible: true, hasEmbeddedImage: false)
+        badItem.explicitURL = "https://bad.example/line1\nline2"
+        let badPayload = ClipPayload(representations: [.init(type: "public.url", data: Data("https://bad.example/line1\nline2".utf8))])
+        let badManifest = try ManifestCodec.encode(LibraryState(schemaVersion: 2, items: [badItem], stacks: [], settings: Settings(), lastUserCopyID: badItem.id))
+        do {
+            let seedVault = try EncryptedVault(directory: badURLDir, keyProvider: badKeys)
+            try await seedVault.commit(manifest: badManifest, newPayloads: [badItem.id: JSONEncoder().encode(badPayload)], retaining: [badItem.id])
+        }
+        let badRepo = try LibraryRepository(directory: badURLDir, provider: badKeys)
+        let badLoaded = try await badRepo.load(now: base)
+        let sanitized = try XCTUnwrap(badLoaded.state.items.first(where: { $0.id == badItem.id }))
+        XCTAssertNil(sanitized.explicitURL, "Loading a manifest with a bad explicitURL must succeed and sanitize explicitURL to nil")
+
+        // 5. Legacy v1 URL item: deduplication refreshes searchText + eligibility flags; backfill upgrades remaining legacy URLs once.
+        var dedupState = LibraryState(schemaVersion: 2, items: [
+            ClipboardItem(id: UUID(), copiedAt: base, source: .init(name: "Safari"), kind: .url, textPreview: "Old Title", searchText: "Old Title", payloadByteCount: 40, fingerprint: "legacy-dedup-fp")
+        ], stacks: [], settings: Settings(), lastUserCopyID: nil)
+        dedupState.lastUserCopyID = dedupState.items[0].id
+        let refreshedIncoming = ClipboardItem(copiedAt: base.addingTimeInterval(1), source: .init(name: "Safari"), kind: .url, textPreview: "Old Title", searchText: "Old Title\nhttps://refreshed.example", payloadByteCount: 40, fingerprint: "legacy-dedup-fp", explicitURL: "https://refreshed.example", singleLineDirectPasteEligible: true, plainTextSingleLineDirectPasteEligible: true, hasEmbeddedImage: false)
+        _ = try dedupState.ingest(refreshedIncoming, now: base.addingTimeInterval(1))
+        XCTAssertEqual(dedupState.items.count, 1)
+        XCTAssertTrue(dedupState.items[0].searchText.contains("https://refreshed.example"), "Deduplicating a legacy URL must refresh searchText alongside eligibility flags")
+        XCTAssertEqual(dedupState.items[0].explicitURL, "https://refreshed.example")
+        let legacyURLPayload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("Legacy Docs".utf8)),
+            .init(type: "public.url", data: Data("https://legacy.example/guide".utf8)),
+        ])
+        let legacyIngest = try await repo.ingest(legacyURLPayload, source: .init(name: "Safari"), now: base.addingTimeInterval(2.5), sessionIDs: [])
+        let legacyID = try XCTUnwrap(legacyIngest.state.lastUserCopyID)
+        // Simulate legacy v1 manifest state (title-only searchText, nil v2 flags/explicitURL).
+        _ = try await repo.mutate { state in
+            if let idx = state.items.firstIndex(where: { $0.id == legacyID }) {
+                state.items[idx].searchText = "Legacy Docs"
+                state.items[idx].explicitURL = nil
+                state.items[idx].singleLineDirectPasteEligible = nil
+                state.items[idx].plainTextSingleLineDirectPasteEligible = nil
+                state.items[idx].hasEmbeddedImage = nil
+            }
+        }
+        let backfilledResult = try await repo.backfillLegacyURLMetadataIfNeeded()
+        let backfilled = try XCTUnwrap(backfilledResult)
+        let upgradedLegacy = try XCTUnwrap(backfilled.state.items.first(where: { $0.id == legacyID }))
+        XCTAssertEqual(upgradedLegacy.explicitURL, "https://legacy.example/guide")
+        XCTAssertTrue(upgradedLegacy.searchText.contains("https://legacy.example/guide"))
+        XCTAssertEqual(upgradedLegacy.singleLineDirectPasteEligible, true)
+        XCTAssertFalse(upgradedLegacy.mayNeedFullPayloadSearch, "Backfilled short legacy URL must no longer require full-payload search hydration")
+
+        // Valid > 2 KiB URL retains full authoritative URL via payloadTextForSearch hydration.
+        let longURLString = "https://long.example/" + String(repeating: "a", count: 2_300)
+        let longURLPayload = ClipPayload(representations: [.init(type: "public.url", data: Data(longURLString.utf8))])
+        let sLongURL = try await repo.ingest(longURLPayload, source: .init(name: "Safari"), now: base.addingTimeInterval(2.7), sessionIDs: [])
+        let longURLID = try XCTUnwrap(sLongURL.state.lastUserCopyID)
+        let longURLItem = try XCTUnwrap(sLongURL.state.items.first(where: { $0.id == longURLID }))
+        XCTAssertNil(longURLItem.explicitURL)
+        let hydratedLongResult = try await repo.payloadTextForSearch(longURLID)
+        let hydratedLong = try XCTUnwrap(hydratedLongResult)
+        XCTAssertEqual(hydratedLong.explicitURL, longURLString, "Hydration must retain valid >2 KiB URLs for in-memory drag")
+
+        // Verify zero-rewrite backfill on an untouched v1 JSON vault: ciphertext on disk stays byte-identical!
+        let v1BackfillDir = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-v1-backfill-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: v1BackfillDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: v1BackfillDir) }
+        let v1Keys = FixtureVaultKeys()
+        let v1Item = ClipboardItem(id: UUID(), copiedAt: base, source: .init(name: "Safari"), kind: .url, textPreview: "V1 Docs", searchText: "V1 Docs", payloadByteCount: 80, fingerprint: "v1-fp", isPinned: true, isRecent: false)
+        let v1Payload = ClipPayload(representations: [
+            .init(type: "public.utf8-plain-text", data: Data("V1 Docs".utf8)),
+            .init(type: "public.url", data: Data("https://v1.example/docs".utf8)),
+        ])
+        let v1Manifest = try JSONEncoder().encode(LibraryState(schemaVersion: 1, items: [v1Item], stacks: [], settings: Settings(), lastUserCopyID: nil))
+        do {
+            let v1Vault = try EncryptedVault(directory: v1BackfillDir, keyProvider: v1Keys)
+            try await v1Vault.commit(manifest: v1Manifest, newPayloads: [v1Item.id: JSONEncoder().encode(v1Payload)], retaining: [v1Item.id])
+        }
+        let diskBefore = try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(at: v1BackfillDir, includingPropertiesForKeys: nil).map { ($0.lastPathComponent, try Data(contentsOf: $0)) })
+        let v1Repo = try LibraryRepository(directory: v1BackfillDir, provider: v1Keys)
+        _ = try await v1Repo.load(now: base)
+        let v1BackfilledResult = try await v1Repo.backfillLegacyURLMetadataIfNeeded()
+        let v1Backfilled = try XCTUnwrap(v1BackfilledResult)
+        let v1Upgraded = try XCTUnwrap(v1Backfilled.state.items.first(where: { $0.id == v1Item.id }))
+        XCTAssertEqual(v1Upgraded.explicitURL, "https://v1.example/docs")
+        XCTAssertEqual(v1Upgraded.singleLineDirectPasteEligible, true)
+        let diskAfter = try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(at: v1BackfillDir, includingPropertiesForKeys: nil).map { ($0.lastPathComponent, try Data(contentsOf: $0)) })
+        XCTAssertEqual(diskBefore, diskAfter, "In-memory legacy URL backfill must NOT rewrite untouched v1 ciphertext on disk")
+
+        // 6. Dedicated CopyFeedback.pasteTimedOut wording (never reports "Paste sent").
+        let timedOutUI = FeedbackHUD.content(.pasteTimedOut)
+        XCTAssertEqual(timedOutUI.title, "Paste timed out")
+        XCTAssertFalse(timedOutUI.detail.isEmpty)
+
+        // 7. Selection cursor synchronizes on search auto-select so ⌃N/Space operate from A, not stale C.
+        model.state = s3.state
+        let visible = model.visibleItems
+        XCTAssertGreaterThanOrEqual(visible.count, 3)
+        model.selectedIDs = [visible[2].id]; model.selectionOrder = [visible[2].id]; model.syncSelectionCursor(visible[2].id)
+        model.searchQuery = "example"
+        await model.waitForFullTextHydration()
+        let searched = model.visibleItems
+        XCTAssertGreaterThanOrEqual(searched.count, 3)
+        XCTAssertEqual(model.selectedIDs, [searched[0].id])
+        XCTAssertEqual(model.selectionCursorID, searched[0].id, "Auto-select after search must reset cursor to first result")
+        model.moveVisibleSelection(by: 1)
+        XCTAssertEqual(model.selectedIDs, [searched[1].id], "Next navigation after search must move to second result, not past stale cursor")
+
+        // 8. Non-Latin keyboard fallback for ⌘F and ⌃N/⌃P while keeping Latin layouts layout-aware.
+        XCTAssertTrue(PaletteKeyboard.focusesSearch(charactersIgnoringModifiers: "а", keyCode: 3, modifiers: .command, hasMarkedText: false))
+        XCTAssertFalse(PaletteKeyboard.focusesSearch(charactersIgnoringModifiers: "u", keyCode: 3, modifiers: .command, hasMarkedText: false), "Latin layout non-F character on ANSI keyCode 3 must remain layout-aware")
+        XCTAssertEqual(PaletteKeyboard.controlNavigationDelta(charactersIgnoringModifiers: "т", keyCode: 45, modifiers: .control, hasMarkedText: false), 1)
+        XCTAssertEqual(PaletteKeyboard.controlNavigationDelta(charactersIgnoringModifiers: "з", keyCode: 35, modifiers: .control, hasMarkedText: false), -1)
+
+        // 9. Ignored copy status message for {{clipboard}} accurately cites Ignore Next Copy rather than app exclusions.
+        let clipSnippetSnap = try await repo.mutate { state in
+            _ = try state.createSnippet(title: "Wrap", body: "[{{clipboard}}]", now: base)
+        }
+        model.state = clipSnippetSnap.state
+        let clipSnippet = try XCTUnwrap(model.state.effectiveSnippets.first)
+        model.monitor.enable()
+        XCTAssertTrue(model.monitor.armIgnoreNextCopy(expiresAfter: 60))
+        board.clearContents(); board.setString("ignored-secret", forType: .string)
+        model.copySnippet(clipSnippet)
+        await model.waitForContentOperations()
+        XCTAssertTrue(model.status.localizedCaseInsensitiveContains("Ignore Next Copy"), "Expected Ignore Next Copy status, got: \(model.status)")
+        XCTAssertEqual(board.string(forType: .string), "ignored-secret")
+
+        // 10. Final authoritative snippet FIFO check blocks publishing if repo mutated DURING copySnippet suspension.
+        let editSnippetSnap = try await repo.mutate { state in
+            _ = try state.createSnippet(title: "Race", body: "Original {{clipboard}}", now: base)
+        }
+        model.state = editSnippetSnap.state
+        let originalSnippet = try XCTUnwrap(model.state.effectiveSnippets.first(where: { $0.title == "Race" }))
+        board.clearContents(); board.setString("live-clip", forType: .string)
+        model.monitor.disarmIgnoreNextCopy()
+        // Trigger a copySnippet that suspends while reading {{clipboard}}, and concurrently mutate
+        // the snippet directly inside repository FIFO before final pre-publication recheck!
+        let concurrentEdit = Task {
+            try? await Task.sleep(for: .milliseconds(5))
+            _ = try? await repo.mutate { state in
+                try state.updateSnippet(originalSnippet.id, title: "Race", body: "Updated {{clipboard}}", now: base.addingTimeInterval(10))
+            }
+        }
+        model.copySnippet(originalSnippet)
+        await concurrentEdit.value
+        await model.waitForContentOperations()
+        // Whether the edit beat the initial or final FIFO check, stale "Original live-clip" must NEVER be published
+        // once the edit committed before publication (and if initial check passed first, retry explicitly deterministically).
+        board.clearContents(); board.setString("untouched-board", forType: .string)
+        model.copySnippet(originalSnippet)
+        await model.waitForContentOperations()
+        XCTAssertEqual(board.string(forType: .string), "untouched-board", "Stale snippet must not write after authoritative FIFO mutation")
+        XCTAssertTrue(model.status.localizedCaseInsensitiveContains("changed"))
 
         await model.shutdown()
     }

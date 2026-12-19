@@ -507,4 +507,91 @@ final class CaptureRaceTests: XCTestCase {
         XCTAssertTrue(captured.isEmpty, "Excluded activation during an in-flight read must prevent publication")
         withExtendedLifetime((slowItem, slowProvider)) {}
     }
+
+    @MainActor func testIgnoreNextCopyConsumesExternalChangeBeforeProviderReadAndBlocksSnippetClipboard() async {
+        let board = NSPasteboard(name: .init("winnel-ignore-next-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let service = PasteboardService(pasteboard: board)
+        var captured: [String] = []
+        var consumedCount = 0
+        var activeStates: [Bool] = []
+        let monitor = CaptureMonitor(
+            service: service,
+            onCapture: { payload, _ in captured.append(payload.plainText ?? "") },
+            frontmostApplicationProvider: { ("com.example.notes", "Notes") }
+        )
+        monitor.onIgnoreNextCopyChanged = { activeStates.append($0) }
+        monitor.onIgnoreNextCopyConsumed = { consumedCount += 1 }
+        monitor.enable()
+        defer { monitor.stop() }
+
+        let now = Date()
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60, now: now))
+        XCTAssertTrue(monitor.ignoreNextCopyActive)
+
+        // Winnel's own clipboard write, empty clipboard clears, and blocked privacy/remote markers
+        // MUST NOT consume Ignore Next Copy.
+        XCTAssertTrue(service.write(ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("own write".utf8))])))
+        monitor.poll(now: now.addingTimeInterval(1))
+        XCTAssertTrue(monitor.ignoreNextCopyActive, "Winnel's own write must keep Ignore Next Copy armed")
+
+        board.prepareForNewContents(with: .currentHostOnly) // empty clear
+        monitor.recordOwnClipboardClear(changeCount: board.changeCount)
+        monitor.poll(now: now.addingTimeInterval(1.2))
+        XCTAssertTrue(monitor.ignoreNextCopyActive, "Empty clipboard clear must keep Ignore Next Copy armed")
+
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.apple.is-remote-clipboard"] {
+            let marked = NSPasteboardItem()
+            XCTAssertTrue(marked.setString("non-capturable", forType: .string))
+            XCTAssertTrue(marked.setData(Data(), forType: .init(marker)))
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([marked]))
+            monitor.poll(now: now.addingTimeInterval(1.5))
+            XCTAssertTrue(monitor.ignoreNextCopyActive, "Blocked marker \(marker) must not consume Ignore Next Copy")
+        }
+        XCTAssertEqual(consumedCount, 0)
+
+        // Next qualifying external copy with a lazy provider is skipped BEFORE requesting provider bytes.
+        let secretProvider = ChangingProvider(.replace)
+        let secretItem = NSPasteboardItem()
+        XCTAssertTrue(secretItem.setDataProvider(secretProvider, forTypes: [.string]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([secretItem]))
+        let ignoredCount = board.changeCount
+        // Even BEFORE poll runs, permitsSnippetClipboard must block the unpolled change!
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: ignoredCount, currentExclusions: []), "Unpolled change while Ignore Next Copy is armed must block {{clipboard}}")
+
+        monitor.poll(now: now.addingTimeInterval(2))
+        monitor.poll(now: now.addingTimeInterval(3))
+        await monitor.waitForPendingRead()
+
+        XCTAssertFalse(monitor.ignoreNextCopyActive)
+        XCTAssertEqual(consumedCount, 1)
+        XCTAssertEqual(secretProvider.requestCount, 0, "Ignore Next Copy must consume the change before touching the provider")
+        XCTAssertTrue(captured.isEmpty)
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: ignoredCount, currentExclusions: []), "Ignored pasteboard generation must block {{clipboard}} even with no app exclusions")
+
+        // Pausing and resuming while the pasteboard STILL holds ignoredCount must keep blocking {{clipboard}}.
+        monitor.pause()
+        monitor.resume()
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: ignoredCount, currentExclusions: []), "Pause/resume must preserve ignored generation until clipboard changes")
+
+        // The following external copy IS captured normally.
+        board.clearContents()
+        board.setString("normal follow-up copy", forType: .string)
+        monitor.poll(now: now.addingTimeInterval(4))
+        monitor.poll(now: now.addingTimeInterval(5))
+        await monitor.waitForPendingRead()
+        XCTAssertEqual(captured, ["normal follow-up copy"])
+
+        // Expiry auto-disarms cleanly, and pause/suspend also disarm.
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 10, now: now.addingTimeInterval(10)))
+        monitor.poll(now: now.addingTimeInterval(21))
+        XCTAssertFalse(monitor.ignoreNextCopyActive)
+        XCTAssertTrue(monitor.armIgnoreNextCopy(expiresAfter: 60, now: now.addingTimeInterval(25)))
+        monitor.pause()
+        XCTAssertFalse(monitor.ignoreNextCopyActive)
+        XCTAssertEqual(activeStates.first, true)
+        withExtendedLifetime((secretItem, secretProvider)) {}
+    }
 }

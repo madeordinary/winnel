@@ -15,31 +15,46 @@ struct ClipCardView: View {
     var hasAssociatedLink = false
     var allowsMultiSelection = true
     var canLoadThumbnail = true
+    var textScale: CGFloat = 1.0
+    var plainTextByDefault = false
     var thumbnail: NSImage? = nil
     var height: CGFloat = 132
     var onRequestThumbnail: (() -> Void)? = nil
     var onSelect: (_ extendSelection: Bool) -> Void
     var onActivate: () -> Void
+    var onCopy: (() -> Void)? = nil
     var onPreview: () -> Void
     var onTogglePin: () -> Void
     var onDelete: () -> Void
     var onCopyPlainText: (() -> Void)? = nil
+    var onCopyOriginalFormat: (() -> Void)? = nil
     var onCopyTransform: ((TextTransform) -> Void)? = nil
     var onCopyAndPin: (() -> Void)? = nil
+    var onCopyAndDelete: (() -> Void)? = nil
     var onEditAnnotations: (() -> Void)? = nil
     var stacks: [SavedStack] = []
     var onAddToStack: ((UUID) -> Void)? = nil
 
     @State private var isHovered = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var colorLiteral: ColorLiteral? {
         guard [.text, .richText].contains(item.kind) else { return nil }
         return ColorLiteral(hexLiteral: item.textPreview)
     }
     private var linkInfo: LocalLinkInfo? {
-        guard item.kind == .url else { return nil }
-        return LocalLinkInfo(rawString: item.textPreview)
+        guard item.kind == .url, let url = item.explicitURL else { return nil }
+        return LocalLinkInfo(rawString: url)
+    }
+
+    private var autoCopiesAsPlainText: Bool {
+        guard plainTextByDefault else { return false }
+        switch item.kind {
+        case .text, .richText: return item.hasEmbeddedImage != true
+        case .url: return item.hasEmbeddedImage == false
+        case .image, .files: return false
+        }
     }
 
     var body: some View {
@@ -53,7 +68,10 @@ struct ClipCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? WinnelStyle.accent : WinnelStyle.cardBorder(for: scheme), lineWidth: isSelected ? 2 : 0.75)
+                .strokeBorder(
+                    isSelected ? WinnelStyle.accent : (contrast == .increased ? Color.primary.opacity(0.45) : WinnelStyle.cardBorder(for: scheme)),
+                    lineWidth: isSelected ? (contrast == .increased ? 2.5 : 2) : (contrast == .increased ? 1.25 : 0.75)
+                )
         )
         .shadow(color: Color.black.opacity(scheme == .dark ? (isSelected ? 0.35 : 0.22) : (isSelected ? 0.12 : 0.05)), radius: isSelected ? 6 : 2, y: 1)
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -81,11 +99,17 @@ struct ClipCardView: View {
         .accessibilityHint(allowsMultiSelection ? String(localized: "Double-click or press Return to copy. Use actions to preview, pin, add to selection or delete.", bundle: L10n.bundle) : String(localized: "Click to inspect or double-click to copy. Use actions to preview, pin or delete.", bundle: L10n.bundle))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityActions {
-            Button(String(localized: "Copy", bundle: L10n.bundle)) { onActivate() }
+            Button(autoCopiesAsPlainText ? String(localized: "Copy as Plain Text", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle)) { (onCopy ?? onActivate)() }
+            if autoCopiesAsPlainText, let onCopyOriginalFormat {
+                Button(String(localized: "Copy Original Format", bundle: L10n.bundle)) { onCopyOriginalFormat() }
+            }
             if let onCopyAndPin {
                 Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { onCopyAndPin() }
             }
-            if let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
+            if let onCopyAndDelete {
+                Button(String(localized: "Copy & Delete", bundle: L10n.bundle)) { onCopyAndDelete() }
+            }
+            if !autoCopiesAsPlainText, let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
                 Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { onCopyPlainText() }
             }
             if let onEditAnnotations {
@@ -239,7 +263,7 @@ struct ClipCardView: View {
                         .lineLimit(1)
                 }
             }
-            Text(WinnelStyle.highlighted(WinnelStyle.displayText(info.displayPath.isEmpty ? item.textPreview : info.displayPath), query: query, font: .system(size: 11.5)))
+            Text(WinnelStyle.highlighted(WinnelStyle.displayText(info.displayPath.isEmpty ? (item.explicitURL ?? item.textPreview) : info.displayPath), query: query, font: .system(size: 11.5)))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(item.hasAnnotations ? 1 : 2)
@@ -290,13 +314,13 @@ struct ClipCardView: View {
         let hasTitle = item.title?.isEmpty == false
         return VStack(alignment: .leading, spacing: hasTitle ? 4 : 6) {
             if let title = item.title, !title.isEmpty {
-                Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 12.5, weight: .semibold)))
-                    .font(.system(size: 12.5, weight: .semibold))
+                Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 12.5 * textScale, weight: .semibold)))
+                    .font(.system(size: 12.5 * textScale, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
-            Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query, font: .system(size: hasTitle ? 11.5 : 12.5)))
-                .font(.system(size: hasTitle ? 11.5 : 12.5))
+            Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query, font: .system(size: (hasTitle ? 11.5 : 12.5) * textScale)))
+                .font(.system(size: (hasTitle ? 11.5 : 12.5) * textScale))
                 .foregroundStyle(hasTitle ? .secondary : .primary)
                 .lineSpacing(2)
                 .lineLimit(hasTitle ? (item.hasAnnotations ? 2 : 3) : (item.hasAnnotations ? (height > 140 ? 3 : 2) : (height > 140 ? 4 : 3)))
@@ -404,11 +428,17 @@ struct ClipCardView: View {
     // MARK: Context Menu & Accessibility
 
     @ViewBuilder private var contextMenuItems: some View {
-        Button(String(localized: "Copy", bundle: L10n.bundle)) { onActivate() }
+        Button(autoCopiesAsPlainText ? String(localized: "Copy as Plain Text", bundle: L10n.bundle) : String(localized: "Copy", bundle: L10n.bundle)) { (onCopy ?? onActivate)() }
+        if autoCopiesAsPlainText, let onCopyOriginalFormat {
+            Button(String(localized: "Copy Original Format", bundle: L10n.bundle)) { onCopyOriginalFormat() }
+        }
         if let onCopyAndPin {
             Button(String(localized: "Copy & Pin", bundle: L10n.bundle)) { onCopyAndPin() }
         }
-        if let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
+        if let onCopyAndDelete {
+            Button(String(localized: "Copy & Delete", bundle: L10n.bundle)) { onCopyAndDelete() }
+        }
+        if !autoCopiesAsPlainText, let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
             Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { onCopyPlainText() }
         }
         if let onCopyTransform, [.text, .richText, .url].contains(item.kind) {

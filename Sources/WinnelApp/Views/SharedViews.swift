@@ -163,6 +163,38 @@ extension DeduplicationMode {
         }
     }
 }
+extension DirectPasteMode {
+    var label: String {
+        switch self {
+        case .strictAllowlist: String(localized: "Strict allowlist (default)", bundle: L10n.bundle)
+        case .safeTargets: String(localized: "Safe text fields (opt-in)", bundle: L10n.bundle)
+        }
+    }
+}
+extension InterfaceTextSize {
+    var label: String {
+        switch self {
+        case .compact: String(localized: "Compact", bundle: L10n.bundle)
+        case .standard: String(localized: "Standard", bundle: L10n.bundle)
+        case .comfortable: String(localized: "Comfortable", bundle: L10n.bundle)
+        }
+    }
+    var scale: CGFloat {
+        switch self {
+        case .compact: 0.92
+        case .standard: 1.0
+        case .comfortable: 1.12
+        }
+    }
+}
+extension PalettePresentation {
+    var label: String {
+        switch self {
+        case .cards: String(localized: "Cards", bundle: L10n.bundle)
+        case .list: String(localized: "List", bundle: L10n.bundle)
+        }
+    }
+}
 extension CombinationFormat {
     var label: String { switch self { case .newline: String(localized: "Newline separated", bundle: L10n.bundle); case .bullets: String(localized: "Bullets", bundle: L10n.bundle); case .numbered: String(localized: "Numbered list", bundle: L10n.bundle); case .markdownLinks: String(localized: "Markdown links", bundle: L10n.bundle); case .jsonArray: String(localized: "JSON string array", bundle: L10n.bundle) } }
 }
@@ -232,6 +264,7 @@ struct CollectionPillButton: View {
     let isSelected: Bool
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
@@ -251,9 +284,220 @@ struct CollectionPillButton: View {
             .padding(.horizontal, title.isEmpty ? 9 : 11).frame(height: 28)
             .foregroundStyle(isSelected ? WinnelStyle.activePillForeground(for: scheme) : Color.primary.opacity(0.85))
             .background(isSelected ? WinnelStyle.activePill(for: scheme) : WinnelStyle.inactivePill(for: scheme), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        contrast == .increased ? Color.primary.opacity(isSelected ? 0.85 : 0.4) : Color.clear,
+                        lineWidth: contrast == .increased ? 1 : 0
+                    )
+            )
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Shared Type / Source App / Tag filter menu cluster with VoiceOver values and high-contrast borders.
+struct FilterMenusBar: View {
+    @Binding var kindFilter: ClipKind?
+    @Binding var sourceAppFilter: String?
+    @Binding var tagFilter: String?
+    let availableSourceApps: [(id: String, name: String)]
+    let availableTags: [String]
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private func circleOverlay(active: Bool) -> some View {
+        Circle().strokeBorder(
+            contrast == .increased ? (active ? WinnelStyle.accent : Color.primary.opacity(0.4)) : Color.clear,
+            lineWidth: contrast == .increased ? 1 : 0
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu {
+                Button { kindFilter = nil } label: {
+                    HStack { Text(String(localized: "All types", bundle: L10n.bundle)); if kindFilter == nil { Image(systemName: "checkmark") } }
+                }
+                Divider()
+                ForEach(ClipKind.allCases, id: \.self) { kind in
+                    Button { kindFilter = kindFilter == kind ? nil : kind } label: {
+                        Label(kind.label, systemImage: kindFilter == kind ? "checkmark" : kind.symbol)
+                    }
+                }
+            } label: {
+                Image(systemName: kindFilter?.symbol ?? "line.3.horizontal.decrease")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(kindFilter != nil ? WinnelStyle.accent : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(kindFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
+                    .overlay(circleOverlay(active: kindFilter != nil))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .tint(kindFilter != nil ? WinnelStyle.accent : .secondary)
+            .help(kindFilter.map { String(localized: "Type filter: \($0.label)", bundle: L10n.bundle) } ?? String(localized: "Filter by content type", bundle: L10n.bundle))
+            .accessibilityLabel(String(localized: "Filter by content type", bundle: L10n.bundle))
+            .accessibilityValue(kindFilter?.label ?? String(localized: "All types", bundle: L10n.bundle))
+
+            Menu {
+                Button { sourceAppFilter = nil } label: {
+                    HStack { Text(String(localized: "All apps", bundle: L10n.bundle)); if sourceAppFilter == nil { Image(systemName: "checkmark") } }
+                }
+                if !availableSourceApps.isEmpty {
+                    Divider()
+                    ForEach(availableSourceApps, id: \.id) { app in
+                        Button { sourceAppFilter = sourceAppFilter == app.id ? nil : app.id } label: {
+                            HStack {
+                                Text(app.name)
+                                if sourceAppFilter == app.id { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "app.badge")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(sourceAppFilter != nil ? WinnelStyle.accent : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(sourceAppFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
+                    .overlay(circleOverlay(active: sourceAppFilter != nil))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .tint(sourceAppFilter != nil ? WinnelStyle.accent : .secondary)
+            .help(String(localized: "Filter by source app", bundle: L10n.bundle))
+            .accessibilityLabel(String(localized: "Filter by source app", bundle: L10n.bundle))
+            .accessibilityValue(availableSourceApps.first(where: { $0.id == sourceAppFilter })?.name ?? String(localized: "All apps", bundle: L10n.bundle))
+
+            Menu {
+                Button { tagFilter = nil } label: {
+                    HStack { Text(String(localized: "All tags", bundle: L10n.bundle)); if tagFilter == nil { Image(systemName: "checkmark") } }
+                }
+                if !availableTags.isEmpty {
+                    Divider()
+                    ForEach(availableTags, id: \.self) { tag in
+                        Button { tagFilter = tagFilter == tag ? nil : tag } label: {
+                            HStack {
+                                Text(verbatim: "#\(tag)")
+                                if tagFilter == tag { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "tag")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(tagFilter != nil ? WinnelStyle.accent : .secondary)
+                    .frame(width: 28, height: 28)
+                    .background(tagFilter != nil ? WinnelStyle.accent.opacity(0.16) : WinnelStyle.inactivePill(for: scheme), in: Circle())
+                    .overlay(circleOverlay(active: tagFilter != nil))
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .tint(tagFilter != nil ? WinnelStyle.accent : .secondary)
+            .help(tagFilter.map { String(localized: "Tag filter: #\($0)", bundle: L10n.bundle) } ?? String(localized: "Filter by tag", bundle: L10n.bundle))
+            .accessibilityLabel(String(localized: "Filter by tag", bundle: L10n.bundle))
+            .accessibilityValue(tagFilter.map { "#\($0)" } ?? String(localized: "All tags", bundle: L10n.bundle))
+        }
+    }
+}
+
+/// Removable active filter chips shown whenever Type, App, Tag, or Snippet Folder filters are set.
+struct ActiveFilterChipsBar: View {
+    @Binding var kindFilter: ClipKind?
+    @Binding var sourceAppFilter: String?
+    @Binding var tagFilter: String?
+    let availableSourceApps: [(id: String, name: String)]
+
+    private var activeCount: Int {
+        (kindFilter != nil ? 1 : 0) + (sourceAppFilter != nil ? 1 : 0) + (tagFilter != nil ? 1 : 0)
+    }
+
+    var body: some View {
+        if activeCount > 0 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if let kind = kindFilter {
+                        chip(label: kind.label, symbol: kind.symbol) { kindFilter = nil }
+                    }
+                    if let appID = sourceAppFilter {
+                        let name = availableSourceApps.first(where: { $0.id == appID })?.name ?? appID
+                        chip(label: name, symbol: "app") { sourceAppFilter = nil }
+                    }
+                    if let tag = tagFilter {
+                        chip(label: "#\(tag)", symbol: "tag") { tagFilter = nil }
+                    }
+                    if activeCount > 1 {
+                        Button(String(localized: "Clear all", bundle: L10n.bundle)) {
+                            kindFilter = nil; sourceAppFilter = nil; tagFilter = nil
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 5)
+            }
+        }
+    }
+
+    private func chip(label: String, symbol: String, remove: @escaping () -> Void) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).accessibilityHidden(true)
+            Text(label).font(.system(size: 11, weight: .medium)).lineLimit(1)
+            Button(action: remove) {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(String(localized: "Remove filter \(label)", bundle: L10n.bundle))
+        }
+        .foregroundStyle(WinnelStyle.accent)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(WinnelStyle.accent.opacity(0.14), in: Capsule())
+    }
+}
+
+/// Shared capture state glyph that uses distinct SF Symbols when Differentiate Without Color is enabled.
+struct CaptureStatusIndicator: View {
+    let captureState: CaptureState
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+
+    var body: some View {
+        if differentiateWithoutColor {
+            Image(systemName: captureState == .active ? "checkmark.circle.fill" : (captureState == .paused || captureState == .suspended ? "pause.circle.fill" : "slash.circle"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(captureState == .active ? Color.green : Color.secondary)
+                .accessibilityHidden(true)
+        } else {
+            Circle()
+                .fill(captureState == .active ? Color.green : Color.secondary)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Horizontal snippet folder pill filter bar shared by Palette and Library Snippets views.
+struct SnippetFolderPillBar: View {
+    let folders: [String]
+    @Binding var selectedFolder: String?
+
+    var body: some View {
+        if !folders.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    CollectionPillButton(title: String(localized: "All folders", bundle: L10n.bundle), isSelected: selectedFolder == nil) {
+                        selectedFolder = nil
+                    }
+                    ForEach(folders, id: \.self) { folder in
+                        CollectionPillButton(title: folder, symbol: "folder", isSelected: selectedFolder == folder) {
+                            selectedFolder = selectedFolder == folder ? nil : folder
+                        }
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 5)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(String(localized: "Snippet folders", bundle: L10n.bundle))
+        }
     }
 }
 
@@ -263,17 +507,19 @@ struct ItemRow: View {
     var isSelected = false
     /// Position in a multi-item selection, shown so the paste order is visible before acting.
     var order: Int? = nil
+    var shortcutNumber: Int? = nil
+    var textScale: CGFloat = 1.0
     var thumbnail: NSImage? = nil
     var body: some View {
         HStack(spacing: 10) {
             leadingVisual
             VStack(alignment: .leading, spacing: 2) {
                 if let title = item.title, !title.isEmpty {
-                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 13, weight: .semibold)))
-                        .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 13 * textScale, weight: .semibold)))
+                        .font(.system(size: 13 * textScale, weight: .semibold)).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query))
-                    .font(item.title?.isEmpty == false ? .system(size: 11.5) : .system(size: 13, weight: .medium))
+                Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query, font: item.title?.isEmpty == false ? .system(size: 11.5 * textScale) : .system(size: 13 * textScale, weight: .medium)))
+                    .font(item.title?.isEmpty == false ? .system(size: 11.5 * textScale) : .system(size: 13 * textScale, weight: .medium))
                     .foregroundStyle(item.title?.isEmpty == false ? .secondary : .primary)
                     .lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 5) {
@@ -285,9 +531,18 @@ struct ItemRow: View {
                     if item.hasAnnotations {
                         ItemAnnotationChipsView(item: item, maxTags: 2)
                     }
-                }.font(.system(size: 11)).foregroundStyle(.secondary)
+                }.font(.system(size: 11 * textScale)).foregroundStyle(.secondary)
             }
             if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 11)).foregroundStyle(.secondary).accessibilityLabel(String(localized: "Pinned", bundle: L10n.bundle)) }
+            if let shortcutNumber, (1...9).contains(shortcutNumber) {
+                Text(verbatim: "⌘\(shortcutNumber)")
+                    .font(.system(size: 10 * textScale, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .accessibilityHidden(true)
+            }
             if let order {
                 Text(verbatim: "\(order)").font(.system(size: 11, weight: .bold)).monospacedDigit()
                     .frame(minWidth: 20, minHeight: 20).background(.background, in: Circle()).foregroundStyle(WinnelStyle.accent)
@@ -424,5 +679,111 @@ extension FileAvailability {
         case .unavailable: String(localized: "Unavailable", bundle: L10n.bundle)
         case .relative: String(localized: "Relative", bundle: L10n.bundle)
         }
+    }
+}
+
+struct PayloadPreviewView: View {
+    let item: ClipboardItem
+    let payload: ClipPayload?
+    let thumbnailData: Data?
+    var thumbnailImage: NSImage? = nil
+    let thumbnailFinished: Bool
+    var linkAction: PreviewLinkAction? = nil
+    var textScale: CGFloat = 1.0
+    var onCopyColorFormat: ((ColorFormat) -> Void)? = nil
+    var onOpenLink: (() -> Void)? = nil
+
+    var body: some View {
+        if let payload {
+            if item.kind == .image {
+                Group {
+                    if let image = thumbnailImage ?? thumbnailData.flatMap(NSImage.init(data:)) {
+                        Image(nsImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 260)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .accessibilityLabel(String(localized: "Bounded captured image preview", bundle: L10n.bundle))
+                    } else if thumbnailFinished {
+                        Label(String(localized: "Image preview unavailable", bundle: L10n.bundle), systemImage: "photo.badge.exclamationmark").foregroundStyle(.secondary)
+                    } else {
+                        ProgressView(String(localized: "Preparing bounded image preview…", bundle: L10n.bundle))
+                    }
+                }
+            } else if item.kind == .files {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(payload.fileReferences.enumerated()), id: \.offset) { _, file in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(nsImage: LocalIconCache.shared.fileIcon(displayName: file.displayName))
+                                .resizable().interpolation(.high).scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(WinnelStyle.displayText(file.displayName)).font(.system(size: 13 * textScale, weight: .semibold))
+                                Text(WinnelStyle.displayText(file.urlString)).font(.system(size: 11 * textScale)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                Text(file.availability.label).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Text(String(localized: "File references only. Winnel does not copy the file contents.", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
+                }
+            } else if item.kind == .url {
+                let excerpt = payload.boundedURLText()
+                let displayRaw = excerpt?.text ?? item.textPreview
+                let isTruncated = excerpt?.isTruncated == true
+                let info = LocalLinkInfo(rawString: displayRaw)
+                VStack(alignment: .leading, spacing: 10) {
+                    if let info {
+                        HStack(spacing: 10) {
+                            Text(info.monogram).font(.system(size: 14 * textScale, weight: .bold)).foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(WinnelStyle.linkTint(index: info.tintIndex), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(info.displayHost).font(.system(size: 14 * textScale, weight: .semibold))
+                                Text(info.scheme.uppercased()).font(.system(size: 10 * textScale, weight: .semibold)).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Text(WinnelStyle.displayText(displayRaw)).font(.system(size: 12 * textScale, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if isTruncated {
+                        Text(String(localized: "Showing a bounded URL excerpt. Copy and Open use the complete captured URL.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let linkAction, let onOpenLink {
+                        Button { onOpenLink() } label: {
+                            Label(linkAction == .mail ? String(localized: "Open in Mail", bundle: L10n.bundle) : String(localized: "Open in Browser", bundle: L10n.bundle), systemImage: "arrow.up.right")
+                        }.controlSize(.small)
+                    }
+                }
+            } else {
+                let excerpt = payload.boundedPlainText()
+                if let text = excerpt?.text, excerpt?.isTruncated == false, let literal = ColorLiteral(hexLiteral: text) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(.sRGB, red: literal.red, green: literal.green, blue: literal.blue, opacity: literal.alpha))
+                            .frame(maxWidth: .infinity).frame(height: 76)
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.secondary.opacity(0.3), lineWidth: 0.5))
+                            .accessibilityLabel(String(localized: "Color swatch for \(literal.hexString)", bundle: L10n.bundle))
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(ColorFormat.allCases, id: \.self) { format in
+                                let value = literal.formatted(format)
+                                HStack(spacing: 8) {
+                                    Text(format.label).font(.system(size: 10.5 * textScale, weight: .semibold)).foregroundStyle(.secondary).frame(width: 38, alignment: .leading)
+                                    Text(value).font(.system(size: 11.5 * textScale, design: .monospaced)).textSelection(.enabled).lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if let onCopyColorFormat {
+                                        Button { onCopyColorFormat(format) } label: {
+                                            Image(systemName: "doc.on.doc").font(.system(size: 11))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help(String(localized: "Copy \(format.label)", bundle: L10n.bundle))
+                                        .accessibilityLabel(String(localized: "Copy \(format.label) \(value)", bundle: L10n.bundle))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(WinnelStyle.displayText(excerpt?.text ?? item.textPreview)).font(.system(size: 13 * textScale)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if excerpt?.isTruncated == true { Text(String(localized: "Showing a bounded text excerpt. Copy and Export still use the complete captured content.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary) }
+                }
+            }
+        } else { ProgressView(String(localized: "Loading preview…", bundle: L10n.bundle)) }
     }
 }
