@@ -28,6 +28,7 @@ struct SettingsView: View {
     @State private var clearing: ClearAction?
     @State private var pendingClearWindow: ClearRecentWindow?
     @State private var pendingRetention: Retention?
+    @State private var pendingRecentLimit: Int?
     private enum ClearAction: String, Identifiable { case recent, all, clipboard; var id: String { rawValue } }
     private static let captureLimitChoices: [Int] = [1 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024, 20 * 1024 * 1024]
     private static let alwaysSuggestedPrivacyApps: [(id: String, name: String)] = [
@@ -82,6 +83,12 @@ struct SettingsView: View {
             Button(String(localized: "Remove items", bundle: L10n.bundle), role: .destructive) { if let retention = pendingRetention { applyRetention(retention) }; pendingRetention = nil }
         } message: {
             if let retention = pendingRetention { let count = model.itemsRemovedByRetention(retention); Text(String(localized: "Switching to \(retention.label) removes unsaved recent items now. Items to remove: \(count). Pins and saved stacks stay.", bundle: L10n.bundle)) }
+        }
+        .alert(String(localized: "Lower recent history limit?", bundle: L10n.bundle), isPresented: Binding(get: { pendingRecentLimit != nil }, set: { if !$0 { pendingRecentLimit = nil } })) {
+            Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { pendingRecentLimit = nil }
+            Button(String(localized: "Remove items", bundle: L10n.bundle), role: .destructive) { if let limit = pendingRecentLimit { applyRecentLimit(limit) }; pendingRecentLimit = nil }
+        } message: {
+            if let limit = pendingRecentLimit { let count = model.itemsRemovedByRecentLimit(limit); Text(String(localized: "Lowering the recent limit to \(limit) removes unsaved recent items now. Items to remove: \(count). Pins and saved stacks stay.", bundle: L10n.bundle)) }
         }
         .alert(pendingClearWindow?.title ?? String(localized: "Clear recent copies?", bundle: L10n.bundle), isPresented: Binding(get: { pendingClearWindow != nil }, set: { if !$0 { pendingClearWindow = nil } })) {
             Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { pendingClearWindow = nil }
@@ -180,11 +187,28 @@ struct SettingsView: View {
         case .storage:
             Section {
                 Picker(String(localized: "Recent copies", bundle: L10n.bundle), selection: Binding(get: { model.state.settings.retention }, set: requestRetention)) { ForEach(Retention.allCases, id: \.self) { Text($0.label).tag($0) } }
-                LabeledContent(String(localized: "Most recent copies kept", bundle: L10n.bundle), value: "\(model.state.settings.recentLimit)")
+                Picker(String(localized: "Most recent copies kept", bundle: L10n.bundle), selection: Binding(
+                    get: {
+                        Settings.allowedRecentLimits.contains(model.state.settings.recentLimit) ? model.state.settings.recentLimit : 200
+                    },
+                    set: requestRecentLimit
+                )) {
+                    ForEach(Settings.allowedRecentLimits, id: \.self) { limit in
+                        Text("\(limit)").tag(limit)
+                    }
+                }
+                Picker(String(localized: "Duplicate copies", bundle: L10n.bundle), selection: Binding(
+                    get: { model.state.settings.effectiveDeduplicationMode },
+                    set: { mode in model.updateSettings { $0.deduplicationMode = mode } }
+                )) {
+                    ForEach(DeduplicationMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
             } header: {
                 Text(String(localized: "Keep", bundle: L10n.bundle))
             } footer: {
-                Text(String(localized: "Pins, saved stacks and saved snippets stay until you remove them. Adding a note or tag does not pin a recent item. Removing a final saved reference keeps an item only while its actual copy time is eligible.", bundle: L10n.bundle))
+                Text(String(localized: "Pins, saved stacks and saved snippets stay until you remove them. Adding a title, note or tag does not pin a recent item. Moving existing duplicates to top applies only to unsaved recent history and never alters pins or saved stacks.", bundle: L10n.bundle))
             }
             Section {
                 LabeledContent(String(localized: "Managed storage", bundle: L10n.bundle), value: WinnelStyle.bytes(model.usageBytes))
@@ -302,6 +326,13 @@ struct SettingsView: View {
         if model.itemsRemovedByRetention(retention) > 0 { pendingRetention = retention } else { applyRetention(retention) }
     }
     private func applyRetention(_ retention: Retention) { var settings = model.state.settings; settings.retention = retention; model.updateSettings(settings) }
+    private func requestRecentLimit(_ limit: Int) {
+        guard limit != model.state.settings.recentLimit else { return }
+        if model.itemsRemovedByRecentLimit(limit) > 0 { pendingRecentLimit = limit } else { applyRecentLimit(limit) }
+    }
+    private func applyRecentLimit(_ limit: Int) {
+        model.updateSettings { $0.recentLimit = min(max(1, limit), Settings.maxRecentLimit) }
+    }
     private func appName(_ identifier: String) -> String? {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier).map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") }
     }

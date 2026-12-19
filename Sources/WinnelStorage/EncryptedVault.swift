@@ -265,12 +265,40 @@ public actor EncryptedVault {
     }
     public func clearCachedKey() async { await provider.clearCache() }
     private func key(create: Bool, allowInteraction: Bool = false) async throws -> SymmetricKey {
-        let existing = try names()
-        guard let data = try await provider.key(createIfMissing: create && existing.isEmpty, allowInteraction: allowInteraction) else { throw VaultError.keyUnavailable }
+        let shouldCreate: Bool
+        if create {
+            let existing = try names()
+            shouldCreate = existing.isEmpty
+        } else {
+            shouldCreate = false
+        }
+        guard let data = try await provider.key(createIfMissing: shouldCreate, allowInteraction: allowInteraction) else { throw VaultError.keyUnavailable }
         guard data.count == 32 else { throw VaultError.invalidKey }
         return SymmetricKey(data: data)
     }
-    private func isStageName(_ name: String) -> Bool { name.hasPrefix("stage-") && UUID(uuidString: String(name.dropFirst(6))) != nil }
+    private func isStageName(_ name: String) -> Bool {
+        name.hasPrefix("stage-") && Self.isUUIDString(name.utf8.dropFirst(6))
+    }
+    private static func isSealedPayloadName(_ name: String) -> Bool {
+        let utf8 = name.utf8
+        guard utf8.count == 43, name.hasSuffix(".sealed") else { return false }
+        return isUUIDString(utf8.prefix(36))
+    }
+    private static func isUUIDString<S: Collection>(_ bytes: S) -> Bool where S.Element == UInt8 {
+        guard bytes.count == 36 else { return false }
+        var idx = bytes.startIndex
+        for pos in 0..<36 {
+            let b = bytes[idx]
+            if pos == 8 || pos == 13 || pos == 18 || pos == 23 {
+                if b != 0x2D { return false } // '-'
+            } else {
+                let isHex = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+                if !isHex { return false }
+            }
+            bytes.formIndex(after: &idx)
+        }
+        return true
+    }
     private func payloadName(_ id: UUID) -> String { id.uuidString.lowercased() + ".sealed" }
     private func read(_ name: String, bound: Int) throws -> Data {
         let count = try size(name)
@@ -349,7 +377,8 @@ public actor EncryptedVault {
         }
         guard success else { throw VaultError.ioFailure }
     }
-    public func commit(manifest: Data, newPayloads: [UUID: Data], retaining: Set<UUID>, allowInteractiveKey: Bool = false, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws {
+    @discardableResult
+    public func commit(manifest: Data, newPayloads: [UUID: Data], retaining: Set<UUID>, allowInteractiveKey: Bool = false, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> Int {
         guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
         defer { operationInProgress = false }
         guard manifest.count <= limits.manifestBytes, newPayloads.values.allSatisfy({ $0.count <= limits.payloadBytes }), Set(newPayloads.keys).isSubset(of: retaining) else { throw VaultError.sizeLimit }
@@ -360,7 +389,7 @@ public actor EncryptedVault {
         beforeSizes.reserveCapacity(before.count)
         var current = 0
         for name in before {
-            guard name == "manifest.sealed" || isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) else { throw VaultError.unsafePath }
+            guard name == "manifest.sealed" || isStageName(name) || Self.isSealedPayloadName(name) else { throw VaultError.unsafePath }
             let fileBytes = try size(name)
             guard fileBytes <= Int.max - current else { throw VaultError.storageLimit }
             current += fileBytes
@@ -375,57 +404,62 @@ public actor EncryptedVault {
                 throw VaultError.corruptData
             }
         }
-        // Only read and authenticate an existing payload when `newPayloads` attempts to write
-        // the same UUID, preserving payload immutability without decrypting every unchanged
-        // payload on every commit. Size bounds are still enforced from stat results, and full
-        // payload authentication still runs on every readPayload.
+        // Compute filename once per retained UUID and verify presence BEFORE byte accounting so a
+        // missing live payload is always reported as `.missingPayload` regardless of Set iteration order.
+        var keep = Set<String>(minimumCapacity: retaining.count + 1)
+        keep.insert("manifest.sealed")
+        var retainedEntries: [(id: UUID, name: String, existingBytes: Int?)] = []
+        retainedEntries.reserveCapacity(retaining.count)
         for id in retaining {
             let name = payloadName(id)
+            keep.insert(name)
             if let existingBytes = beforeSizes[name] {
                 guard existingBytes <= limits.payloadBytes + Self.overhead else { throw VaultError.sizeLimit }
-                if let replacement = newPayloads[id] {
+                retainedEntries.append((id: id, name: name, existingBytes: existingBytes))
+            } else if newPayloads[id] != nil {
+                retainedEntries.append((id: id, name: name, existingBytes: nil))
+            } else {
+                throw VaultError.missingPayload
+            }
+        }
+        var additions: [(id: UUID, name: String, data: Data)] = []
+        additions.reserveCapacity(newPayloads.count)
+        let manifestBytes = manifest.count + Self.overhead
+        var extra = manifestBytes
+        var finalBytes = manifestBytes
+        for entry in retainedEntries {
+            if let existingBytes = entry.existingBytes {
+                if let replacement = newPayloads[entry.id] {
                     do {
-                        let old = try unseal(read(name, bound: limits.payloadBytes + Self.overhead), role: name, key: secret)
+                        let old = try unseal(read(entry.name, bound: limits.payloadBytes + Self.overhead), role: entry.name, key: secret)
                         if replacement != old { throw VaultError.immutablePayload }
                     } catch VaultError.corruptData {
                         await provider.clearCache()
                         throw VaultError.corruptData
                     }
                 }
-            } else if newPayloads[id] == nil { throw VaultError.missingPayload }
-        }
-        let additions = newPayloads.filter { beforeSizes[payloadName($0.key)] == nil }
-        var extra = manifest.count + Self.overhead
-        for payload in additions.values {
-            let bytes = payload.count + Self.overhead
-            guard bytes <= limits.totalBytes, extra <= limits.totalBytes - bytes else { throw VaultError.storageLimit }
-            extra += bytes
+                guard existingBytes <= limits.totalBytes, finalBytes <= limits.totalBytes - existingBytes else { throw VaultError.storageLimit }
+                finalBytes += existingBytes
+            } else if let added = newPayloads[entry.id] {
+                let bytes = added.count + Self.overhead
+                guard bytes <= limits.totalBytes, extra <= limits.totalBytes - bytes else { throw VaultError.storageLimit }
+                extra += bytes
+                guard finalBytes <= limits.totalBytes - bytes else { throw VaultError.storageLimit }
+                finalBytes += bytes
+                additions.append((id: entry.id, name: entry.name, data: added))
+            }
         }
         guard extra <= limits.totalBytes, current <= limits.totalBytes - extra else { throw VaultError.storageLimit }
         // Reserve space for a second copy of the next manifest. Otherwise a nearly full
         // vault could accept growth and later reject a shrinking deletion transaction.
-        let manifestBytes = manifest.count + Self.overhead
-        var finalBytes = manifestBytes
-        for id in retaining {
-            let bytes: Int
-            if let added = additions[id] {
-                bytes = added.count + Self.overhead
-            } else if let existingBytes = beforeSizes[payloadName(id)] {
-                bytes = existingBytes
-            } else {
-                throw VaultError.missingPayload
-            }
-            guard bytes <= limits.totalBytes, finalBytes <= limits.totalBytes - bytes else { throw VaultError.storageLimit }
-            finalBytes += bytes
-        }
         guard manifestBytes <= limits.totalBytes, finalBytes <= limits.totalBytes - manifestBytes else { throw VaultError.storageLimit }
         var created: [String] = []
         let stage = "stage-" + UUID().uuidString.lowercased()
         do {
             try failureInjector?(.beforePayloads)
-            for (id, data) in additions {
-                let name = payloadName(id); created.append(name)
-                try write(seal(data, role: name, key: secret), name: name)
+            for addition in additions {
+                created.append(addition.name)
+                try write(seal(addition.data, role: addition.name, key: secret), name: addition.name)
             }
             try failureInjector?(.afterPayloads)
             created.append(stage)
@@ -441,17 +475,17 @@ public actor EncryptedVault {
         }
         do { try failureInjector?(.afterManifestRename) } catch { throw VaultError.garbageCollectionFailed }
         guard fsync(fd) == 0 else { throw VaultError.garbageCollectionFailed }
-        let keep = Set(retaining.map(payloadName)).union(["manifest.sealed"])
         do {
         try failureInjector?(.beforeGarbageCollection)
         for name in try names() where !keep.contains(name) {
             // Only app-owned artifact names are eligible; unknown files require recovery.
-            guard isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) else { throw VaultError.garbageCollectionFailed }
+            guard isStageName(name) || Self.isSealedPayloadName(name) else { throw VaultError.garbageCollectionFailed }
             _ = try size(name)
             guard unlinkat(fd, name, 0) == 0 else { throw VaultError.garbageCollectionFailed }
         }
         guard fsync(fd) == 0 else { throw VaultError.garbageCollectionFailed }
         } catch { throw VaultError.garbageCollectionFailed }
+        return finalBytes
     }
     /// Copies only encrypted app-owned artifacts; never asks for the unavailable key.
     /// Destination is a new explicit user-selected folder. Bounded record-at-a-time copying.

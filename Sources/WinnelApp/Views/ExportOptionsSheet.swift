@@ -36,7 +36,7 @@ struct ExportOptionsSheet: View {
                                 .font(.callout).foregroundStyle(.secondary)
                             Divider()
                             Toggle(String(localized: "Include captured images as separate assets", bundle: L10n.bundle), isOn: $includeImages)
-                            Toggle(String(localized: "Include item notes and tags", bundle: L10n.bundle), isOn: $includeAnnotations)
+                            Toggle(String(localized: "Include item titles, notes and tags", bundle: L10n.bundle), isOn: $includeAnnotations)
                         }
                     }
 
@@ -55,11 +55,11 @@ struct ExportOptionsSheet: View {
                             let annotatedCount = items.filter(\.hasAnnotations).count
                             if includeAnnotations {
                                 Text(annotatedCount > 0
-                                     ? String(localized: "Items with notes or tags (\(annotatedCount) in this selection) include those annotations in both Markdown and JSON exports.", bundle: L10n.bundle)
-                                     : String(localized: "Items with notes or tags include those annotations in both Markdown and JSON exports.", bundle: L10n.bundle))
+                                     ? String(localized: "Items with titles, notes or tags (\(annotatedCount) in this selection) include those annotations in both Markdown and JSON exports.", bundle: L10n.bundle)
+                                     : String(localized: "Items with titles, notes or tags include those annotations in both Markdown and JSON exports.", bundle: L10n.bundle))
                                     .foregroundStyle(.secondary)
                             } else {
-                                Text(String(localized: "Item notes and tags are omitted from this export.", bundle: L10n.bundle))
+                                Text(String(localized: "Item titles, notes and tags are omitted from this export.", bundle: L10n.bundle))
                                     .foregroundStyle(.secondary)
                             }
                             Text(String(localized: "File entries include metadata and references only. Original file contents are never copied. Missing or relative references remain labeled. Exports are plaintext and are not uploaded or opened automatically.", bundle: L10n.bundle))

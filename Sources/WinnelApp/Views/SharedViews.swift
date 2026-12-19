@@ -64,15 +64,13 @@ enum WinnelStyle {
     }
     static func highlighted(_ text: String, query: String, font: Font = .system(size: 13, weight: .medium)) -> AttributedString {
         var result = AttributedString(text)
-        guard !query.isEmpty else { return result }
-        var search = text.startIndex..<text.endIndex
-        while let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: search) {
+        let terms = SearchQuery.parse(query).highlightTerms
+        guard !terms.isEmpty else { return result }
+        for range in SearchEngine.highlightRanges(in: text, terms: terms) {
             if let attributedRange = Range(range, in: result) {
                 result[attributedRange].backgroundColor = Color.accentColor.opacity(0.28)
                 result[attributedRange].font = font.bold()
             }
-            guard range.upperBound < text.endIndex else { break }
-            search = range.upperBound..<text.endIndex
         }
         return result
     }
@@ -146,7 +144,24 @@ extension ClipKind {
     }
 }
 extension Retention {
-    var label: String { switch self { case .oneHour: String(localized: "1 hour", bundle: L10n.bundle); case .oneDay: String(localized: "24 hours", bundle: L10n.bundle); case .sevenDays: String(localized: "7 days", bundle: L10n.bundle); case .ramOnly: String(localized: "Clear on quit (RAM only)", bundle: L10n.bundle) } }
+    var label: String {
+        switch self {
+        case .oneHour: String(localized: "1 hour", bundle: L10n.bundle)
+        case .oneDay: String(localized: "24 hours", bundle: L10n.bundle)
+        case .sevenDays: String(localized: "7 days", bundle: L10n.bundle)
+        case .thirtyDays: String(localized: "30 days", bundle: L10n.bundle)
+        case .ninetyDays: String(localized: "90 days", bundle: L10n.bundle)
+        case .ramOnly: String(localized: "Clear on quit (RAM only)", bundle: L10n.bundle)
+        }
+    }
+}
+extension DeduplicationMode {
+    var label: String {
+        switch self {
+        case .consecutive: String(localized: "Consecutive copies only", bundle: L10n.bundle)
+        case .moveExistingToTop: String(localized: "Move existing recent copy to top", bundle: L10n.bundle)
+        }
+    }
 }
 extension CombinationFormat {
     var label: String { switch self { case .newline: String(localized: "Newline separated", bundle: L10n.bundle); case .bullets: String(localized: "Bullets", bundle: L10n.bundle); case .numbered: String(localized: "Numbered list", bundle: L10n.bundle); case .markdownLinks: String(localized: "Markdown links", bundle: L10n.bundle); case .jsonArray: String(localized: "JSON string array", bundle: L10n.bundle) } }
@@ -253,8 +268,14 @@ struct ItemRow: View {
         HStack(spacing: 10) {
             leadingVisual
             VStack(alignment: .leading, spacing: 2) {
+                if let title = item.title, !title.isEmpty {
+                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 13, weight: .semibold)))
+                        .font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query))
-                    .font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+                    .font(item.title?.isEmpty == false ? .system(size: 11.5) : .system(size: 13, weight: .medium))
+                    .foregroundStyle(item.title?.isEmpty == false ? .secondary : .primary)
+                    .lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 5) {
                     SourceAppIconView(source: item.source, size: 13)
                     Text(sourceLabel).lineLimit(1)
@@ -337,9 +358,19 @@ struct ItemMetadataView: View {
                 metaRow(String(localized: "TYPE", bundle: L10n.bundle)) { Text(item.kind.label) }
                 metaRow(String(localized: "SIZE", bundle: L10n.bundle)) { Text(WinnelStyle.bytes(item.payloadByteCount)).monospacedDigit() }
             }
+            if let title = item.title, !title.isEmpty {
+                metaRow(String(localized: "TITLE", bundle: L10n.bundle)) {
+                    Text(WinnelStyle.displayText(title)).fontWeight(.semibold).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if let keptLabel {
                 metaRow(String(localized: "KEPT", bundle: L10n.bundle)) {
                     Text(keptLabel).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if item.effectiveCopyCount > 1 {
+                metaRow(String(localized: "COPIES", bundle: L10n.bundle)) {
+                    Text(String(localized: "\(item.effectiveCopyCount) times", bundle: L10n.bundle)).monospacedDigit()
                 }
             }
             if let note = item.note, !note.isEmpty {

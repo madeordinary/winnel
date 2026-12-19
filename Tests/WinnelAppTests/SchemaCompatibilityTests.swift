@@ -94,7 +94,7 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
 
     func testFutureLibrarySchemaRejectsRepeatedLoadsWithoutRewritingSavedCiphertext() async throws {
         let url = try directory(), keys = RecoverableSchemaKeys()
-        let (future, payload) = fixture(schemaVersion: 2)
+        let (future, payload) = fixture(schemaVersion: 3)
         try await seed(url, provider: keys, state: future, payload: payload, manifest: JSONEncoder().encode(future))
         let before = try ciphertext(url)
         let repo = try LibraryRepository(directory: url, provider: keys)
@@ -116,15 +116,15 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
 
     @MainActor func testRejectedLibraryLocksSettingsAndShutdownLeavesCiphertextUnchanged() async throws {
         let url = try directory(), keys = RecoverableSchemaKeys()
-        let (future, payload) = fixture(schemaVersion: 2)
+        let (future, payload) = fixture(schemaVersion: 3)
         try await seed(url, provider: keys, state: future, payload: payload, manifest: JSONEncoder().encode(future))
         let before = try ciphertext(url)
         let repo = try LibraryRepository(directory: url, provider: keys)
         let model = AppModel(fixtureMode: true, repository: repo, pasteboard: NSPasteboard(name: .init("org.madeordinary.winnel.schema-test." + UUID().uuidString)))
         model.retryStorage()
         let deadline = Date().addingTimeInterval(5)
-        while model.recoveryKind != .unreadable, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(model.recoveryKind, .unreadable)
+        while model.recoveryKind != .unsupportedVersion, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.recoveryKind, .unsupportedVersion)
         XCTAssertTrue(model.editsLocked)
         model.updateSettings { $0.updateChecksEnabled = true }
         await model.waitForSettingsWrite()
@@ -362,20 +362,20 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         let repo = try LibraryRepository(
             directory: url,
             provider: keys,
-            vaultLimits: .init(payloadBytes: 64 * 1024, manifestBytes: 2_200, totalBytes: 256 * 1024)
+            vaultLimits: .init(payloadBytes: 64 * 1024, manifestBytes: 3_000, totalBytes: 256 * 1024)
         )
         _ = try await repo.load(now: Date())
         let now = Date()
         let first = try await repo.ingest(
-            ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "a", count: 400).utf8))]),
+            ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "a", count: 1_000).utf8))]),
             source: .init(),
             now: now,
             sessionIDs: []
         )
         let firstID = try XCTUnwrap(first.state.items.first?.id)
-        // Second large-preview item pushes encoded manifest over 2,200 bytes, triggering eviction of `firstID`.
+        // Second large-preview item pushes encoded v2 binary manifest over 3,000 bytes, triggering eviction of `firstID`.
         let second = try await repo.ingest(
-            ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "b", count: 400).utf8))]),
+            ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "b", count: 1_000).utf8))]),
             source: .init(),
             now: now.addingTimeInterval(1),
             sessionIDs: []
@@ -388,7 +388,7 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         _ = try await repo.mutate { _ = try $0.setPinned(secondID, true, now: now.addingTimeInterval(2)) }
         do {
             _ = try await repo.ingest(
-                ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "c", count: 400).utf8))]),
+                ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "c", count: 1_000).utf8))]),
                 source: .init(),
                 now: now.addingTimeInterval(3),
                 sessionIDs: []
@@ -426,12 +426,12 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         }
         let beforeCiphertext = try ciphertext(url)
 
-        // Incoming item preview (~1,400+ bytes with escaped quotes in JSON) + protected snippet exceeds 2,600 bytes
+        // Incoming item (1,024-byte textPreview + 2,048-byte searchText) + 1,200-byte protected snippet exceeds 2,600 bytes
         // even with zero recent items, so ingest must fail transactionally with ZERO recent deletions and ZERO writes.
-        let hugeEscapedPreview = String(repeating: "\"", count: 500)
+        let hugePayloadText = String(repeating: "x", count: 2_000)
         do {
             _ = try await repo.ingest(
-                ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(hugeEscapedPreview.utf8))]),
+                ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(hugePayloadText.utf8))]),
                 source: .init(),
                 now: now.addingTimeInterval(1),
                 sessionIDs: []
@@ -444,5 +444,174 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         let afterState = try await repo.mutate { _ in }
         XCTAssertEqual(afterState.state.items.map(\.id), [recentID], "Eligible recent item must survive a failed manifestTooLarge ingest")
         XCTAssertEqual(try ciphertext(url), beforeCiphertext, "Failed transactional manifestTooLarge ingest must not rewrite vault ciphertext")
+    }
+
+    func testFrozenV020UnicodeManifestLoadsWithoutRewriteAndUpgradesToBinaryV2OnSave() async throws {
+        let itemID = try XCTUnwrap(UUID(uuidString: "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"))
+        let snippetID = try XCTUnwrap(UUID(uuidString: "cccccccc-4444-5555-6666-dddddddddddd"))
+        let longUnicode = "Café Straße İstanbul 🚀 " + String(repeating: "unicode-body-segment ", count: 220) + "tail-v020-needle"
+        let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(longUnicode.utf8))])
+        let escapedBody = longUnicode.replacingOccurrences(of: "\"", with: "\\\"")
+        let frozenV020JSON = """
+        {"items":[{"copiedAt":721779200,"fingerprint":"\(payload.fingerprint)","id":"\(itemID.uuidString)","isPinned":true,"isRecent":false,"kind":"text","note":"Café note 🗒️","payloadByteCount":\(payload.byteCount),"searchText":"\(escapedBody)","source":{"bundleIdentifier":"synthetic.v020","confidence":"established","name":"V020 App"},"tags":["café","v020"],"textPreview":"Café Straße İstanbul 🚀"}],"lastUserCopyID":"\(itemID.uuidString)","schemaVersion":1,"settings":{"captureByteLimit":20971520,"captureEnabled":true,"capturePaused":false,"defaultAction":"copy","directPasteEnabled":false,"excludedBundleIdentifiers":[],"launchAtLogin":false,"nextShortcutKeyCode":45,"nextShortcutModifiers":2304,"onboardingComplete":true,"openPaletteAtPointer":false,"paletteShortcutKeyCode":9,"paletteShortcutModifiers":2304,"recentLimit":200,"retention":"oneDay","showFloatingQueueCard":true,"storageByteLimit":2147483648,"updateChecksEnabled":false},"snippets":[{"body":"Standup {{date}}","createdAt":721779200,"id":"\(snippetID.uuidString)","title":"Standup","updatedAt":721779200}],"stacks":[]}
+        """
+        let url = try directory()
+        let keys = RecoverableSchemaKeys()
+        do {
+            let vault = try EncryptedVault(directory: url, keyProvider: keys)
+            try await vault.commit(manifest: Data(frozenV020JSON.utf8), newPayloads: [itemID: JSONEncoder().encode(payload)], retaining: [itemID])
+        }
+        let before = try ciphertext(url)
+
+        // 1. Opening untouched v0.2.0 JSON manifest must NOT rewrite ciphertext.
+        do {
+            let repo = try LibraryRepository(directory: url, provider: keys)
+            let loaded = try await repo.load(now: Date())
+            XCTAssertEqual(loaded.state.schemaVersion, 1)
+            XCTAssertEqual(loaded.state.items.first?.note, "Café note 🗒️")
+            XCTAssertEqual(loaded.state.items.first?.tags, ["café", "v020"])
+            XCTAssertEqual(loaded.state.effectiveSnippets.map(\.id), [snippetID])
+            XCTAssertEqual(try ciphertext(url), before, "Untouched v0.2.0 manifest must not rewrite ciphertext on load")
+
+            // 2. First ordinary persistent save irreversibly upgrades to v2 binary manifest and compacts > 2 KiB searchText.
+            let saved = try await repo.mutate { $0.settings.retention = .thirtyDays }
+            XCTAssertEqual(saved.state.schemaVersion, 2)
+            XCTAssertEqual(saved.state.settings.retention, .thirtyDays)
+            let upgradedItem = try XCTUnwrap(saved.state.items.first)
+            XCTAssertLessThanOrEqual(upgradedItem.searchText.utf8.count, ClipboardItem.maxSearchTextUTF8Bytes)
+            XCTAssertEqual(upgradedItem.searchTextTruncated, true)
+        }
+
+        // 3. Verify on-disk manifest is now binary `WNLM\x02` and reopens cleanly with zero further rewrite.
+        let afterUpgrade = try ciphertext(url)
+        XCTAssertNotEqual(afterUpgrade, before)
+        do {
+            let vault = try EncryptedVault(directory: url, keyProvider: keys)
+            let loadedManifest = try await vault.loadManifest()
+            let rawManifest = try XCTUnwrap(loadedManifest)
+            XCTAssertTrue(ManifestCodec.isBinaryManifest(rawManifest), "Upgraded manifest must use WNLM\\x02 binary encoding")
+        }
+        do {
+            let reopened = try LibraryRepository(directory: url, provider: keys)
+            let reloaded = try await reopened.load(now: Date())
+            XCTAssertEqual(reloaded.state.schemaVersion, 2)
+            XCTAssertEqual(reloaded.state.settings.retention, .thirtyDays)
+            XCTAssertEqual(try ciphertext(url), afterUpgrade, "Reopening upgraded v2 vault must not rewrite ciphertext")
+            // Full payload tail remains searchable through repository search.
+            let found = try await reopened.search("tail-v020-needle")
+            XCTAssertEqual(found.map(\.id), [itemID])
+        }
+    }
+
+    func testFutureJSONManifestWithUnknownEnumCaseFailsClosedAsUnsupportedVersion() async throws {
+        let url = try directory()
+        let keys = RecoverableSchemaKeys()
+        let itemID = UUID()
+        let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("future payload".utf8))])
+        let futureJSON = """
+        {"items":[],"schemaVersion":3,"settings":{"retention":"oneYearFromFuture"},"stacks":[]}
+        """
+        do {
+            let vault = try EncryptedVault(directory: url, keyProvider: keys)
+            try await vault.commit(manifest: Data(futureJSON.utf8), newPayloads: [itemID: JSONEncoder().encode(payload)], retaining: [itemID])
+        }
+        let before = try ciphertext(url)
+        let repo = try LibraryRepository(directory: url, provider: keys)
+        do {
+            _ = try await repo.load(now: Date())
+            XCTFail("Future schema with unknown enum must fail closed")
+        } catch {
+            XCTAssertEqual(error as? VaultError, .unsupportedVersion)
+        }
+        XCTAssertEqual(try ciphertext(url), before)
+    }
+
+    func testRAMOnlyMoveExistingToTopMakesZeroKeyRequestsAndZeroDiskWrites() async throws {
+        let url = try directory()
+        let keys = RecoverableSchemaKeys()
+        let repo = try LibraryRepository(directory: url, provider: keys)
+        _ = try await repo.load(now: Date())
+        _ = try await repo.mutate {
+            $0.settings.retention = .ramOnly
+            $0.settings.deduplicationMode = .moveExistingToTop
+        }
+        let now = Date()
+        let alpha = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("alpha".utf8))])
+        let beta = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("beta".utf8))])
+        let s1 = try await repo.ingest(alpha, source: .init(bundleIdentifier: "a.app", name: "A"), now: now, sessionIDs: [])
+        let alphaID = try XCTUnwrap(s1.state.items.first?.id)
+        _ = try await repo.ingest(beta, source: .init(bundleIdentifier: "b.app", name: "B"), now: now.addingTimeInterval(1), sessionIDs: [])
+
+        let beforeDisk = try ciphertext(url)
+        await keys.resetRequestCount()
+        let s3 = try await repo.ingest(alpha, source: .init(bundleIdentifier: "c.app", name: "C"), now: now.addingTimeInterval(2), sessionIDs: [])
+        let keyRequests = await keys.requestCount()
+
+        XCTAssertEqual(s3.state.items.count, 2)
+        let updatedAlpha = try XCTUnwrap(s3.state.items.first { $0.id == alphaID })
+        XCTAssertEqual(updatedAlpha.effectiveCopyCount, 2)
+        XCTAssertEqual(updatedAlpha.effectiveOccurrenceRevision, 1)
+        XCTAssertEqual(updatedAlpha.source.name, "C")
+        XCTAssertEqual(s3.state.lastUserCopyID, alphaID)
+        XCTAssertEqual(keyRequests, 0, "RAM-only duplicate move-to-top must make zero Keychain key requests")
+        XCTAssertEqual(try ciphertext(url), beforeDisk, "RAM-only duplicate move-to-top must not rewrite disk ciphertext")
+    }
+
+    func testZeroRecentOrStorageLimitFailsClosedWithoutErasingHistory() async throws {
+        for zeroRecent in [true, false] {
+            let url = try directory()
+            let keys = RecoverableSchemaKeys()
+            var (state, payload) = fixture(schemaVersion: 1)
+            if zeroRecent { state.settings.recentLimit = 0 } else { state.settings.storageByteLimit = 0 }
+            try await seed(url, provider: keys, state: state, payload: payload, manifest: JSONEncoder().encode(state))
+            let before = try ciphertext(url)
+
+            let repo = try LibraryRepository(directory: url, provider: keys)
+            do {
+                _ = try await repo.load(now: Date())
+                XCTFail("Zero limit manifest must fail closed instead of erasing history")
+            } catch {
+                XCTAssertEqual(error as? VaultError, .corruptData)
+            }
+            XCTAssertEqual(try ciphertext(url), before)
+        }
+    }
+
+    func testNearFullV1VaultPerformsZeroVictimV2MigrationBeforeEvictingOrFailing() async throws {
+        let url = try directory()
+        let keys = RecoverableSchemaKeys()
+        let now = Date()
+        let legacyBody = String(repeating: "a", count: 12_000)
+        let legacyPayload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(legacyBody.utf8))])
+        let encodedLegacy = try JSONEncoder().encode(legacyPayload)
+        var legacyItem = ClipboardItem(
+            copiedAt: now.addingTimeInterval(-10),
+            kind: .text,
+            textPreview: legacyBody,
+            payloadByteCount: encodedLegacy.count,
+            fingerprint: legacyPayload.fingerprint,
+            isPinned: true,
+            isRecent: true
+        )
+        // Simulate v1 manifest where searchText stored full 12 KB JSON text.
+        legacyItem.searchText = legacyBody
+        legacyItem.searchTextTruncated = nil
+        let v1State = LibraryState(schemaVersion: 1, items: [legacyItem], lastUserCopyID: legacyItem.id)
+        let v1Manifest = try JSONEncoder().encode(v1State)
+        let limits = VaultLimits(payloadBytes: 64 * 1024, manifestBytes: 64 * 1024, totalBytes: 44_000)
+        do {
+            let vault = try EncryptedVault(directory: url, keyProvider: keys, limits: limits)
+            try await vault.commit(manifest: v1Manifest, newPayloads: [legacyItem.id: encodedLegacy], retaining: [legacyItem.id])
+        }
+
+        let repo = try LibraryRepository(directory: url, provider: keys, vaultLimits: limits)
+        _ = try await repo.load(now: now)
+        let incoming = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(String(repeating: "b", count: 8_000).utf8))])
+        // Direct commit against the larger v1 JSON manifest would exceed 44,000 bytes,
+        // but 0-victim v1->v2 binary manifest compaction frees enough space to retain BOTH items!
+        let result = try await repo.ingest(incoming, source: .init(), now: now, sessionIDs: [])
+        XCTAssertEqual(result.state.schemaVersion, 2)
+        XCTAssertEqual(result.state.items.count, 2)
+        XCTAssertTrue(result.state.items.contains(where: { $0.id == legacyItem.id }))
     }
 }

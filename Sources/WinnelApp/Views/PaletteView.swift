@@ -180,7 +180,7 @@ struct PaletteView: View {
     private var searchBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField(model.libraryScope == .snippets ? String(localized: "Search snippets", bundle: L10n.bundle) : String(localized: "Search clipboard history or #tag", bundle: L10n.bundle), text: $model.searchQuery)
+            TextField(model.libraryScope == .snippets ? String(localized: "Search snippets", bundle: L10n.bundle) : String(localized: "Search history, #tag, or app:", bundle: L10n.bundle), text: $model.searchQuery)
                 .textFieldStyle(.plain).font(.system(size: 16)).focused($searchFocused)
                 .onSubmit { submit() }
                 .onKeyPress(.downArrow) {
@@ -367,9 +367,9 @@ struct PaletteView: View {
     }
 
     private var collectionPillBar: some View {
-        let pinnedCount = model.state.items.filter(\.isPinned).count
-        let recentCount = model.state.recentItems.count
-        let allCount = model.state.items.count
+        let pinnedCount = model.indexCache.pinnedSorted.count
+        let recentCount = model.indexCache.recentSorted.count
+        let allCount = model.indexCache.allSorted.count
         let snippetsCount = model.state.effectiveSnippets.count
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -441,8 +441,12 @@ struct PaletteView: View {
 
     private struct DaySection: Identifiable { let title: String; let items: [ClipboardItem]; var id: String { title } }
     private var sections: [DaySection] {
+        let hasQuery = !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if case .stack = model.libraryScope {
             return model.visibleItems.isEmpty ? [] : [DaySection(title: String(localized: "Stack order", bundle: L10n.bundle), items: model.visibleItems)]
+        }
+        if hasQuery {
+            return model.visibleItems.isEmpty ? [] : [DaySection(title: String(localized: "Top matches", bundle: L10n.bundle), items: model.visibleItems)]
         }
         let calendar = Calendar.current
         var today: [ClipboardItem] = [], yesterday: [ClipboardItem] = [], earlier: [ClipboardItem] = []
@@ -561,7 +565,14 @@ struct PaletteView: View {
     }
 
     @ViewBuilder private var emptyState: some View {
-        if model.kindFilter != nil || model.sourceAppFilter != nil || model.tagFilter != nil {
+        let hasQuery = !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasQuery && !model.paletteSearchComplete {
+            EmptyLibraryView(
+                title: String(localized: "Searching encrypted items…", bundle: L10n.bundle),
+                description: String(localized: "Checking longer saved items in memory.", bundle: L10n.bundle),
+                symbol: "magnifyingglass"
+            )
+        } else if model.kindFilter != nil || model.sourceAppFilter != nil || model.tagFilter != nil {
             let filterTitle: String = {
                 if let tag = model.tagFilter { return String(localized: "No items tagged #\(tag)", bundle: L10n.bundle) }
                 if let kind = model.kindFilter { return String(localized: "No \(kind.label.lowercased()) items", bundle: L10n.bundle) }
@@ -574,24 +585,42 @@ struct PaletteView: View {
                     description: String(localized: "No items match the active filters in this view. Clear filters to see everything again.", bundle: L10n.bundle),
                     symbol: filterSymbol
                 )
-                Button(String(localized: "Clear filters", bundle: L10n.bundle)) {
-                    model.kindFilter = nil
-                    model.sourceAppFilter = nil
-                    model.tagFilter = nil
+                HStack(spacing: 10) {
+                    if hasQuery && model.paletteSearchComplete && model.libraryScope != .all && model.paletteAllScopeMatchCount > 0 {
+                        Button(String(localized: "Search All Items (\(model.paletteAllScopeMatchCount))", bundle: L10n.bundle)) {
+                            model.libraryScope = .all
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button(String(localized: "Clear filters", bundle: L10n.bundle)) {
+                        model.kindFilter = nil
+                        model.sourceAppFilter = nil
+                        model.tagFilter = nil
+                    }
                 }.padding(.bottom, 22)
             }
         } else {
-            let emptyTitle = model.searchQuery.isEmpty
+            let allMatches = (hasQuery && model.paletteSearchComplete && model.libraryScope != .all) ? model.paletteAllScopeMatchCount : 0
+            let emptyTitle = !hasQuery
                 ? (model.libraryScope == .pinned ? String(localized: "No pins yet", bundle: L10n.bundle) : String(localized: "A little room for what you copy", bundle: L10n.bundle))
                 : String(localized: "No matches", bundle: L10n.bundle)
-            let emptyDescription = model.searchQuery.isEmpty
+            let emptyDescription = !hasQuery
                 ? (model.libraryScope == .pinned ? String(localized: "Pin an item to keep it beyond recent retention. Your pins appear here.", bundle: L10n.bundle) : String(localized: "Enable capture in Settings, then copy something. Saved stacks stay until you remove them.", bundle: L10n.bundle))
-                : String(localized: "Try a word, #tag, app name or stack name.", bundle: L10n.bundle)
-            EmptyLibraryView(
-                title: emptyTitle,
-                description: emptyDescription,
-                symbol: model.searchQuery.isEmpty ? "clipboard" : "magnifyingglass"
-            )
+                : String(localized: "Try a word, #tag, app:Name, type:link or stack:Name.", bundle: L10n.bundle)
+            VStack {
+                EmptyLibraryView(
+                    title: emptyTitle,
+                    description: emptyDescription,
+                    symbol: !hasQuery ? "clipboard" : "magnifyingglass"
+                )
+                if allMatches > 0 {
+                    Button(String(localized: "Search All Items (\(allMatches))", bundle: L10n.bundle)) {
+                        model.libraryScope = .all
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.bottom, 22)
+                }
+            }
         }
     }
 

@@ -240,7 +240,7 @@ struct PerformanceFixtureSeed {
             let stack = SavedStack(name: "Synthetic Performance Saved Stack", memberships: items.dropFirst(200).map { .init(itemID: $0.id) })
             let state = LibraryState(items: items, stacks: [stack], settings: settings)
             let vault = try EncryptedVault(directory: directory, keyProvider: keys)
-            try await vault.commit(manifest: JSONEncoder().encode(state), newPayloads: payloads, retaining: Set(items.map(\.id)))
+            try await vault.commit(manifest: ManifestCodec.encode(state), newPayloads: payloads, retaining: Set(items.map(\.id)))
             let usage = try await vault.usageBytes()
             return Dataset(totalItems: 1_200, recentItems: 200, savedItems: 1_000, textItems: 1_080, imageItems: 120,
                            rawTextBytesPerItem: 1_024, imageWidth: 256, imageHeight: 256,

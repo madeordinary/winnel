@@ -20,7 +20,7 @@ public enum ExportBuilder {
     private struct JSONDocument: Encodable { let schemaVersion: Int; let title: String; let items: [JSONItem] }
     private struct JSONItem: Encodable {
         let id: UUID; let kind: ClipKind; let copiedAt: Date; let source: SourceApplication
-        let text: String?; let note: String?; let tags: [String]?; let associatedURL: String?; let files: [FileReference]; let imageAsset: String?
+        let title: String?; let text: String?; let note: String?; let tags: [String]?; let associatedURL: String?; let files: [FileReference]; let imageAsset: String?
     }
     public static func make(entries: [ExportEntry], title: String, format: ExportFormat, includeImages: Bool = false, includeAnnotations: Bool = true) throws -> ExportDocument {
         try Task.checkCancellation()
@@ -37,10 +37,13 @@ public enum ExportBuilder {
                 let name = entry.item.id.uuidString.lowercased() + "." + choice.1
                 assets[name] = data; imageAsset = "assets/" + name
             }
+            let validTitle = ClipboardAnnotationPolicy.isValidStoredTitle(entry.item.title) ? entry.item.title : nil
+            let itemTitle = includeAnnotations ? validTitle.flatMap { $0.isEmpty ? nil : $0 } : nil
             let note = includeAnnotations ? entry.item.note.flatMap { $0.isEmpty ? nil : $0 } : nil
             let tags = includeAnnotations ? entry.item.tags.flatMap { $0.isEmpty ? nil : $0 } : nil
             jsonItems.append(.init(id: entry.item.id, kind: entry.item.kind, copiedAt: entry.item.copiedAt, source: entry.item.source,
-                                   text: entry.payload.plainText, note: note, tags: tags, associatedURL: entry.associatedURL, files: entry.payload.fileReferences, imageAsset: imageAsset))
+                                   title: itemTitle, text: entry.payload.plainText, note: note, tags: tags, associatedURL: entry.associatedURL, files: entry.payload.fileReferences, imageAsset: imageAsset))
+            if let itemTitle { markdown += "## " + itemTitle.replacingOccurrences(of: "\n", with: " ") + "\n\n" }
             if let text = entry.payload.plainText { markdown += text + "\n\n" }
             else if entry.item.kind == .richText { markdown += "Rich text (no plain-text representation)\n\n" }
             if let imageAsset { markdown += "![Saved image](" + imageAsset + ")\n\n" }

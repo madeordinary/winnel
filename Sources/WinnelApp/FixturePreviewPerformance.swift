@@ -158,7 +158,7 @@ import WinnelStorage
             }
             let state = LibraryState(items: items, settings: settings)
             let vault = try EncryptedVault(directory: directory, keyProvider: keys)
-            try await vault.commit(manifest: JSONEncoder().encode(state), newPayloads: Dictionary(uniqueKeysWithValues: zip(items.map(\.id), encoded)), retaining: Set(items.map(\.id)))
+            try await vault.commit(manifest: ManifestCodec.encode(state), newPayloads: Dictionary(uniqueKeysWithValues: zip(items.map(\.id), encoded)), retaining: Set(items.map(\.id)))
             return Dataset(textID: items[0].id, imageID: items[1].id, textBytes: text.count, imagePNGBytes: png.count, imageWidth: 4096, imageHeight: 4096, serializedTextBytes: encoded[0].count, serializedImageBytes: encoded[1].count, encryptedDiskBytes: try await vault.usageBytes())
         }.value
     }

@@ -39,7 +39,7 @@ actor LibraryRepository {
     /// A read or commit that shows the library can't be read (not a busy vault or a full one)
     /// revokes writes until a later load validates the library again.
     private func noteFailure(_ error: Error, payloadID: UUID? = nil) {
-        if error is KeychainVaultError || error is DecodingError {
+        if error is KeychainVaultError || error is DecodingError || error is ManifestCodecError {
             writeAuthorization = .revoked
             if let payloadID { failedPayloadIDs.insert(payloadID) }
             return
@@ -116,6 +116,22 @@ actor LibraryRepository {
         try Task.checkCancellation()
         return payload
     }
+    /// Reads searchable plain text for a single live item inside the repository FIFO, then immediately
+    /// releases the FIFO so coalescing background search hydration never starves captures or copies.
+    /// Returns `nil` harmlessly when the item expired or was deleted; fails closed on vault corruption.
+    func payloadTextForSearch(_ id: UUID) async throws -> (text: String?, revision: Int)? {
+        await acquire(); defer { release() }
+        try Task.checkCancellation()
+        guard state.items.contains(where: { $0.id == id }) else { return nil }
+        let readRevision = revision
+        await beforePayloadRead?(id)
+        try Task.checkCancellation()
+        guard state.items.contains(where: { $0.id == id }), revision == readRevision else { return nil }
+        let payload: ClipPayload
+        do { payload = try await payloadUnlocked(id) } catch { noteFailure(error, payloadID: id); throw error }
+        try Task.checkCancellation()
+        return (payload.searchableText, readRevision)
+    }
     func load(now: Date, allowInteractiveKey: Bool = false) async throws -> RepositorySnapshot {
         await acquire(); defer { release() }
         let previousState = state
@@ -125,14 +141,17 @@ actor LibraryRepository {
                 hasLoaded = true; writeAuthorization = .granted; failedPayloadIDs.removeAll()
                 return .init(state: state, usage: 0, revision: revision)
             }
-            var loaded = try JSONDecoder().decode(LibraryState.self, from: manifest)
-            guard loaded.schemaVersion == LibraryState.currentSchemaVersion else { throw VaultError.unsupportedVersion }
-            let liveItemIDs = Set(loaded.items.map(\.id))
-            guard loaded.items.count <= 100_000, liveItemIDs.count == loaded.items.count,
-                  Set(loaded.stacks.map(\.id)).count == loaded.stacks.count,
-                  loaded.items.allSatisfy({ $0.payloadByteCount >= 0 && $0.payloadByteCount <= max(vaultLimits.payloadBytes, CapturePolicy.maxByteLimit) }),
-                  loaded.stacks.allSatisfy({ stack in Set(stack.memberships.map(\.itemID)).count == stack.memberships.count && stack.memberships.allSatisfy { liveItemIDs.contains($0.itemID) } }),
-                  loaded.hasValidWave1Metadata() else { throw VaultError.corruptData }
+            var loaded: LibraryState
+            do {
+                loaded = try ManifestCodec.decode(manifest)
+            } catch ManifestCodecError.unsupportedVersion {
+                throw VaultError.unsupportedVersion
+            } catch {
+                throw VaultError.corruptData
+            }
+            guard loaded.isStructurallyValid(maxPayloadBytes: max(vaultLimits.payloadBytes, CapturePolicy.maxByteLimit)) else {
+                throw VaultError.corruptData
+            }
             let diskState = loaded
             // Reopening after a recoverable failure is not a new session. Keep RAM-only
             // entries whose payloads still exist in this process; a new repository has none.
@@ -151,14 +170,17 @@ actor LibraryRepository {
             }
             failedPayloadIDs.removeAll()
             // Remove leftover stage files / unreferenced sealed payloads directly without requiring
-            // a full manifest rewrite (so orphan cleanup works even when the vault is at capacity).
-            // Always retain what the ON-DISK `manifest.sealed` currently references (`diskState`),
-            // never dropping retention-expired payloads until the new manifest actually commits.
+            // a full manifest rewrite (so orphan cleanup works even when the vault is at capacity,
+            // and untouched v1 manifests are never upgraded/rewritten just because an unlink failed).
             let diskReferencedIDs = Set(diskState.persistentSnapshot().items.map(\.id))
             var orphanCleanupFailed = false
             if try await vault.hasOrphanArtifacts(retaining: diskReferencedIDs) {
-                do { try await vault.removeOrphanArtifacts(retaining: diskReferencedIDs) }
-                catch { orphanCleanupFailed = true; cleanupPending = true }
+                do {
+                    try await vault.removeOrphanArtifacts(retaining: diskReferencedIDs)
+                    cleanupPending = false
+                } catch {
+                    orphanCleanupFailed = true
+                }
             }
             state = diskState
             let snapshot: RepositorySnapshot
@@ -207,17 +229,35 @@ actor LibraryRepository {
         }
     }
     var isWritable: Bool { writeAuthorization == .granted }
-    private func save(_ candidate: LibraryState, additions: [UUID: ClipPayload], allowInteractiveKey: Bool = false, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws -> RepositorySnapshot {
+    private func save(
+        _ candidate: LibraryState,
+        additions: [UUID: ClipPayload],
+        preencodedPayloads: [UUID: Data] = [:],
+        preencodedManifest: Data? = nil,
+        allowInteractiveKey: Bool = false,
+        isStillAuthorized: @Sendable () async -> Bool = { true }
+    ) async throws -> RepositorySnapshot {
         var candidate = candidate
         if candidate.settings.retention == .ramOnly { candidate.trimUnsavedRAM(budget: Self.ramBudget) }
+        // Single irreversible schema upgrade rule: every persistent commit writes schemaVersion 2
+        // as binary `WNLM\x02` (untouched v1 loads never call `save()` and never rewrite ciphertext).
+        candidate.prepareForV2Persistence()
         let persisted = candidate.persistentSnapshot()
-        let priorIDs = Set(state.persistentSnapshot().items.map(\.id))
+        guard persisted.isStructurallyValid(maxPayloadBytes: max(vaultLimits.payloadBytes, CapturePolicy.maxByteLimit)) else {
+            throw VaultError.corruptData
+        }
+        let priorPersisted = state.persistentSnapshot()
+        let priorIDs = Set(priorPersisted.items.map(\.id))
         var newPayloads: [UUID: Data] = [:]
         for item in persisted.items where !priorIDs.contains(item.id) {
-            let payload: ClipPayload
-            if let incoming = additions[item.id] { payload = incoming }
-            else { payload = try await payloadUnlocked(item.id) }
-            newPayloads[item.id] = try JSONEncoder().encode(payload)
+            if let preencoded = preencodedPayloads[item.id] {
+                newPayloads[item.id] = preencoded
+            } else {
+                let payload: ClipPayload
+                if let incoming = additions[item.id] { payload = incoming }
+                else { payload = try await payloadUnlocked(item.id) }
+                newPayloads[item.id] = try JSONEncoder().encode(payload)
+            }
         }
         var nextMemory = memoryPayloads
         let persistentIDs = Set(persisted.items.map(\.id))
@@ -225,8 +265,16 @@ actor LibraryRepository {
         for item in candidate.items where priorIDs.contains(item.id) && !persistentIDs.contains(item.id) {
             nextMemory[item.id] = try await payloadUnlocked(item.id)
         }
-        let manifestData = try JSONEncoder().encode(persisted)
-        let priorPersisted = state.persistentSnapshot()
+        let manifestData: Data
+        if let preencodedManifest {
+            #if DEBUG
+            let expected = try ManifestCodec.encode(persisted)
+            assert(preencodedManifest == expected, "Pre-encoded manifest diverged from persisted snapshot")
+            #endif
+            manifestData = preencodedManifest
+        } else {
+            manifestData = try ManifestCodec.encode(persisted)
+        }
         if persisted.wave1MetadataBytes > priorPersisted.wave1MetadataBytes,
            persisted.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
             throw LibraryError.manifestTooLarge
@@ -235,7 +283,8 @@ actor LibraryRepository {
             throw LibraryError.manifestTooLarge
         }
         var warning = false
-        do { try await vault.commit(manifest: manifestData, newPayloads: newPayloads, retaining: Set(persisted.items.map(\.id)), allowInteractiveKey: allowInteractiveKey, isStillAuthorized: isStillAuthorized) }
+        var committedUsage: Int?
+        do { committedUsage = try await vault.commit(manifest: manifestData, newPayloads: newPayloads, retaining: Set(persisted.items.map(\.id)), allowInteractiveKey: allowInteractiveKey, isStillAuthorized: isStillAuthorized) }
         catch VaultError.garbageCollectionFailed { warning = true }
         catch { noteFailure(error); throw error }
         cleanupPending = warning
@@ -244,7 +293,10 @@ actor LibraryRepository {
         let memoryIDs = Set(candidate.items.filter { !persistentIDs.contains($0.id) }.map(\.id))
         nextMemory = nextMemory.filter { memoryIDs.contains($0.key) }
         state = candidate; memoryPayloads = nextMemory; hasLoaded = true; revision += 1
-        return .init(state: state, usage: (try? await vault.usageBytes()) ?? 0, warning: warning, revision: revision)
+        let usage: Int
+        if let committedUsage { usage = committedUsage }
+        else { usage = (try? await vault.usageBytes()) ?? 0 }
+        return .init(state: state, usage: usage, warning: warning, revision: revision)
     }
     func mutate(
         isStillAuthorized: @Sendable () async -> Bool = { true },
@@ -324,39 +376,40 @@ actor LibraryRepository {
         guard encoded.count <= effectiveLimit else { throw LibraryError.captureTooLarge }
         guard !payload.containsAnyKind(state.settings.effectiveSkippedCaptureKinds) else { throw LibraryError.captureKindFiltered }
         let kind = ClipKind.classify(representationTypes: payload.representations.map(\.type), hasFileReferences: !payload.fileReferences.isEmpty)
-        let text = payload.plainText ?? payload.fileReferences.map(\.displayName).joined(separator: ", ")
+        let text = payload.searchableText ?? ""
         let image = kind == .image ? payload.representations.first { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) } : nil
         let preview = image.map { CapturePolicy().imageDescriptor($0.data, type: $0.type) ?? "Image" } ?? text
         let item = ClipboardItem(copiedAt: now, source: source, kind: kind, textPreview: preview, searchText: text, payloadByteCount: encoded.count, fingerprint: payload.fingerprint)
         var candidate = state
         let ingestion = try candidate.ingest(item, now: now, sessionRetainedIDs: sessionIDs)
         if candidate.settings.retention == .ramOnly {
-            let unsaved = candidate.items.filter { !candidate.isSaved($0.id) }
+            let saved = candidate.savedIDs
+            let unsaved = candidate.items.filter { !saved.contains($0.id) }
             var bytes = unsaved.reduce(0) { $0 + $1.payloadByteCount }
+            var evictedRAM = Set<UUID>()
             for old in unsaved.sorted(by: { $0.copiedAt < $1.copiedAt }) where bytes > Self.ramBudget {
                 guard !sessionIDs.contains(old.id) else { continue }
-                candidate.deleteEverywhere(old.id); bytes -= old.payloadByteCount
+                evictedRAM.insert(old.id); bytes -= old.payloadByteCount
             }
+            candidate.deleteItems(evictedRAM)
             guard bytes <= Self.ramBudget else { throw LibraryError.savedStorageFull }
             // No persistence operation is needed for RAM-only ingestion when saved metadata is unchanged.
             if candidate.persistentSnapshot() == state.persistentSnapshot() {
                 guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
-                if candidate.items.contains(where: { $0.id == item.id }) { memoryPayloads[item.id] = payload }
+                if candidate.items.contains(where: { $0.id == ingestion.itemID }), ingestion.inserted { memoryPayloads[ingestion.itemID] = payload }
                 let keep = Set(candidate.items.map(\.id)); memoryPayloads = memoryPayloads.filter { keep.contains($0.key) }
                 state = candidate; hasLoaded = true; revision += 1; return .init(state: state, usage: try await vault.usageBytes(), revision: revision)
             }
         }
+        // Encode the v2 binary manifest ONCE and reuse the exact encoded bytes for preflight and commit.
+        candidate.prepareForV2Persistence()
+        var candidateManifestData = try ManifestCodec.encode(candidate.persistentSnapshot())
         // Fit the encoded manifest within `vaultLimits.manifestBytes` purely in memory before
         // committing anything to disk, so an unaccommodatable capture never erases recent history.
         // Order eligible victims once, fast-fail if evicting all still exceeds the budget, and
         // binary-search the minimal fitting prefix in O(log k) encodes instead of O(k).
-        if try JSONEncoder().encode(candidate.persistentSnapshot()).count > vaultLimits.manifestBytes {
-            var savedIDs = Set(candidate.items.lazy.filter(\.isPinned).map(\.id))
-            for stack in candidate.stacks {
-                for membership in stack.memberships {
-                    savedIDs.insert(membership.itemID)
-                }
-            }
+        if candidateManifestData.count > vaultLimits.manifestBytes {
+            let savedIDs = candidate.savedIDs
             let eligibleVictims = candidate.items
                 .filter { !savedIDs.contains($0.id) && !sessionIDs.contains($0.id) && $0.id != ingestion.itemID }
                 .sorted { lhs, rhs in
@@ -369,8 +422,6 @@ actor LibraryRepository {
             func stateWithoutPrefix(_ count: Int) -> LibraryState {
                 let evicted = Set(eligibleVictims.prefix(count))
                 var probe = candidate
-                // Eligible victims are guaranteed not to belong to any stack (`!savedIDs.contains(id)`),
-                // so removing them is a single O(n) pass over `items` plus updating `lastUserCopyID`.
                 probe.items.removeAll { evicted.contains($0.id) }
                 if let last = probe.lastUserCopyID, evicted.contains(last) {
                     probe.lastUserCopyID = nil
@@ -380,7 +431,7 @@ actor LibraryRepository {
 
             guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
             let allEvicted = stateWithoutPrefix(eligibleVictims.count)
-            guard try JSONEncoder().encode(allEvicted.persistentSnapshot()).count <= vaultLimits.manifestBytes else {
+            guard try ManifestCodec.encode(allEvicted.persistentSnapshot()).count <= vaultLimits.manifestBytes else {
                 throw LibraryError.manifestTooLarge
             }
 
@@ -390,26 +441,45 @@ actor LibraryRepository {
                 guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
                 let mid = low + (high - low) / 2
                 let probe = stateWithoutPrefix(mid)
-                if try JSONEncoder().encode(probe.persistentSnapshot()).count <= vaultLimits.manifestBytes {
+                if try ManifestCodec.encode(probe.persistentSnapshot()).count <= vaultLimits.manifestBytes {
                     high = mid
                 } else {
                     low = mid + 1
                 }
             }
-            let fitted = stateWithoutPrefix(low)
-            guard try JSONEncoder().encode(fitted.persistentSnapshot()).count <= vaultLimits.manifestBytes else {
+            var fitted = stateWithoutPrefix(low)
+            var fittedBytes = try ManifestCodec.encode(fitted.persistentSnapshot())
+            while fittedBytes.count > vaultLimits.manifestBytes && low < eligibleVictims.count {
+                low += 1
+                fitted = stateWithoutPrefix(low)
+                fittedBytes = try ManifestCodec.encode(fitted.persistentSnapshot())
+            }
+            guard fittedBytes.count <= vaultLimits.manifestBytes else {
                 throw LibraryError.manifestTooLarge
             }
             candidate = fitted
+            candidateManifestData = fittedBytes
         }
+        let preencodedAdditions: [UUID: Data] = ingestion.inserted ? [ingestion.itemID: encoded] : [:]
+        let payloadAdditions: [UUID: ClipPayload] = ingestion.inserted ? [ingestion.itemID: payload] : [:]
         var committedEviction: RepositorySnapshot?
+        var didAttemptZeroVictimMigration = false
         do {
             while true {
                 guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
-                do { return try await save(candidate, additions: [item.id: payload], isStillAuthorized: isStillAuthorized) }
+                do {
+                    return try await save(
+                        candidate,
+                        additions: payloadAdditions,
+                        preencodedPayloads: preencodedAdditions,
+                        preencodedManifest: candidateManifestData,
+                        isStillAuthorized: isStillAuthorized
+                    )
+                }
                 catch VaultError.storageLimit {
-                    // Preflight whether reclaiming ALL eligible persisted recent items can even fit
-                    // the incoming capture before committing any destructive eviction.
+                    // Preflight whether compacting an untouched v1 manifest to binary v2 alone (0 victims)
+                    // or reclaiming eligible persisted recent items can fit the incoming capture before
+                    // committing any destructive eviction.
                     let savedInState = state.savedIDs
                     let persistentIDs = Set(state.persistentSnapshot().items.map(\.id))
                     let candidateIDs = Set(candidate.items.map(\.id))
@@ -420,70 +490,120 @@ actor LibraryRepository {
                         if lhs.copiedAt != rhs.copiedAt { return lhs.copiedAt < rhs.copiedAt }
                         return lhs.id.uuidString < rhs.id.uuidString
                     }
-                    guard !eligibleVictims.isEmpty else { throw VaultError.storageLimit }
+                    let canTryZeroVictimMigration = state.schemaVersion < LibraryState.currentSchemaVersion && !didAttemptZeroVictimMigration
+                    guard canTryZeroVictimMigration || !eligibleVictims.isEmpty else { throw VaultError.storageLimit }
 
                     let diskAccounting = try await vault.payloadFileSizes()
                     let overhead = EncryptedVault.sealOverhead
-                    let addedPayloadDiskBytes = (ingestion.inserted && diskAccounting.payloadSizes[item.id] == nil) ? (encoded.count + overhead) : 0
-                    let encoder = JSONEncoder()
+                    let addedPayloadDiskBytes = (ingestion.inserted && diskAccounting.payloadSizes[ingestion.itemID] == nil) ? (encoded.count + overhead) : 0
+                    var prefixFreedBytes = [Int](repeating: 0, count: eligibleVictims.count + 1)
+                    for i in 0..<eligibleVictims.count {
+                        prefixFreedBytes[i + 1] = prefixFreedBytes[i] + (diskAccounting.payloadSizes[eligibleVictims[i].id] ?? 0)
+                    }
 
-                    // Exact two-step commit preflight matching `EncryptedVault.commit`:
-                    // verifies BOTH the intermediate eviction commit (replacing the old manifest
-                    // with the smaller eviction manifest) AND the follow-up capture commit.
-                    func evictionPlanFits(removing victims: [ClipboardItem]) throws -> Bool {
+                    // Exact two-step commit preflight matching `EncryptedVault.commit` and `ManifestCodec.encode`:
+                    // verifies BOTH the intermediate eviction/migration commit AND the follow-up capture commit.
+                    func evaluateEvictionPlan(removingCount count: Int) throws -> (fits: Bool, evictionState: LibraryState, evictionManifest: Data, captureState: LibraryState, captureManifest: Data) {
+                        let victimIDs = Set(eligibleVictims.prefix(count).map(\.id))
                         var evictedCurrent = state
                         var evictedCandidate = candidate
-                        var freedVictimBytes = 0
-                        for victim in victims {
-                            evictedCurrent.deleteEverywhere(victim.id)
-                            evictedCandidate.deleteEverywhere(victim.id)
-                            freedVictimBytes += diskAccounting.payloadSizes[victim.id] ?? 0
-                        }
+                        evictedCurrent.deleteItems(victimIDs)
+                        evictedCandidate.deleteItems(victimIDs)
+                        evictedCurrent.prepareForV2Persistence()
+                        evictedCandidate.prepareForV2Persistence()
+
                         let evictionSnapshot = evictedCurrent.persistentSnapshot()
-                        let evictionManifestRaw = try encoder.encode(evictionSnapshot).count
+                        let evictionManifest = try ManifestCodec.encode(evictionSnapshot)
+                        let evictionManifestRaw = evictionManifest.count
                         let evictionManifestBytes = evictionManifestRaw + overhead
+                        let captureSnapshot = evictedCandidate.persistentSnapshot()
+                        let captureManifest = try ManifestCodec.encode(captureSnapshot)
+                        let captureManifestRaw = captureManifest.count
+                        let captureManifestBytes = captureManifestRaw + overhead
+
                         guard evictionManifestRaw <= vaultLimits.manifestBytes,
                               evictionManifestBytes <= vaultLimits.totalBytes,
-                              diskAccounting.totalBytes <= vaultLimits.totalBytes - evictionManifestBytes else { return false }
+                              diskAccounting.totalBytes <= vaultLimits.totalBytes - evictionManifestBytes else {
+                            return (false, evictedCurrent, evictionManifest, evictedCandidate, captureManifest)
+                        }
                         let evictionRetainedBytes = evictionSnapshot.items.reduce(0) { $0 + (diskAccounting.payloadSizes[$1.id] ?? 0) }
-                        guard evictionRetainedBytes <= vaultLimits.totalBytes - (2 * evictionManifestBytes) else { return false }
+                        guard evictionRetainedBytes <= vaultLimits.totalBytes - (2 * evictionManifestBytes) else {
+                            return (false, evictedCurrent, evictionManifest, evictedCandidate, captureManifest)
+                        }
 
-                        // After eviction commits and GC unlinks victims + old manifest, disk holds
-                        // the remaining payload files plus the new eviction manifest (and any non-victim artifacts).
+                        let freedVictimBytes = prefixFreedBytes[count]
                         let postEvictionDisk = max(0, diskAccounting.totalBytes - diskAccounting.manifestBytes - freedVictimBytes) + evictionManifestBytes
 
-                        let captureSnapshot = evictedCandidate.persistentSnapshot()
-                        let captureManifestRaw = try encoder.encode(captureSnapshot).count
-                        let captureManifestBytes = captureManifestRaw + overhead
                         guard captureManifestRaw <= vaultLimits.manifestBytes,
                               addedPayloadDiskBytes <= vaultLimits.totalBytes,
                               captureManifestBytes <= vaultLimits.totalBytes - addedPayloadDiskBytes,
-                              postEvictionDisk <= vaultLimits.totalBytes - (captureManifestBytes + addedPayloadDiskBytes) else { return false }
+                              postEvictionDisk <= vaultLimits.totalBytes - (captureManifestBytes + addedPayloadDiskBytes) else {
+                            return (false, evictedCurrent, evictionManifest, evictedCandidate, captureManifest)
+                        }
                         let captureRetainedBytes = captureSnapshot.items.reduce(0) { total, retained in
-                            if retained.id == item.id && addedPayloadDiskBytes > 0 { return total + addedPayloadDiskBytes }
+                            if retained.id == ingestion.itemID && addedPayloadDiskBytes > 0 { return total + addedPayloadDiskBytes }
                             return total + (diskAccounting.payloadSizes[retained.id] ?? 0)
                         }
-                        return captureRetainedBytes <= vaultLimits.totalBytes - (2 * captureManifestBytes)
+                        let fits = captureRetainedBytes <= vaultLimits.totalBytes - (2 * captureManifestBytes)
+                        return (fits, evictedCurrent, evictionManifest, evictedCandidate, captureManifest)
                     }
 
-                    // Check if evicting ALL eligible victims makes the incoming capture fit; if not,
-                    // abort transactionally without deleting any innocent recent items.
-                    guard try evictionPlanFits(removing: eligibleVictims) else { throw VaultError.storageLimit }
-
-                    // Select the minimal oldest prefix of eligible victims needed to fit in a single
-                    // eviction commit (instead of committing one full fsync per item).
-                    var chosenVictims: [ClipboardItem] = []
-                    for victim in eligibleVictims {
-                        chosenVictims.append(victim)
-                        if try evictionPlanFits(removing: chosenVictims) { break }
+                    // First check whether a 0-victim v1 -> v2 binary manifest compaction alone frees enough space.
+                    if canTryZeroVictimMigration {
+                        let zeroPlan = try evaluateEvictionPlan(removingCount: 0)
+                        if zeroPlan.fits {
+                            didAttemptZeroVictimMigration = true
+                            guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
+                            let snapshot = try await save(
+                                zeroPlan.evictionState,
+                                additions: [:],
+                                preencodedManifest: zeroPlan.evictionManifest,
+                                isStillAuthorized: isStillAuthorized
+                            )
+                            committedEviction = snapshot
+                            candidate = zeroPlan.captureState
+                            candidateManifestData = zeroPlan.captureManifest
+                            if snapshot.warning { return snapshot }
+                            continue
+                        }
                     }
+
+                    guard !eligibleVictims.isEmpty else { throw VaultError.storageLimit }
+
+                    // Fast-fail if evicting ALL eligible victims still cannot fit the incoming capture.
+                    let allPlan = try evaluateEvictionPlan(removingCount: eligibleVictims.count)
+                    guard allPlan.fits else { throw VaultError.storageLimit }
+
+                    // Binary search minimal oldest prefix of eligible victims in O(log N) probes
+                    // instead of O(N²) linear scans at 5,000 items.
+                    var low = 1
+                    var high = eligibleVictims.count
+                    while low < high {
+                        try Task.checkCancellation()
+                        let mid = low + (high - low) / 2
+                        if try evaluateEvictionPlan(removingCount: mid).fits {
+                            high = mid
+                        } else {
+                            low = mid + 1
+                        }
+                    }
+                    var chosenPlan = try evaluateEvictionPlan(removingCount: low)
+                    while !chosenPlan.fits && low < eligibleVictims.count {
+                        low += 1
+                        chosenPlan = try evaluateEvictionPlan(removingCount: low)
+                    }
+                    guard chosenPlan.fits else { throw VaultError.storageLimit }
 
                     guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
-                    var eviction = state
-                    for victim in chosenVictims { eviction.deleteEverywhere(victim.id) }
-                    let snapshot = try await save(eviction, additions: [:], isStillAuthorized: isStillAuthorized)
+                    let snapshot = try await save(
+                        chosenPlan.evictionState,
+                        additions: [:],
+                        preencodedManifest: chosenPlan.evictionManifest,
+                        isStillAuthorized: isStillAuthorized
+                    )
                     committedEviction = snapshot
-                    for victim in chosenVictims { candidate.deleteEverywhere(victim.id) }
+                    candidate = chosenPlan.captureState
+                    candidateManifestData = chosenPlan.captureManifest
                     // A manifest committed but GC failed: no claim that the incoming
                     // capture was accepted, and no further capacity retries until recovery.
                     if snapshot.warning { return snapshot }
@@ -495,26 +615,40 @@ actor LibraryRepository {
             throw error
         }
     }
+    /// Streams scoring one truncated item at a time so repository search never retains
+    /// the entire decrypted vault simultaneously in memory.
     func search(_ query: String) async throws -> [ClipboardItem] {
         await acquire(); defer { release() }
         try Task.checkCancellation()
-        var matches = state.search(query)
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return matches }
-        if ClipboardAnnotationPolicy.exactTagQuery(from: trimmed) != nil && ColorLiteral(hexLiteral: trimmed) == nil {
-            return matches
-        }
-        var ids = Set(matches.map(\.id))
-        for item in state.items where item.mayNeedFullPayloadSearch && !ids.contains(item.id) {
+        let prepared = SearchEngine.prepare(query: query)
+        guard !prepared.parsed.isEmpty else { return state.recentItems }
+        let stackMap = SearchEngine.stackNamesByItemID(from: state.stacks)
+        let savedIDs = state.savedIDs
+        var ranked: [SearchEngine.RankedMatch] = []
+        ranked.reserveCapacity(min(state.items.count, 128))
+        let needsBody = prepared.parsed.needsFullPayloadText
+        for item in state.items {
             try Task.checkCancellation()
-            let payload: ClipPayload
-            do { payload = try await payloadUnlocked(item.id) } catch { noteFailure(error, payloadID: item.id); throw error }
-            try Task.checkCancellation()
-            let searchable = payload.plainText ?? (payload.fileReferences.isEmpty ? nil : payload.fileReferences.map(\.displayName).joined(separator: " "))
-            if let text = searchable, text.localizedCaseInsensitiveContains(trimmed) { matches.append(item); ids.insert(item.id) }
+            let itemStacks = stackMap[item.id] ?? []
+            var hydratedText: String? = nil
+            if needsBody && item.mayNeedFullPayloadSearch {
+                let payload: ClipPayload
+                do { payload = try await payloadUnlocked(item.id) } catch { noteFailure(error, payloadID: item.id); throw error }
+                try Task.checkCancellation()
+                hydratedText = payload.searchableText
+            }
+            if let match = SearchEngine.rankItem(
+                item,
+                prepared: prepared,
+                itemStacks: itemStacks,
+                savedIDs: savedIDs,
+                hydratedText: hydratedText
+            ) {
+                ranked.append(match)
+            }
         }
         try Task.checkCancellation()
-        return matches.sorted { $0.copiedAt > $1.copiedAt }
+        return SearchEngine.sortRanked(ranked)
     }
     func exportRecovery(to directory: URL) async throws {
         await acquire(); defer { release() }; try await vault.exportEncryptedRecovery(to: directory)

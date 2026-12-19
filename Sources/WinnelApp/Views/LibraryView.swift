@@ -63,30 +63,51 @@ struct LibraryView: View {
     }
     private var stack: SavedStack? {
         guard let id = activeStackID else { return nil }
-        return model.state.stacks.first { $0.id == id }
+        return model.indexCache.stacksByID[id]
     }
     private var baseItems: [ClipboardItem] {
         switch scope {
-        case .recent: return model.state.recentItems
-        case .pinned: return model.state.items.filter(\.isPinned).sorted { $0.copiedAt > $1.copiedAt }
-        case .all: return model.state.items.sorted { $0.copiedAt > $1.copiedAt }
+        case .recent: return model.indexCache.recentSorted
+        case .pinned: return model.indexCache.pinnedSorted
+        case .all: return model.indexCache.allSorted
         case .snippets: return []
         case .stack(let id):
-            guard let stack = model.state.stacks.first(where: { $0.id == id }) else { return [] }
-            return stack.memberships.compactMap { membership in model.state.items.first { $0.id == membership.itemID } }
+            return model.indexCache.stackItemsByStackID[id] ?? []
         }
     }
     private var displayedItems: [ClipboardItem] {
-        var items = baseItems
         let q = model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var items: [ClipboardItem]
         if !q.isEmpty {
-            let matched = model.librarySearchMatchIDs
-            items = items.filter { matched.contains($0.id) }
+            switch scope {
+            case .stack(let id):
+                let matched = model.librarySearchMatchIDs
+                items = (model.indexCache.stackItemsByStackID[id] ?? []).filter { matched.contains($0.id) }
+            case .recent:
+                items = model.librarySearchResults.filter(\.isRecent)
+            case .pinned:
+                items = model.librarySearchResults.filter(\.isPinned)
+            case .all:
+                items = model.librarySearchResults
+            case .snippets:
+                items = []
+            }
+        } else {
+            items = baseItems
         }
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
         if let appFilter { items = items.filter { $0.source.bundleIdentifier == appFilter } }
         if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
         return items
+    }
+    private var allScopeSearchMatchCount: Int {
+        guard scope != .all, scope != .snippets,
+              !model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+        var items = model.librarySearchResults
+        if let kindFilter { items = items.filter { $0.kind == kindFilter } }
+        if let appFilter { items = items.filter { $0.source.bundleIdentifier == appFilter } }
+        if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
+        return items.count
     }
     private var displayedSnippets: [SavedSnippet] {
         model.state.searchSnippets(model.librarySearchQuery)
@@ -231,9 +252,9 @@ struct LibraryView: View {
     // MARK: Top Pill Bar
 
     private var topCollectionBar: some View {
-        let pinnedCount = model.state.items.filter(\.isPinned).count
-        let recentCount = model.state.recentItems.count
-        let allCount = model.state.items.count
+        let pinnedCount = model.indexCache.pinnedSorted.count
+        let recentCount = model.indexCache.recentSorted.count
+        let allCount = model.indexCache.allSorted.count
         let snippetsCount = model.state.effectiveSnippets.count
         return HStack(spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -495,15 +516,31 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private var emptyContent: some View {
-        if !model.librarySearchQuery.isEmpty || kindFilter != nil || appFilter != nil || tagFilter != nil {
+        let hasQuery = !model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasQuery && !model.librarySearchComplete {
+            EmptyLibraryView(
+                title: String(localized: "Searching encrypted items…", bundle: L10n.bundle),
+                description: String(localized: "Checking longer saved items in memory.", bundle: L10n.bundle),
+                symbol: "magnifyingglass"
+            )
+        } else if hasQuery || kindFilter != nil || appFilter != nil || tagFilter != nil {
+            let allMatches = (hasQuery && model.librarySearchComplete && scope != .all) ? allScopeSearchMatchCount : 0
             VStack {
                 EmptyLibraryView(
                     title: String(localized: "No matching items", bundle: L10n.bundle),
                     description: String(localized: "No items match your current filter. Clear filters to see everything in this collection.", bundle: L10n.bundle),
                     symbol: "magnifyingglass"
                 )
-                Button(String(localized: "Clear filters", bundle: L10n.bundle)) {
-                    model.librarySearchQuery = ""; kindFilter = nil; appFilter = nil; tagFilter = nil
+                HStack(spacing: 10) {
+                    if allMatches > 0 {
+                        Button(String(localized: "Search All Items (\(allMatches))", bundle: L10n.bundle)) {
+                            selectScope(.all)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button(String(localized: "Clear filters", bundle: L10n.bundle)) {
+                        model.librarySearchQuery = ""; kindFilter = nil; appFilter = nil; tagFilter = nil
+                    }
                 }.padding(.bottom, 24)
             }
         } else if case .stack = scope {

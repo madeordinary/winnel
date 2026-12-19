@@ -155,6 +155,12 @@ struct ClipCardView: View {
         return VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 8)
             VStack(alignment: .leading, spacing: 4) {
+                if let title = item.title, !title.isEmpty {
+                    Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 12.5, weight: .semibold)))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(labelColor)
+                        .lineLimit(1)
+                }
                 Text(literal.hexString)
                     .font(.system(size: 14, weight: .semibold, design: .monospaced))
                     .foregroundStyle(labelColor)
@@ -181,6 +187,10 @@ struct ClipCardView: View {
                 Spacer(minLength: 6)
                 VStack(spacing: 5) {
                     Image(systemName: "photo").font(.system(size: 22, weight: .light)).foregroundStyle(.secondary)
+                    if let title = item.title, !title.isEmpty {
+                        Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 11.5, weight: .semibold)))
+                            .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
+                    }
                     Text(WinnelStyle.displayText(item.textPreview)).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity)
@@ -190,7 +200,7 @@ struct ClipCardView: View {
             } else {
                 Spacer(minLength: 8)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(WinnelStyle.displayText(item.textPreview))
+                    Text(WinnelStyle.displayText(item.title?.isEmpty == false ? item.title! : item.textPreview))
                         .font(.system(size: 11.5, weight: .medium)).foregroundStyle(.white).lineLimit(1)
                     if item.hasAnnotations {
                         ItemAnnotationChipsView(item: item, overDarkScrim: true, maxTags: 2)
@@ -216,10 +226,18 @@ struct ClipCardView: View {
                     .frame(width: 24, height: 24)
                     .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .accessibilityHidden(true)
-                Text(info.displayHost)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    if let title = item.title, !title.isEmpty {
+                        Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 12.5, weight: .semibold)))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    Text(info.displayHost)
+                        .font(.system(size: item.title?.isEmpty == false ? 11.5 : 13.5, weight: item.title?.isEmpty == false ? .medium : .semibold))
+                        .foregroundStyle(item.title?.isEmpty == false ? .secondary : .primary)
+                        .lineLimit(1)
+                }
             }
             Text(WinnelStyle.highlighted(WinnelStyle.displayText(info.displayPath.isEmpty ? item.textPreview : info.displayPath), query: query, font: .system(size: 11.5)))
                 .font(.system(size: 11.5))
@@ -244,10 +262,16 @@ struct ClipCardView: View {
                     .frame(width: 30, height: 30)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(WinnelStyle.highlighted(displayName, query: query, font: .system(size: 12.5, weight: .semibold)))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
+                    if let title = item.title, !title.isEmpty {
+                        Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 12.5, weight: .semibold)))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    Text(WinnelStyle.highlighted(displayName, query: query, font: .system(size: item.title?.isEmpty == false ? 11.5 : 12.5, weight: item.title?.isEmpty == false ? .regular : .semibold)))
+                        .font(.system(size: item.title?.isEmpty == false ? 11.5 : 12.5, weight: item.title?.isEmpty == false ? .regular : .semibold))
+                        .foregroundStyle(item.title?.isEmpty == false ? .secondary : .primary)
+                        .lineLimit(item.title?.isEmpty == false ? 1 : 2)
                     Text(String(localized: "File reference", bundle: L10n.bundle))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
@@ -263,12 +287,19 @@ struct ClipCardView: View {
     }
 
     private var textCardContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query, font: .system(size: 12.5)))
-                .font(.system(size: 12.5))
-                .foregroundStyle(.primary)
+        let hasTitle = item.title?.isEmpty == false
+        return VStack(alignment: .leading, spacing: hasTitle ? 4 : 6) {
+            if let title = item.title, !title.isEmpty {
+                Text(WinnelStyle.highlighted(WinnelStyle.displayText(title), query: query, font: .system(size: 12.5, weight: .semibold)))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            Text(WinnelStyle.highlighted(WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview), query: query, font: .system(size: hasTitle ? 11.5 : 12.5)))
+                .font(.system(size: hasTitle ? 11.5 : 12.5))
+                .foregroundStyle(hasTitle ? .secondary : .primary)
                 .lineSpacing(2)
-                .lineLimit(item.hasAnnotations ? (height > 140 ? 3 : 2) : (height > 140 ? 4 : 3))
+                .lineLimit(hasTitle ? (item.hasAnnotations ? 2 : 3) : (item.hasAnnotations ? (height > 140 ? 3 : 2) : (height > 140 ? 4 : 3)))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             if item.hasAnnotations {
                 ItemAnnotationChipsView(item: item, maxTags: 2)
@@ -407,9 +438,10 @@ struct ClipCardView: View {
         let source = item.source.confidence == .inferred ? String(localized: "\(sourceName) (inferred)", bundle: L10n.bundle) : sourceName
         let prefix = stackPosition.map { String(localized: "Item \($0), ", bundle: L10n.bundle) } ?? ""
         let pinned = item.isPinned ? String(localized: ", Pinned", bundle: L10n.bundle) : ""
+        let titlePart = item.title.flatMap { $0.isEmpty ? nil : "\(WinnelStyle.displayText($0)), " } ?? ""
         let notePart = item.note.flatMap { $0.isEmpty ? nil : String(localized: ", Note: \(WinnelStyle.displayText(String($0.prefix(120))))", bundle: L10n.bundle) } ?? ""
         let tagsPart = item.effectiveTags.isEmpty ? "" : String(localized: ", Tags: \(item.effectiveTags.map { "#\($0)" }.joined(separator: ", "))", bundle: L10n.bundle)
         let preview = WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview)
-        return "\(prefix)\(item.kind.label): \(preview). \(source), \(WinnelStyle.age(item.copiedAt))\(pinned)\(notePart)\(tagsPart)"
+        return "\(prefix)\(titlePart)\(item.kind.label): \(preview). \(source), \(WinnelStyle.age(item.copiedAt))\(pinned)\(notePart)\(tagsPart)"
     }
 }

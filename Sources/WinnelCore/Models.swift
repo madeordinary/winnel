@@ -94,6 +94,12 @@ public struct ClipPayload: Codable, Equatable, Sendable {
         }
         return nil
     }
+    /// Unified searchable plain text used by both ingestion excerpting and full-payload search hydration.
+    public var searchableText: String? {
+        if let text = plainText { return text }
+        if !fileReferences.isEmpty { return fileReferences.map(\.displayName).joined(separator: ", ") }
+        return nil
+    }
     /// True if any stored representation or file reference belongs to the given skipped-kind set.
     public func containsAnyKind(_ kinds: Set<ClipKind>) -> Bool {
         guard !kinds.isEmpty else { return false }
@@ -115,13 +121,49 @@ public struct ClipPayload: Codable, Equatable, Sendable {
     }
 }
 public enum ClipboardAnnotationPolicy {
+    public static let maxItemTitleUTF8Bytes = 120
     public static let maxNoteUTF8Bytes = 2_000
     public static let maxTagsPerItem = 16
     public static let maxTagUTF8Bytes = 48
     public static let maxSnippets = 500
     public static let maxSnippetTitleUTF8Bytes = 120
+    public static let maxSnippetFolderUTF8Bytes = 64
     public static let maxSnippetBodyUTF8Bytes = 16_384
     public static let maxAggregateMetadataUTF8Bytes = 4 * 1024 * 1024
+
+    public static func normalizeTitle(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || CharacterSet.newlines.contains($0) }) else {
+            throw LibraryError.invalidAnnotation
+        }
+        guard trimmed.utf8.count <= maxItemTitleUTF8Bytes else { throw LibraryError.invalidAnnotation }
+        return trimmed
+    }
+
+    public static func isValidStoredTitle(_ title: String?) -> Bool {
+        guard let title else { return true }
+        guard let normalized = try? normalizeTitle(title) else { return false }
+        return normalized == title
+    }
+
+    public static func normalizeSnippetFolder(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || CharacterSet.newlines.contains($0) }) else {
+            throw LibraryError.invalidSnippet
+        }
+        guard trimmed.utf8.count <= maxSnippetFolderUTF8Bytes else { throw LibraryError.invalidSnippet }
+        return trimmed
+    }
+
+    public static func isValidStoredSnippetFolder(_ folder: String?) -> Bool {
+        guard let folder else { return true }
+        guard let normalized = try? normalizeSnippetFolder(folder) else { return false }
+        return normalized == folder
+    }
 
     public static func normalizeNote(_ raw: String?) throws -> String? {
         guard let raw else { return nil }
@@ -401,6 +443,7 @@ public enum ClipboardAnnotationPolicy {
               snippet.title.utf8.count <= maxSnippetTitleUTF8Bytes else { return false }
         guard !snippet.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               snippet.body.utf8.count <= maxSnippetBodyUTF8Bytes else { return false }
+        guard isValidStoredSnippetFolder(snippet.folder) else { return false }
         return true
     }
 }
@@ -409,22 +452,35 @@ public struct SavedSnippet: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID
     public var title: String
     public var body: String
+    public var folder: String?
     public var createdAt: Date
     public var updatedAt: Date
-    public init(id: UUID = UUID(), title: String, body: String, createdAt: Date, updatedAt: Date? = nil) {
+    public init(id: UUID = UUID(), title: String, body: String, folder: String? = nil, createdAt: Date, updatedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.body = body
+        self.folder = folder
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+    }
+}
+
+public struct ItemOccurrence: Hashable, Codable, Sendable {
+    public let id: UUID
+    public let copiedAt: Date
+    public let occurrenceRevision: Int
+    public init(id: UUID, copiedAt: Date, occurrenceRevision: Int) {
+        self.id = id
+        self.copiedAt = copiedAt
+        self.occurrenceRevision = occurrenceRevision
     }
 }
 
 public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     public static let maxTextPreviewCharacters = 512
     public static let maxTextPreviewUTF8Bytes = 1_024
-    public static let maxSearchTextCharacters = 16_384
-    public static let maxSearchTextUTF8Bytes = 16_384
+    public static let maxSearchTextCharacters = 2_048
+    public static let maxSearchTextUTF8Bytes = 2_048
 
     public var id: UUID
     public var copiedAt: Date
@@ -437,14 +493,75 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     public var isPinned: Bool
     public var isRecent: Bool
     // Optional fields preserve decoding of existing v1 manifests without rewriting unchanged ciphertext.
+    public var title: String?
     public var note: String?
     public var tags: [String]?
     public var searchTextTruncated: Bool?
+    public var copyCount: Int?
+    public var occurrenceRevision: Int?
     public var effectiveTags: [String] { tags ?? [] }
-    public var hasAnnotations: Bool { (note?.isEmpty == false) || !(tags?.isEmpty ?? true) }
+    public var effectiveCopyCount: Int { max(1, copyCount ?? 1) }
+    public var effectiveOccurrenceRevision: Int { occurrenceRevision ?? 0 }
+    public var occurrenceToken: ItemOccurrence {
+        ItemOccurrence(id: id, copiedAt: copiedAt, occurrenceRevision: effectiveOccurrenceRevision)
+    }
+    public var hasAnnotations: Bool { (title?.isEmpty == false) || (note?.isEmpty == false) || !(tags?.isEmpty ?? true) }
     /// Fast O(1) UTF-8 check for whether full-payload search fallback may be needed (avoiding O(n) Character count).
     public var mayNeedFullPayloadSearch: Bool {
         searchTextTruncated == true || searchText.utf8.count >= Self.maxSearchTextUTF8Bytes
+    }
+
+    /// Strips non-whitespace control characters, collapses whitespace runs to single spaces,
+    /// and bounds the excerpt to `maxUTF8Bytes` / `maxCharacters` so binary manifests stay compact
+    /// while preserving exact truncation detection for the RAM full-text search index.
+    public static func normalizedSearchExcerpt(
+        _ text: String,
+        maxUTF8Bytes: Int = maxSearchTextUTF8Bytes,
+        maxCharacters: Int = maxSearchTextCharacters
+    ) -> (text: String, truncated: Bool) {
+        guard !text.isEmpty, maxUTF8Bytes > 0, maxCharacters > 0 else { return ("", !text.isEmpty) }
+        var normalized = String()
+        normalized.reserveCapacity(min(text.utf8.count, maxUTF8Bytes))
+        var bytes = 0
+        var chars = 0
+        var pendingSpace = false
+        var truncated = false
+        for character in text {
+            if character.isWhitespace || character.isNewline {
+                if !normalized.isEmpty { pendingSpace = true }
+                continue
+            }
+            if character.unicodeScalars.count == 1,
+               let scalar = character.unicodeScalars.first,
+               CharacterSet.controlCharacters.contains(scalar) {
+                continue
+            }
+            let spaceBytes = pendingSpace ? 1 : 0
+            let spaceChars = pendingSpace ? 1 : 0
+            let charBytes = character.utf8.count
+            if chars + spaceChars >= maxCharacters || bytes + spaceBytes + charBytes > maxUTF8Bytes {
+                truncated = true
+                if bytes == 0 && charBytes > maxUTF8Bytes {
+                    for scalar in character.unicodeScalars {
+                        let sb = scalar.utf8.count
+                        if bytes + sb > maxUTF8Bytes { break }
+                        normalized.unicodeScalars.append(scalar)
+                        bytes += sb
+                    }
+                }
+                break
+            }
+            if pendingSpace {
+                normalized.append(" ")
+                bytes += 1
+                chars += 1
+                pendingSpace = false
+            }
+            normalized.append(character)
+            bytes += charBytes
+            chars += 1
+        }
+        return (normalized, truncated || text.utf8.count > maxUTF8Bytes)
     }
 
     public static func boundedUTF8(_ text: String, maxUTF8Bytes: Int, maxCharacters: Int) -> (text: String, truncated: Bool) {
@@ -476,7 +593,7 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         return (out, false)
     }
 
-    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil) {
+    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, title: String? = nil, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil, copyCount: Int? = nil, occurrenceRevision: Int? = nil) {
         self.id = id
         self.copiedAt = copiedAt
         self.source = source
@@ -489,8 +606,32 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         self.fingerprint = fingerprint
         self.isPinned = isPinned
         self.isRecent = isRecent
+        self.title = title
         self.note = note
         self.tags = tags
+        self.copyCount = copyCount
+        self.occurrenceRevision = occurrenceRevision
+    }
+
+    /// Verbatim internal initializer used by `ManifestCodec` to decode persisted items without
+    /// re-running preview/search bounding over thousands of already-stored strings.
+    internal init(verbatimID id: UUID, copiedAt: Date, source: SourceApplication, kind: ClipKind, textPreview: String, searchText: String, payloadByteCount: Int, fingerprint: String, isPinned: Bool, isRecent: Bool, title: String?, note: String?, tags: [String]?, searchTextTruncated: Bool?, copyCount: Int?, occurrenceRevision: Int?) {
+        self.id = id
+        self.copiedAt = copiedAt
+        self.source = source
+        self.kind = kind
+        self.textPreview = textPreview
+        self.searchText = searchText
+        self.payloadByteCount = payloadByteCount
+        self.fingerprint = fingerprint
+        self.isPinned = isPinned
+        self.isRecent = isRecent
+        self.title = title
+        self.note = note
+        self.tags = tags
+        self.searchTextTruncated = searchTextTruncated
+        self.copyCount = copyCount
+        self.occurrenceRevision = occurrenceRevision
     }
 }
 public struct StackMembership: Codable, Equatable, Sendable {
@@ -505,11 +646,37 @@ public struct SavedStack: Identifiable, Codable, Equatable, Sendable {
     public init(id: UUID = UUID(), name: String, memberships: [StackMembership] = []) { self.id = id; self.name = name; self.memberships = memberships }
 }
 public enum Retention: String, Codable, CaseIterable, Sendable {
-    case oneHour, oneDay, sevenDays, ramOnly
-    public var duration: TimeInterval? { switch self { case .oneHour: 3600; case .oneDay: 86400; case .sevenDays: 604800; case .ramOnly: nil } }
+    case oneHour, oneDay, sevenDays, thirtyDays, ninetyDays, ramOnly
+    public var duration: TimeInterval? {
+        switch self {
+        case .oneHour: 3_600
+        case .oneDay: 86_400
+        case .sevenDays: 604_800
+        case .thirtyDays: 30 * 86_400
+        case .ninetyDays: 90 * 86_400
+        case .ramOnly: nil
+        }
+    }
+}
+public enum DeduplicationMode: String, Codable, CaseIterable, Sendable {
+    case consecutive
+    case moveExistingToTop
+}
+public enum DirectPasteMode: String, Codable, CaseIterable, Sendable {
+    case strictAllowlist
+    case safeTargets
+}
+public enum InterfaceTextSize: String, Codable, CaseIterable, Sendable {
+    case compact, standard, comfortable
+}
+public enum PalettePresentation: String, Codable, CaseIterable, Sendable {
+    case cards, list
 }
 public enum ItemAction: String, Codable, Sendable { case copy, paste }
 public struct Settings: Codable, Equatable, Sendable {
+    public static let allowedRecentLimits = [200, 500, 1_000, 5_000]
+    public static let maxRecentLimit = 5_000
+
     public var onboardingComplete = false
     public var pauseUntil: Date?
     public var paletteShortcutKeyCode: UInt32 = 9
@@ -532,8 +699,22 @@ public struct Settings: Codable, Equatable, Sendable {
     public var skippedCaptureKinds: Set<ClipKind>? = nil
     public var showFloatingQueueCard: Bool? = nil
     public var openPaletteAtPointer: Bool? = nil
+    public var deduplicationMode: DeduplicationMode? = nil
+    public var directPasteMode: DirectPasteMode? = nil
+    public var directPasteAllowlist: Set<String>? = nil
+    public var directPasteDenylist: Set<String>? = nil
+    public var plainTextByDefault: Bool? = nil
+    public var interfaceTextSize: InterfaceTextSize? = nil
+    public var palettePresentation: PalettePresentation? = nil
     public var effectiveSkippedCaptureKinds: Set<ClipKind> { skippedCaptureKinds ?? [] }
     public var effectiveShowFloatingQueueCard: Bool { showFloatingQueueCard ?? true }
     public var effectiveOpenPaletteAtPointer: Bool { openPaletteAtPointer ?? false }
+    public var effectiveDeduplicationMode: DeduplicationMode { deduplicationMode ?? .consecutive }
+    public var effectiveDirectPasteMode: DirectPasteMode { directPasteMode ?? .strictAllowlist }
+    public var effectiveDirectPasteAllowlist: Set<String> { directPasteAllowlist ?? [] }
+    public var effectiveDirectPasteDenylist: Set<String> { directPasteDenylist ?? [] }
+    public var effectivePlainTextByDefault: Bool { plainTextByDefault ?? false }
+    public var effectiveInterfaceTextSize: InterfaceTextSize { interfaceTextSize ?? .standard }
+    public var effectivePalettePresentation: PalettePresentation { palettePresentation ?? .cards }
     public init() {}
 }

@@ -198,7 +198,7 @@ extension EncryptedVaultTests {
             try await vault.commit(manifest: Data("incoming".utf8), newPayloads: [incoming: Data("new".utf8)], retaining: [saved, incoming], isStillAuthorized: { await authorization.check() })
         }
         await keys.waitUntilBlocked(); await authorization.revoke(); await keys.release()
-        do { try await capture.value; XCTFail("Revoked capture must cancel") } catch { XCTAssertTrue(error is CancellationError) }
+        do { _ = try await capture.value; XCTFail("Revoked capture must cancel") } catch { XCTAssertTrue(error is CancellationError) }
         let after = try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil).map { ($0.lastPathComponent, try Data(contentsOf: $0)) })
         XCTAssertEqual(after, original)
     }
@@ -221,7 +221,7 @@ extension EncryptedVaultTests {
             if case .afterManifestRename = phase { withUnsafeCurrentTask { $0?.cancel() } }
         })
         let capture = Task { try await vault.commit(manifest: Data("committed".utf8), newPayloads: [:], retaining: []) }
-        try await capture.value
+        _ = try await capture.value
         let manifest = try await vault.loadManifest()
         XCTAssertEqual(manifest, Data("committed".utf8))
     }

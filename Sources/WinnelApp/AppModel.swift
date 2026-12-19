@@ -9,16 +9,16 @@ import WinnelStorage
 enum LibraryScope: Hashable { case recent, pinned, all, snippets, stack(UUID) }
 /// Precomputed validated link action for the preview panel so SwiftUI body avoids parsing full URLs.
 enum PreviewLinkAction: Equatable, Sendable { case browser, mail }
-/// Why capture stopped. Only an unreadable library or partial reset locks settings and library edits;
-/// a full or partly cleaned-up library stays readable so the user can free space.
-enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, actionFailed, partialReset }
+/// Why capture stopped. Only an unreadable library, newer schema version or partial reset locks
+/// settings and library edits; a full or partly cleaned-up library stays readable so space can be freed.
+enum RecoveryKind: Equatable { case unreadable, unsupportedVersion, storageFull, cleanupFailed, actionFailed, partialReset }
 
-/// Frozen `(id, copiedAt)` candidate snapshot for timed Clear Recent (15m / 1h) so simulation and
-/// execution agree even if a new copy—or consecutive re-copy of the same UUID—arrives while open.
+/// Frozen `(id, copiedAt, occurrenceRevision)` candidate snapshot for timed Clear Recent (15m / 1h)
+/// so simulation and execution agree even if a new copy or same-second re-copy arrives while open.
 struct ClearRecentWindow: Identifiable, Equatable {
     let id = UUID()
     let title: String
-    let approvedItems: [UUID: Date]
+    let approvedOccurrences: Set<ItemOccurrence>
 }
 
 private enum ShortcutSettingsError: Error, Equatable {
@@ -26,7 +26,40 @@ private enum ShortcutSettingsError: Error, Equatable {
 }
 
 @MainActor final class AppModel: ObservableObject {
-    @Published var state = LibraryState()
+    @Published var state = LibraryState() {
+        didSet {
+            if !suppressIndexCacheRebuild {
+                rebuildIndexCache()
+                if !inApplySnapshot {
+                    refreshSearch()
+                    refreshLibrarySearch()
+                }
+            }
+        }
+    }
+    private var suppressIndexCacheRebuild = false
+    private var inApplySnapshot = false
+    private(set) var indexCache = LibraryIndexCache()
+    private var indexCacheGeneration = 0
+    private let fullTextIndex: FullTextSearchIndex
+    private var paletteSearchWorkerID = UUID()
+    private var librarySearchWorkerID = UUID()
+    /// Oversized truncated items (> `maxSingleEntryBytes`) that cannot be pinned in LRU.
+    private var oversizedTruncatedIDs: Set<UUID> = []
+
+    private func rebuildIndexCache() {
+        indexCacheGeneration += 1
+        indexCache = LibraryIndexCache.build(from: state, revision: appliedRevision)
+        let liveIDs = Set(indexCache.itemsByID.keys)
+        fullTextIndex.prune(retaining: liveIDs)
+        oversizedTruncatedIDs.formIntersection(liveIDs)
+    }
+
+    private func updateSettingsOnly(_ settings: Settings) {
+        suppressIndexCacheRebuild = true
+        state.settings = settings
+        suppressIndexCacheRebuild = false
+    }
     @Published var searchQuery = "" {
         didSet {
             guard searchQuery != oldValue else { return }
@@ -49,7 +82,10 @@ private enum ShortcutSettingsError: Error, Equatable {
                 if libraryScope == .snippets {
                     reconcileVisibleSelection(allowedIDs: [], reset: true)
                     searchTask?.cancel()
+                    searchTask = nil
+                    paletteSearchWorkerID = UUID()
                     searchResults = []
+                    paletteSearchComplete = true
                     selectedSnippetID = visibleSnippets.first?.id
                 } else {
                     selectedSnippetID = nil
@@ -173,8 +209,10 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// True once a load validated the library or a confirmed reset emptied it.
     @Published private(set) var libraryReady = false
     /// Settings and library edits (and their side effects such as login items) are refused
-    /// until the library is validated, and while it cannot be read.
-    var editsLocked: Bool { recoveryKind == .unreadable || recoveryKind == .partialReset || !libraryReady }
+    /// until the library is validated, and while it cannot be read or belongs to a newer version.
+    var editsLocked: Bool {
+        recoveryKind == .unreadable || recoveryKind == .unsupportedVersion || recoveryKind == .partialReset || !libraryReady
+    }
     /// Shortcut edits require an open, recovery-free library (including recoverable storage-limit states).
     var shortcutEditsAllowed: Bool { !editsLocked && recoveryMessage == nil }
     /// Setup can be reopened from the menu until it finishes. Before the library loads, and during
@@ -212,6 +250,8 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// Injectable for headless offline tests to observe whether Export reached the save chooser.
     var exportChooserOverride: (() -> URL?)? = nil
     @Published private var searchResults: [ClipboardItem] = []
+    @Published private(set) var paletteSearchComplete = true
+    @Published private(set) var paletteSearchGeneration = 0
     @Published var librarySearchQuery = "" {
         didSet {
             guard librarySearchQuery != oldValue else { return }
@@ -222,11 +262,15 @@ private enum ShortcutSettingsError: Error, Equatable {
                     librarySelectedSnippetID = nil
                 }
             }
+            librarySearchResults = []
             librarySearchMatchIDs = []
             refreshLibrarySearch()
         }
     }
+    @Published private(set) var librarySearchResults: [ClipboardItem] = []
     @Published private(set) var librarySearchMatchIDs: Set<UUID> = []
+    @Published private(set) var librarySearchComplete = true
+    @Published private(set) var librarySearchGeneration = 0
     private var librarySearchTask: Task<Void, Never>?
     /// Incremented each time the palette opens so its view can focus search.
     @Published private(set) var paletteOpenCount = 0
@@ -382,9 +426,10 @@ private enum ShortcutSettingsError: Error, Equatable {
         if reason == .permissionDenied { self.status = String(localized: "Capture paused: clipboard access is denied in macOS. Review access in Settings.", bundle: L10n.bundle) }
         else if reason == .permissionRequired { self.status = String(localized: "Capture paused: clipboard access needs your choice. Request access in Settings.", bundle: L10n.bundle) }
     }, onCaptureSkipped: { [weak self] reason in self?.captureSkipped(reason) }, permissionStatus: monitorPermissionStatus, frontmostApplicationProvider: monitorFrontmostApplicationProvider)
-    init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false, monitorPermissionStatus: (() -> ClipboardAccessStatus)? = nil, monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))? = nil) {
+    init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false, monitorPermissionStatus: (() -> ClipboardAccessStatus)? = nil, monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))? = nil, fullTextIndex: FullTextSearchIndex = FullTextSearchIndex()) {
         precondition(performanceFixture == nil || (fixtureMode && pasteboard?.name.rawValue.hasPrefix("org.madeordinary.winnel.performance.") == true), "Performance data requires its isolated named pasteboard")
         precondition(!fixtureRecovery || (fixtureMode && repository == nil && pasteboard == nil && performanceFixture == nil), "Recovery testing requires its generated temporary vault and named pasteboard")
+        self.fullTextIndex = fullTextIndex
         self.performanceFixture = performanceFixture
         self.fixtureMode = fixtureMode
         self.fixtureRecovery = fixtureRecovery
@@ -402,24 +447,20 @@ private enum ShortcutSettingsError: Error, Equatable {
         var items: [ClipboardItem]
         let hasQuery = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if hasQuery {
-            if case .stack(let stackID) = libraryScope, let stack = state.stacks.first(where: { $0.id == stackID }) {
+            if case .stack(let stackID) = libraryScope, let stackMembers = indexCache.stackItemsByStackID[stackID] {
                 let matched = Set(searchResults.map(\.id))
-                items = stack.memberships.compactMap { m in matched.contains(m.itemID) ? state.items.first(where: { $0.id == m.itemID }) : nil }
+                items = stackMembers.filter { matched.contains($0.id) }
             } else {
                 items = searchResults
             }
         } else {
             switch libraryScope {
-            case .recent: items = state.recentItems
-            case .pinned: items = state.items.filter(\.isPinned).sorted { $0.copiedAt > $1.copiedAt }
-            case .all: items = state.items.sorted { $0.copiedAt > $1.copiedAt }
+            case .recent: items = indexCache.recentSorted
+            case .pinned: items = indexCache.pinnedSorted
+            case .all: items = indexCache.allSorted
             case .snippets: items = []
             case .stack(let stackID):
-                if let stack = state.stacks.first(where: { $0.id == stackID }) {
-                    items = stackItems(stack)
-                } else {
-                    items = state.recentItems
-                }
+                items = indexCache.stackItemsByStackID[stackID] ?? indexCache.recentSorted
             }
         }
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
@@ -427,22 +468,27 @@ private enum ShortcutSettingsError: Error, Equatable {
         if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
         return items
     }
+    /// Number of matches across All items for the active Palette search + active filters,
+    /// used to offer an inline "Search All Items (N)" pivot when a narrower scope has 0 matches.
+    var paletteAllScopeMatchCount: Int {
+        guard libraryScope != .all, libraryScope != .snippets,
+              !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+        var items = searchResults
+        if let kindFilter { items = items.filter { $0.kind == kindFilter } }
+        if let sourceAppFilter { items = items.filter { $0.source.bundleIdentifier == sourceAppFilter } }
+        if let tagFilter { items = items.filter { $0.effectiveTags.contains(tagFilter) } }
+        return items.count
+    }
     var visibleSnippets: [SavedSnippet] { state.searchSnippets(searchQuery) }
     var selectedSnippet: SavedSnippet? { visibleSnippets.first(where: { $0.id == selectedSnippetID }) }
-    var availableTags: [String] { state.allTags }
+    var availableTags: [String] { indexCache.allTags }
     /// Distinct known source applications across the current library for the local App filter menu.
-    var availableSourceApps: [(id: String, name: String)] {
-        var byID: [String: String] = [:]
-        for item in state.items {
-            guard let id = item.source.bundleIdentifier, !id.isEmpty else { continue }
-            if byID[id] == nil { byID[id] = item.source.name ?? id }
-        }
-        return byID.map { (id: $0.key, name: $0.value) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
+    var availableSourceApps: [(id: String, name: String)] { indexCache.availableSourceApps }
     var selectedItems: [ClipboardItem] {
         let ordered = selectionOrder.filter { selectedIDs.contains($0) }
-        let rest = state.items.filter { selectedIDs.contains($0.id) && !ordered.contains($0.id) }.sorted { $0.copiedAt > $1.copiedAt }.map(\.id)
-        return (ordered + rest).compactMap { id in state.items.first { $0.id == id } }
+        let orderedSet = Set(ordered)
+        let rest = indexCache.allSorted.compactMap { (selectedIDs.contains($0.id) && !orderedSet.contains($0.id)) ? $0.id : nil }
+        return (ordered + rest).compactMap { indexCache.itemsByID[$0] }
     }
     var accessibilityGranted: Bool { targetService.hasPermission }
     /// Direct paste stays unavailable until an app/version has observed compatibility evidence.
@@ -557,8 +603,10 @@ private enum ShortcutSettingsError: Error, Equatable {
         clearCardThumbnails()
         copiedBadgeTask?.cancel(); lastCopiedItemID = nil
         copiedSnippetBadgeTask?.cancel(); lastCopiedSnippetID = nil
-        searchTask?.cancel(); searchResults = []; autoSelectPending = false; previewTargetID = nil
-        librarySearchTask?.cancel(); librarySearchMatchIDs = []
+        searchTask?.cancel(); searchTask = nil; paletteSearchWorkerID = UUID(); searchResults = []; paletteSearchComplete = true; autoSelectPending = false; previewTargetID = nil
+        librarySearchTask?.cancel(); librarySearchTask = nil; librarySearchWorkerID = UUID(); librarySearchResults = []; librarySearchMatchIDs = []; librarySearchComplete = true
+        oversizedTruncatedIDs.removeAll()
+        fullTextIndex.clearAll()
         derivedSearchInvalidated = true
     }
     private func clearPreviewState() {
@@ -666,7 +714,10 @@ private enum ShortcutSettingsError: Error, Equatable {
         if canRefreshDerivedSearch { derivedSearchInvalidated = false }
         appliedRevision = snapshot.revision
         lastCommittedSettings = snapshot.state.settings
-        state = snapshot.state; usageBytes = snapshot.usage
+        inApplySnapshot = true
+        state = snapshot.state
+        inApplySnapshot = false
+        usageBytes = snapshot.usage
         if let pendingSettings {
             var overlaid = pendingSettings
             if !pendingSettingsTouchesCapture {
@@ -674,11 +725,11 @@ private enum ShortcutSettingsError: Error, Equatable {
                 overlaid.capturePaused = snapshot.state.settings.capturePaused
                 overlaid.pauseUntil = snapshot.state.settings.pauseUntil
             }
-            state.settings = overlaid
+            updateSettingsOnly(overlaid)
         }
         syncCapturePolicy()
-        let liveIDs = Set(state.items.map(\.id))
-        let liveStackIDs = Set(state.stacks.map(\.id))
+        let liveIDs = Set(indexCache.itemsByID.keys)
+        let liveStackIDs = Set(indexCache.stacksByID.keys)
         if let activeQueue = queue {
             let deletedFromQueue = activeQueue.retainedIDs.subtracting(liveIDs)
             if !deletedFromQueue.isEmpty {
@@ -726,10 +777,10 @@ private enum ShortcutSettingsError: Error, Equatable {
         if case .stack(let stackID) = libraryScope, !liveStackIDs.contains(stackID) {
             libraryScope = .recent
         }
-        if let appID = sourceAppFilter, !state.items.contains(where: { $0.source.bundleIdentifier == appID }) {
+        if let appID = sourceAppFilter, !indexCache.availableSourceApps.contains(where: { $0.id == appID }) {
             sourceAppFilter = nil
         }
-        if let activeTag = tagFilter, !state.allTags.contains(activeTag) {
+        if let activeTag = tagFilter, !indexCache.allTags.contains(activeTag) {
             tagFilter = nil
         }
         if let snippetID = selectedSnippetID, !visibleSnippets.contains(where: { $0.id == snippetID }) {
@@ -785,6 +836,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         } else if (error as? VaultError) == .garbageCollectionFailed {
             recoveryKind = .cleanupFailed
             recoveryMessage = String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
+        } else if (error as? VaultError) == .unsupportedVersion || (error as? ManifestCodecError) == .unsupportedVersion {
+            recoveryKind = .unsupportedVersion
+            libraryReady = false
+            invalidateOpenEditorsForLifecycle()
+            recoveryMessage = String(localized: "This library was saved by a newer version of Winnel. Update Winnel to open it safely without losing data.", bundle: L10n.bundle)
         } else if (error as? VaultError) == .partialReset {
             recoveryKind = .partialReset
             libraryReady = false
@@ -805,7 +861,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         lastShortcutStatus = nil
         activeCombinationStackID = nil
         activeExportStackID = nil
-        state.settings = lastCommittedSettings
+        updateSettingsOnly(lastCommittedSettings)
         syncCapturePolicy()
         if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
         monitor.pause()
@@ -814,12 +870,13 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// Errors that mean the library can't be trusted as read: a sealed vault failure, a Keychain
     /// error, a refused write, or an authenticated manifest that doesn't decode.
     nonisolated static func makesLibraryUnreadable(_ error: Error) -> Bool {
-        error is VaultError || error is KeychainVaultError || error is RepositoryWriteRefused || error is DecodingError
+        error is VaultError || error is KeychainVaultError || error is RepositoryWriteRefused || error is DecodingError || error is ManifestCodecError
     }
     /// Stable, non-secret diagnostic string for Recovery Details; never includes local paths or user data.
     nonisolated static func diagnosticText(for error: Error) -> String {
         if let keychain = error as? KeychainVaultError { return keychain.diagnosticCode }
         if let vault = error as? VaultError { return vault.diagnosticCode }
+        if let codec = error as? ManifestCodecError { return "manifest.\(codec)" }
         if error is RepositoryWriteRefused { return "repository.writeRefused" }
         if let decoding = error as? DecodingError {
             switch decoding {
@@ -905,67 +962,290 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
         }
     }
+    private enum SearchSurface { case palette, library }
+
+    /// Joins active background full-text search & hydration in deterministic tests without polling/sleeps.
+    func waitForFullTextHydration() async {
+        await searchTask?.value
+        await librarySearchTask?.value
+    }
+
+    var fullTextCachedCount: Int { fullTextIndex.cachedCount }
+    var fullTextEstimatedBytes: Int { fullTextIndex.totalEstimatedBytes }
+
+    /// Runs off-MainActor full-text scoring + streaming single-item FIFO hydration for one search surface.
+    /// Guarantees:
+    /// 1. Long-text scoring never blocks MainActor (runs in `Task.detached`).
+    /// 2. Each worker owns a unique `UUID` so a canceled worker's `defer` can never clear a replacement handle.
+    /// 3. Cache overflow / oversized items preserve their exact `SearchEngine.RankedMatch` scores for the
+    ///    active query without evicting earlier entries cached during the same cold scan.
+    /// 4. Clearing or switching away cancels hydration immediately.
+    private func launchSurfaceSearch(surface: SearchSurface, trimmedQuery: String, parsed: SearchQuery) {
+        let workerID = UUID()
+        let startCacheGen = indexCacheGeneration
+        let startContentGen = contentGeneration
+        let indexGen = fullTextIndex.generation
+
+        let itemsSnapshot = indexCache.allSorted
+        let itemsByID = indexCache.itemsByID
+        let stackNames = indexCache.stackNamesByItemID
+        let savedIDs = indexCache.savedIDs
+        let truncatedIDs = indexCache.truncatedItemIDs
+        let cachedTextSnapshot = fullTextIndex.searchableTextByID
+        let uncachedIDs = fullTextIndex.uncachedIDs(from: truncatedIDs)
+        let shouldDebounceOversizedOnly = !uncachedIDs.isEmpty
+            && !oversizedTruncatedIDs.isEmpty
+            && uncachedIDs.allSatisfy { oversizedTruncatedIDs.contains($0) }
+        let repo = repository
+
+        switch surface {
+        case .palette:
+            paletteSearchWorkerID = workerID
+            searchTask?.cancel()
+            paletteSearchComplete = false
+        case .library:
+            librarySearchWorkerID = workerID
+            librarySearchTask?.cancel()
+            librarySearchComplete = false
+        }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            @MainActor func isCurrentWorker() -> Bool {
+                guard !Task.isCancelled,
+                      self.contentOperationIsCurrent(startContentGen),
+                      self.indexCacheGeneration == startCacheGen,
+                      self.fullTextIndex.generation == indexGen else { return false }
+                switch surface {
+                case .palette:
+                    return self.paletteSearchWorkerID == workerID
+                        && self.libraryScope != .snippets
+                        && self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
+                case .library:
+                    return self.librarySearchWorkerID == workerID
+                        && !self.libraryViewingSnippets
+                        && self.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
+                }
+            }
+            defer {
+                switch surface {
+                case .palette:
+                    if self.paletteSearchWorkerID == workerID { self.searchTask = nil }
+                case .library:
+                    if self.librarySearchWorkerID == workerID { self.librarySearchTask = nil }
+                }
+            }
+
+            let prepared = SearchEngine.prepare(parsed: parsed)
+            // Step 1: Score all metadata + already-cached full texts OFF the MainActor.
+            let initialResult: ([UUID: SearchEngine.RankedMatch], [UUID]) = await Task.detached(priority: .userInitiated) {
+                let matches = SearchEngine.rank(
+                    prepared: prepared,
+                    items: itemsSnapshot,
+                    stackNamesByItemID: stackNames,
+                    savedIDs: savedIDs,
+                    fullTextByID: cachedTextSnapshot
+                )
+                var byID: [UUID: SearchEngine.RankedMatch] = [:]
+                byID.reserveCapacity(matches.count)
+                var cachedHits: [UUID] = []
+                for m in matches {
+                    byID[m.item.id] = m
+                    if cachedTextSnapshot[m.item.id] != nil { cachedHits.append(m.item.id) }
+                }
+                return (byID, cachedHits)
+            }.value
+
+            guard isCurrentWorker() else { return }
+            var rankedByID = initialResult.0
+            for hitID in initialResult.1 {
+                self.fullTextIndex.touch(hitID)
+            }
+
+            @MainActor func publish(complete: Bool) {
+                let sorted = SearchEngine.sortRanked(Array(rankedByID.values))
+                switch surface {
+                case .palette:
+                    self.searchResults = sorted
+                    if complete {
+                        self.paletteSearchComplete = true
+                        self.autoSelectFirstIfPending()
+                    }
+                case .library:
+                    self.librarySearchResults = sorted
+                    self.librarySearchMatchIDs = Set(sorted.map(\.id))
+                    if complete {
+                        self.librarySearchComplete = true
+                    }
+                }
+            }
+
+            guard let repo, !uncachedIDs.isEmpty else {
+                publish(complete: true)
+                return
+            }
+            publish(complete: false)
+
+            if shouldDebounceOversizedOnly {
+                try? await Task.sleep(for: .milliseconds(90))
+                guard isCurrentWorker() else { return }
+            }
+
+            // Step 2: Stream uncached truncated items one at a time, releasing FIFO between reads,
+            // scoring each item off-MainActor, and caching only while room remains (never evicting
+            // earlier entries from the same scan).
+            var dirty = false
+            var processedSincePublish = 0
+            for id in uncachedIDs {
+                guard isCurrentWorker() else { return }
+                guard let item = itemsByID[id] else { continue }
+                let textForItem: String?
+                if self.fullTextIndex.isCached(id) {
+                    self.fullTextIndex.touch(id)
+                    textForItem = self.fullTextIndex.searchableTextByID[id]
+                } else {
+                    let fetched: (text: String?, revision: Int)?
+                    do {
+                        fetched = try await repo.payloadTextForSearch(id)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        if self.contentOperationIsCurrent(startContentGen) { self.fail(error) }
+                        return
+                    }
+                    guard isCurrentWorker() else { return }
+                    guard let fetched else { continue }
+                    textForItem = fetched.text
+                    let stored = self.fullTextIndex.storeIfRoom(fetched.text, for: id)
+                    if !stored && FullTextSearchIndex.estimatedMemoryBytes(for: fetched.text) > self.fullTextIndex.maxSingleEntryBytes {
+                        self.oversizedTruncatedIDs.insert(id)
+                    }
+                }
+
+                if let hydratedText = textForItem, !hydratedText.isEmpty {
+                    let itemStacks = stackNames[id] ?? []
+                    let match: SearchEngine.RankedMatch? = await Task.detached(priority: .userInitiated) {
+                        SearchEngine.rankItem(
+                            item,
+                            prepared: prepared,
+                            itemStacks: itemStacks,
+                            savedIDs: savedIDs,
+                            hydratedText: hydratedText
+                        )
+                    }.value
+                    guard isCurrentWorker() else { return }
+                    if let match {
+                        let existing = rankedByID[id]
+                        if existing == nil || match.minTier > existing!.minTier || (match.minTier == existing!.minTier && match.totalTier > existing!.totalTier) {
+                            rankedByID[id] = match
+                            dirty = true
+                        }
+                    }
+                }
+
+                processedSincePublish += 1
+                if dirty && processedSincePublish >= 16 {
+                    processedSincePublish = 0
+                    dirty = false
+                    publish(complete: false)
+                }
+            }
+
+            guard isCurrentWorker() else { return }
+            publish(complete: true)
+        }
+
+        switch surface {
+        case .palette: searchTask = task
+        case .library: librarySearchTask = task
+        }
+    }
+
     private func refreshSearch() {
         searchTask?.cancel()
-        guard libraryScope != .snippets else { searchResults = []; autoSelectPending = false; return }
+        searchTask = nil
+        paletteSearchWorkerID = UUID()
+        paletteSearchGeneration += 1
+        guard libraryScope != .snippets else { searchResults = []; paletteSearchComplete = true; autoSelectPending = false; return }
         let query = searchQuery
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; autoSelectPending = false; return }
-        let immediate = state.search(trimmed)
-        let needsPayloadFallback = !trimmed.isEmpty
-            && !(ClipboardAnnotationPolicy.exactTagQuery(from: trimmed) != nil && ColorLiteral(hexLiteral: trimmed) == nil)
-            && state.items.contains(where: \.mayNeedFullPayloadSearch)
-        guard !trimmed.isEmpty, let repository else {
-            searchResults = immediate
+        guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; paletteSearchComplete = true; autoSelectPending = false; return }
+        if trimmed.isEmpty {
+            searchResults = indexCache.recentSorted
+            paletteSearchComplete = true
             autoSelectFirstIfPending()
             return
         }
-        searchResults = immediate
-        if !needsPayloadFallback {
+        let parsed = SearchQuery.parse(trimmed)
+        let needsFullText = parsed.needsFullPayloadText && !indexCache.truncatedItemIDs.isEmpty
+        if !needsFullText {
+            let immediate = SearchEngine.search(
+                parsed: parsed,
+                items: indexCache.allSorted,
+                stackNamesByItemID: indexCache.stackNamesByItemID,
+                savedIDs: indexCache.savedIDs
+            )
+            searchResults = immediate
+            paletteSearchComplete = true
+            let workerID = UUID()
+            paletteSearchWorkerID = workerID
             // Defer auto-selection by one task turn so explicit user selection right after query
             // change still takes precedence while skipping repository FIFO contention.
-            searchTask = Task {
+            searchTask = Task { [weak self] in
+                defer { if self?.paletteSearchWorkerID == workerID { self?.searchTask = nil } }
                 await Task.yield()
-                guard !Task.isCancelled, searchQuery == query, libraryScope != .snippets else { return }
-                autoSelectFirstIfPending()
+                guard let self, !Task.isCancelled, self.paletteSearchWorkerID == workerID,
+                      self.searchQuery == query, self.libraryScope != .snippets else { return }
+                self.autoSelectFirstIfPending()
             }
             return
         }
-        searchTask = Task {
-            do {
-                let result = try await repository.search(trimmed)
-                guard !Task.isCancelled, searchQuery == query, libraryScope != .snippets else { return }
-                searchResults = result
-                autoSelectFirstIfPending()
-            }
-            catch { guard !Task.isCancelled else { return }; fail(error) }
-        }
+        // Fast metadata-only provisional preview while off-MainActor full-text scoring + hydration runs.
+        searchResults = SearchEngine.search(
+            parsed: parsed,
+            items: indexCache.allSorted,
+            stackNamesByItemID: indexCache.stackNamesByItemID,
+            savedIDs: indexCache.savedIDs
+        )
+        launchSurfaceSearch(surface: .palette, trimmedQuery: trimmed, parsed: parsed)
     }
+
     private func refreshLibrarySearch() {
         librarySearchTask?.cancel()
-        guard !libraryViewingSnippets else { librarySearchMatchIDs = []; return }
-        let query = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, !lifecycleSuspended, !shuttingDown, !editsLocked else {
+        librarySearchTask = nil
+        librarySearchWorkerID = UUID()
+        librarySearchGeneration += 1
+        guard !libraryViewingSnippets else { librarySearchResults = []; librarySearchMatchIDs = []; librarySearchComplete = true; return }
+        let trimmed = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !lifecycleSuspended, !shuttingDown, !editsLocked else {
+            librarySearchResults = []
             librarySearchMatchIDs = []
+            librarySearchComplete = true
             return
         }
-        let immediate = Set(state.search(query).map(\.id))
-        librarySearchMatchIDs = immediate
-        let needsPayloadFallback = !(ClipboardAnnotationPolicy.exactTagQuery(from: query) != nil && ColorLiteral(hexLiteral: query) == nil)
-            && state.items.contains(where: \.mayNeedFullPayloadSearch)
-        guard needsPayloadFallback, let repository else {
+        let parsed = SearchQuery.parse(trimmed)
+        let needsFullText = parsed.needsFullPayloadText && !indexCache.truncatedItemIDs.isEmpty
+        if !needsFullText {
+            let immediate = SearchEngine.search(
+                parsed: parsed,
+                items: indexCache.allSorted,
+                stackNamesByItemID: indexCache.stackNamesByItemID,
+                savedIDs: indexCache.savedIDs
+            )
+            librarySearchResults = immediate
+            librarySearchMatchIDs = Set(immediate.map(\.id))
+            librarySearchComplete = true
             return
         }
-        librarySearchTask = Task {
-            do {
-                let result = try await repository.search(query)
-                guard !Task.isCancelled, !libraryViewingSnippets, librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
-                librarySearchMatchIDs = Set(result.map(\.id))
-            } catch {
-                guard !Task.isCancelled else { return }
-                fail(error)
-            }
-        }
+        let provisional = SearchEngine.search(
+            parsed: parsed,
+            items: indexCache.allSorted,
+            stackNamesByItemID: indexCache.stackNamesByItemID,
+            savedIDs: indexCache.savedIDs
+        )
+        librarySearchResults = provisional
+        librarySearchMatchIDs = Set(provisional.map(\.id))
+        launchSurfaceSearch(surface: .library, trimmedQuery: trimmed, parsed: parsed)
     }
     private var previewDemandActive: Bool {
         palettePreviewVisible || libraryInspectedItemID != nil || (previewPayload != nil && previewTargetID != nil)
@@ -1199,13 +1479,15 @@ private enum ShortcutSettingsError: Error, Equatable {
             pendingSettingsTouchesCapture = true
         }
         pendingSettings = settings
-        state.settings = settings
+        updateSettingsOnly(settings)
         syncCapturePolicy()
         let affectsCaptureBehavior =
             settings.captureEnabled != baseline.captureEnabled ||
             settings.capturePaused != baseline.capturePaused ||
             settings.pauseUntil != baseline.pauseUntil ||
             settings.retention != baseline.retention ||
+            settings.recentLimit != baseline.recentLimit ||
+            settings.effectiveDeduplicationMode != baseline.effectiveDeduplicationMode ||
             settings.excludedBundleIdentifiers != baseline.excludedBundleIdentifiers ||
             settings.captureByteLimit != baseline.captureByteLimit ||
             settings.effectiveSkippedCaptureKinds != baseline.effectiveSkippedCaptureKinds
@@ -1272,7 +1554,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     pendingSettingsTouchesCapture = false
                     pendingSettingsPausedMonitor = false
                     if snapshot.revision < appliedRevision {
-                        state.settings = lastCommittedSettings
+                        updateSettingsOnly(lastCommittedSettings)
                         syncCapturePolicy()
                     }
                 }
@@ -1300,7 +1582,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 pendingSettings = nil
                 pendingSettingsTouchesCapture = false
                 pendingSettingsPausedMonitor = false
-                state.settings = lastCommittedSettings
+                updateSettingsOnly(lastCommittedSettings)
                 syncCapturePolicy()
                 if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
             } catch is ShortcutSettingsError {
@@ -1309,7 +1591,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 pendingSettings = nil
                 pendingSettingsTouchesCapture = false
                 pendingSettingsPausedMonitor = false
-                state.settings = lastCommittedSettings
+                updateSettingsOnly(lastCommittedSettings)
                 syncCapturePolicy()
                 if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
                 if let generation, generation == captureControlGeneration { resumeIfPermitted() }
@@ -1368,6 +1650,23 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
         if requested.showFloatingQueueCard != baseline.showFloatingQueueCard { result.showFloatingQueueCard = requested.showFloatingQueueCard }
         if requested.openPaletteAtPointer != baseline.openPaletteAtPointer { result.openPaletteAtPointer = requested.openPaletteAtPointer }
+        if requested.deduplicationMode != baseline.deduplicationMode { result.deduplicationMode = requested.deduplicationMode }
+        if requested.directPasteMode != baseline.directPasteMode { result.directPasteMode = requested.directPasteMode }
+        if requested.effectiveDirectPasteAllowlist != baseline.effectiveDirectPasteAllowlist {
+            let added = requested.effectiveDirectPasteAllowlist.subtracting(baseline.effectiveDirectPasteAllowlist)
+            let removed = baseline.effectiveDirectPasteAllowlist.subtracting(requested.effectiveDirectPasteAllowlist)
+            let merged = result.effectiveDirectPasteAllowlist.union(added).subtracting(removed)
+            result.directPasteAllowlist = merged.isEmpty ? nil : merged
+        }
+        if requested.effectiveDirectPasteDenylist != baseline.effectiveDirectPasteDenylist {
+            let added = requested.effectiveDirectPasteDenylist.subtracting(baseline.effectiveDirectPasteDenylist)
+            let removed = baseline.effectiveDirectPasteDenylist.subtracting(requested.effectiveDirectPasteDenylist)
+            let merged = result.effectiveDirectPasteDenylist.union(added).subtracting(removed)
+            result.directPasteDenylist = merged.isEmpty ? nil : merged
+        }
+        if requested.plainTextByDefault != baseline.plainTextByDefault { result.plainTextByDefault = requested.plainTextByDefault }
+        if requested.interfaceTextSize != baseline.interfaceTextSize { result.interfaceTextSize = requested.interfaceTextSize }
+        if requested.palettePresentation != baseline.palettePresentation { result.palettePresentation = requested.palettePresentation }
         return result
     }
     func finishOnboarding(capture: Bool? = nil, directPaste: Bool, launchAtLogin: Bool, updates: Bool) {
@@ -1593,10 +1892,18 @@ private enum ShortcutSettingsError: Error, Equatable {
             copySnippet(displayed)
             return
         }
-        if selectedItems.isEmpty, autoSelectPending, let first = visibleItems.first {
-            autoSelectPending = false
-            selectedIDs = [first.id]
-            selectionOrder = [first.id]
+        if selectedItems.isEmpty, autoSelectPending {
+            // Never implicitly invoke a provisional fuzzy result before full-text ranking completes.
+            guard paletteSearchComplete else {
+                revokePendingClipboardAndQueueOwnership()
+                status = String(localized: "Finishing search…", bundle: L10n.bundle)
+                return
+            }
+            if let first = visibleItems.first {
+                autoSelectPending = false
+                selectedIDs = [first.id]
+                selectionOrder = [first.id]
+            }
         }
         if effectiveDefaultAction == .paste { pasteSelected() } else { copySelected() }
     }
@@ -1644,6 +1951,11 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
             id = candidate
         } else {
+            // Refuse unrendered fallback while ranking is still provisional.
+            guard paletteSearchComplete else {
+                revokePendingClipboardAndQueueOwnership()
+                return
+            }
             let items = visibleItems
             guard items.indices.contains(index) else {
                 revokePendingClipboardAndQueueOwnership()
@@ -1874,12 +2186,15 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
         }
     }
-    /// Explicitly saves normalized `note` and `tags` to an item by UUID inside the FIFO transaction,
-    /// checking the opening baseline so concurrent edits never overwrite each other silently.
+    /// Explicitly saves normalized optional `title`, `note`, and `tags` to an item by UUID inside
+    /// the FIFO transaction, checking the opening baseline so concurrent edits never overwrite silently.
     func updateItemAnnotations(
         itemID: UUID,
+        title: String? = nil,
+        updateTitle: Bool = false,
         note: String?,
         rawTagInput: String,
+        expectedTitle: String? = nil,
         expectedNote: String?,
         expectedTags: [String]?,
         onResult: (@MainActor (Result<Void, Error>) -> Void)? = nil
@@ -1890,17 +2205,19 @@ private enum ShortcutSettingsError: Error, Equatable {
             onResult?(.failure(RepositoryWriteRefused()))
             return
         }
+        let parsedTitle: String?
         let parsedNote: String?
         let parsedTags: [String]?
         do {
+            parsedTitle = updateTitle ? try ClipboardAnnotationPolicy.normalizeTitle(title) : nil
             parsedNote = try ClipboardAnnotationPolicy.normalizeNote(note)
             parsedTags = try ClipboardAnnotationPolicy.parseTagInput(rawTagInput)
         } catch {
-            status = String(localized: "Notes must be 2,000 bytes or less, and items can have up to 16 tags (48 bytes each, no # or commas).", bundle: L10n.bundle)
+            status = String(localized: "Titles must be 120 bytes or less (single line), notes 2,000 bytes or less, and items up to 16 tags (48 bytes each, no # or commas).", bundle: L10n.bundle)
             onResult?(.failure(error))
             return
         }
-        let isClearingAnnotations = (parsedNote == nil && parsedTags == nil)
+        let isClearingAnnotations = (!updateTitle || parsedTitle == nil) && parsedNote == nil && parsedTags == nil
         let mutationGen = mutationAuthorizationGeneration
         let removalGen = nonShutdownLifecycleGeneration
         trackMutationTask(confirmedRemoval: isClearingAnnotations) { [weak self] in
@@ -1922,8 +2239,11 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }) { state in
                     try state.updateAnnotations(
                         itemID,
+                        title: parsedTitle,
+                        updateTitle: updateTitle,
                         note: parsedNote,
                         tags: parsedTags,
+                        expectedTitle: expectedTitle,
                         expectedNote: expectedNote,
                         expectedTags: expectedTags,
                         enforceBaseline: true
@@ -1931,14 +2251,14 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 self.apply(snapshot)
                 if !snapshot.warning {
-                    self.status = String(localized: "Note and tags saved.", bundle: L10n.bundle)
+                    self.status = String(localized: "Details saved.", bundle: L10n.bundle)
                 }
                 onResult?(.success(()))
             } catch LibraryError.missingItem {
                 self.status = String(localized: "This item expired or was deleted before your changes were saved.", bundle: L10n.bundle)
                 onResult?(.failure(LibraryError.missingItem))
             } catch LibraryError.annotationConflict {
-                self.status = String(localized: "This item's note or tags changed elsewhere. Reopen the editor to review before saving.", bundle: L10n.bundle)
+                self.status = String(localized: "This item's title, note or tags changed elsewhere. Reopen the editor to review before saving.", bundle: L10n.bundle)
                 onResult?(.failure(LibraryError.annotationConflict))
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
@@ -2517,29 +2837,41 @@ private enum ShortcutSettingsError: Error, Equatable {
         }.contains(itemID)
     }
     func itemsRemovedByDeletingStack(_ id: UUID) -> Int { simulatedRemovals { $0.deleteStack(id, now: Date()) }.count }
-    /// Mirrors the settings transaction: switching to RAM-only clears unsaved recent items first.
-    func itemsRemovedByRetention(_ retention: Retention) -> Int {
+    /// Mirrors the settings transaction for retention and recent-limit changes so confirmation dialogs
+    /// show the exact number of unsaved recent items that would be removed now.
+    func itemsRemovedByPolicyChange(retention: Retention? = nil, recentLimit: Int? = nil) -> Int {
         simulatedRemovals { state in
             let previous = state.settings.retention
-            state.settings.retention = retention
-            var removed = previous != .ramOnly && retention == .ramOnly ? state.clearRecent() : []
+            let targetRetention = retention ?? previous
+            state.settings.retention = targetRetention
+            if let recentLimit {
+                state.settings.recentLimit = min(max(1, recentLimit), Settings.maxRecentLimit)
+            }
+            var removed = previous != .ramOnly && targetRetention == .ramOnly ? state.clearRecent() : []
             removed.formUnion(state.enforceRetention(now: Date()))
             return removed
         }.count
     }
+    /// Mirrors the settings transaction: switching to RAM-only clears unsaved recent items first.
+    func itemsRemovedByRetention(_ retention: Retention) -> Int {
+        itemsRemovedByPolicyChange(retention: retention)
+    }
+    func itemsRemovedByRecentLimit(_ limit: Int) -> Int {
+        itemsRemovedByPolicyChange(recentLimit: limit)
+    }
     func clearRecent() { invalidateContentOperations(); perform(confirmedRemoval: true, { _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
     func makeClearRecentWindow(since cutoff: Date, title: String) -> ClearRecentWindow {
-        let pairs = state.items.filter { $0.isRecent && $0.copiedAt >= cutoff }.map { ($0.id, $0.copiedAt) }
-        return ClearRecentWindow(title: title, approvedItems: Dictionary(uniqueKeysWithValues: pairs))
+        let occurrences = Set(state.items.filter { $0.isRecent && $0.copiedAt >= cutoff }.map(\.occurrenceToken))
+        return ClearRecentWindow(title: title, approvedOccurrences: occurrences)
     }
     func itemsRemovedByClearRecent(_ window: ClearRecentWindow) -> Int {
-        simulatedRemovals { $0.clearRecent(matching: window.approvedItems) }.count
+        simulatedRemovals { $0.clearRecent(matching: window.approvedOccurrences) }.count
     }
     func clearRecent(_ window: ClearRecentWindow) {
-        guard !window.approvedItems.isEmpty else { return }
+        guard !window.approvedOccurrences.isEmpty else { return }
         invalidateContentOperations()
-        let items = window.approvedItems
-        perform(confirmedRemoval: true, { _ = $0.clearRecent(matching: items) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
+        let occurrences = window.approvedOccurrences
+        perform(confirmedRemoval: true, { _ = $0.clearRecent(matching: occurrences) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
     }
     func resetStorageAfterConfirmation() { deleteAllData() }
     func deleteAllData() {
@@ -2853,7 +3185,8 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// A stack action works on that stack's members in order, so another window's selection
     /// can never change what a Library export or combination contains.
     private func stackItems(_ stack: SavedStack) -> [ClipboardItem] {
-        stack.memberships.compactMap { membership in state.items.first { $0.id == membership.itemID } }
+        indexCache.stackItemsByStackID[stack.id]
+            ?? stack.memberships.compactMap { membership in indexCache.itemsByID[membership.itemID] }
     }
     /// Synthetic diagnostics render Settings as for a loaded library.
     func markLibraryReadyForDiagnostics() { precondition(fixtureMode, "Diagnostics only"); libraryReady = true }
@@ -2894,7 +3227,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
             for item in items {
                 guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
-                bytes += item.payloadByteCount + (includeAnnotations ? ((item.note?.utf8.count ?? 0) + item.effectiveTags.reduce(0, { $0 + $1.utf8.count + 4 })) : 0)
+                bytes += item.payloadByteCount + (includeAnnotations ? ((item.title?.utf8.count ?? 0) + (item.note?.utf8.count ?? 0) + item.effectiveTags.reduce(0, { $0 + $1.utf8.count + 4 })) : 0)
                 guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Export selection exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
                 guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
                     if contentOperationIsCurrent(operation), generation == exportGeneration { status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle) }

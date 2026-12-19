@@ -81,7 +81,7 @@ struct ItemAnnotationChipsView: View {
     }
 }
 
-/// Explicit-Save editor for an item's encrypted note and tags.
+/// Explicit-Save editor for an item's encrypted custom title, note, and tags.
 /// Snapshots the opening baseline on appear, rejects stale concurrent overwrites,
 /// preserves retention semantics without silently pinning, and dismisses on lock/reset/shutdown.
 struct AnnotationEditorSheet: View {
@@ -89,17 +89,25 @@ struct AnnotationEditorSheet: View {
     let itemID: UUID
     @Environment(\.dismiss) private var dismiss
 
+    @State private var titleText = ""
     @State private var noteText = ""
     @State private var tagInput = ""
+    @State private var openingTitle: String? = nil
     @State private var openingNote: String? = nil
     @State private var openingTags: [String]? = nil
     @State private var initialized = false
     @State private var saving = false
     @State private var errorMessage: String? = nil
-    @FocusState private var noteFocused: Bool
+    @FocusState private var titleFocused: Bool
 
     private var liveItem: ClipboardItem? {
-        model.state.items.first { $0.id == itemID }
+        model.indexCache.itemsByID[itemID] ?? model.state.items.first { $0.id == itemID }
+    }
+    private var titleByteCount: Int {
+        titleText.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+    }
+    private var titleIsValid: Bool {
+        (try? ClipboardAnnotationPolicy.normalizeTitle(titleText)) != nil || titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var noteByteCount: Int {
         noteText.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
@@ -114,6 +122,7 @@ struct AnnotationEditorSheet: View {
     }
     private var canSave: Bool {
         guard liveItem != nil, !saving, !model.editsLocked else { return false }
+        guard titleIsValid, titleByteCount <= ClipboardAnnotationPolicy.maxItemTitleUTF8Bytes else { return false }
         guard noteByteCount <= ClipboardAnnotationPolicy.maxNoteUTF8Bytes else { return false }
         if case .failure = parsedTagPreview { return false }
         return true
@@ -122,8 +131,8 @@ struct AnnotationEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             WinnelSectionHeader(
-                title: String(localized: "Edit Note & Tags", bundle: L10n.bundle),
-                subtitle: String(localized: "Notes and tags stay encrypted locally and are searchable with text or #tag.", bundle: L10n.bundle),
+                title: String(localized: "Edit Title, Note & Tags", bundle: L10n.bundle),
+                subtitle: String(localized: "Titles, notes and tags stay encrypted locally and are searchable with text or #tag.", bundle: L10n.bundle),
                 symbol: "tag"
             )
 
@@ -133,7 +142,7 @@ struct AnnotationEditorSheet: View {
                         Image(systemName: "clock")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        Text(String(localized: "This recent item expires under your retention rules. Adding a note or tag does not pin it automatically.", bundle: L10n.bundle))
+                        Text(String(localized: "This recent item expires under your retention rules. Adding a title, note or tag does not pin it automatically.", bundle: L10n.bundle))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -150,6 +159,27 @@ struct AnnotationEditorSheet: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
+                        Text(String(localized: "Title (optional)", bundle: L10n.bundle)).font(.headline)
+                        Spacer()
+                        Text(String(localized: "\(titleByteCount) / \(ClipboardAnnotationPolicy.maxItemTitleUTF8Bytes) bytes", bundle: L10n.bundle))
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(titleByteCount > ClipboardAnnotationPolicy.maxItemTitleUTF8Bytes || !titleIsValid ? .red : .secondary)
+                    }
+                    TextField(
+                        text: $titleText,
+                        prompt: Text(String(localized: "Short custom label for quick search", bundle: L10n.bundle))
+                    ) {
+                        Text(String(localized: "Item title", bundle: L10n.bundle))
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .focused($titleFocused)
+                    .disabled(saving)
+                    .accessibilityLabel(String(localized: "Item title", bundle: L10n.bundle))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
                         Text(String(localized: "Note", bundle: L10n.bundle)).font(.headline)
                         Spacer()
                         Text(String(localized: "\(noteByteCount) / \(ClipboardAnnotationPolicy.maxNoteUTF8Bytes) bytes", bundle: L10n.bundle))
@@ -159,9 +189,8 @@ struct AnnotationEditorSheet: View {
                     }
                     TextEditor(text: $noteText)
                         .font(.body)
-                        .focused($noteFocused)
                         .disabled(saving)
-                        .frame(minHeight: 96, maxHeight: 140)
+                        .frame(minHeight: 86, maxHeight: 130)
                         .padding(6)
                         .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(WinnelStyle.paperEdge, lineWidth: 0.75))
@@ -221,7 +250,8 @@ struct AnnotationEditorSheet: View {
 
             HStack {
                 if liveItem?.hasAnnotations == true {
-                    Button(String(localized: "Clear Note & Tags", bundle: L10n.bundle)) {
+                    Button(String(localized: "Clear Details", bundle: L10n.bundle)) {
+                        titleText = ""
                         noteText = ""
                         tagInput = ""
                     }
@@ -246,12 +276,14 @@ struct AnnotationEditorSheet: View {
             guard !initialized else { return }
             initialized = true
             if let item = liveItem {
+                openingTitle = item.title
                 openingNote = item.note
                 openingTags = item.tags
+                titleText = item.title ?? ""
                 noteText = item.note ?? ""
                 tagInput = item.effectiveTags.joined(separator: ", ")
             }
-            noteFocused = true
+            titleFocused = true
         }
         .onChange(of: model.editorInvalidationGeneration) { _, _ in
             dismiss()
@@ -264,8 +296,11 @@ struct AnnotationEditorSheet: View {
         errorMessage = nil
         model.updateItemAnnotations(
             itemID: itemID,
+            title: titleText,
+            updateTitle: true,
             note: noteText,
             rawTagInput: tagInput,
+            expectedTitle: openingTitle,
             expectedNote: openingNote,
             expectedTags: openingTags
         ) { result in

@@ -12,6 +12,7 @@ struct RecoveryView: View {
     private var title: String {
         switch kind {
         case .unreadable: String(localized: "Winnel can’t open your library", bundle: L10n.bundle)
+        case .unsupportedVersion: String(localized: "Library requires a newer Winnel", bundle: L10n.bundle)
         case .storageFull: String(localized: "Your library is full", bundle: L10n.bundle)
         case .cleanupFailed: String(localized: "Cleanup didn’t finish", bundle: L10n.bundle)
         case .actionFailed: String(localized: "That didn’t finish", bundle: L10n.bundle)
@@ -21,6 +22,7 @@ struct RecoveryView: View {
     private var summary: String {
         switch kind {
         case .unreadable: String(localized: "Your saved items haven’t been changed. Capture, settings and edits are paused until the library opens, so nothing can overwrite it.", bundle: L10n.bundle)
+        case .unsupportedVersion: String(localized: "This library was saved by a newer version of Winnel. Your saved items are intact—update Winnel to open them safely.", bundle: L10n.bundle)
         case .storageFull: String(localized: "Pins, stacks and saved snippets are safe. Capture is paused until there is room. Clear recent history or remove saved items you no longer need, then try again.", bundle: L10n.bundle)
         case .cleanupFailed, .actionFailed: model.recoveryMessage ?? String(localized: "Existing content is preserved. Try again.", bundle: L10n.bundle)
         case .partialReset: model.recoveryMessage ?? String(localized: "Some encrypted files may already have been deleted before reset stopped. Run Erase Library again to finish removing remaining files.", bundle: L10n.bundle)
@@ -29,6 +31,7 @@ struct RecoveryView: View {
     private var symbol: String {
         switch kind {
         case .unreadable: "lock.trianglebadge.exclamationmark"
+        case .unsupportedVersion: "arrow.down.circle"
         case .storageFull: "externaldrive.badge.exclamationmark"
         case .cleanupFailed, .actionFailed: "exclamationmark.arrow.triangle.2.circlepath"
         case .partialReset: "exclamationmark.triangle"
@@ -65,6 +68,12 @@ struct RecoveryView: View {
                     Button(String(localized: "Finish Erasing Library…", bundle: L10n.bundle), role: .destructive) { confirmReset = true }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(isPrimarySurface ? .defaultAction : nil)
+                    Button(String(localized: "Export Encrypted Copy…", bundle: L10n.bundle)) { model.exportRecovery() }
+                } else if kind == .unsupportedVersion {
+                    Button(String(localized: "Check for Updates…", bundle: L10n.bundle)) { model.checkForUpdates() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(isPrimarySurface ? .defaultAction : nil)
+                        .disabled(model.fixtureMode)
                     Button(String(localized: "Export Encrypted Copy…", bundle: L10n.bundle)) { model.exportRecovery() }
                 } else {
                     Button(String(localized: "Try Again", bundle: L10n.bundle)) { model.retryStorage() }

@@ -112,7 +112,7 @@ Selecting Copy or Paste deliberately replaces the system clipboard. v0.1 does no
 
 ### Retention and deletion contract
 
-- Retention choices are 1 hour, 24 hours, 7 days, or clear-on-quit (RAM-only recent history). Count/storage caps still apply. Saved stacks, pins and saved snippets are deliberate persistent exceptions. Adding a note or tag to an unsaved recent item does not implicitly pin it; the UI notes expiry and offers one-click pinning.
+- Retention choices are 1 hour, 24 hours, 7 days, 30 days, 90 days, or clear-on-quit (RAM-only recent history), with configurable recent-count caps up to 5,000 items (default 24 hours / 200 items). Count/storage caps still apply. Saved stacks, pins and saved snippets are deliberate persistent exceptions. Adding a title, note or tag to an unsaved recent item does not implicitly pin it; the UI notes expiry and offers one-click pinning.
 - Clear Recent clears the recent view and releases content not retained by pins or stacks. It leaves saved content and saved snippets intact and says so.
 - Removing a final saved reference returns an item to recent storage only if its actual copy timestamp remains within the configured retention window; otherwise it is purged along with its notes and tags.
 - Delete Everywhere removes the selected item and all references from app-managed data after stating the affected stacks. Delete All Data clears content, notes, tags, saved snippets, indexes, previews and pending queues; settings may remain. Key handling must account for the active store and later recapture.
