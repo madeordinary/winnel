@@ -1,6 +1,6 @@
 # Compatibility and Phase 0 record
 
-Maintainer-recorded verification for application source `590589742b217d0f0a0d39cae558aaccae201a7a`: **123 offline tests passed**, local ad-hoc package checks passed, and bounded synthetic native observations and a 30-minute local resource fixture completed. These reports are not independent full acceptance. See [verification scope and provenance](verification.md). Full native/OS and release acceptance remains incomplete.
+Historical v0.1 maintainer-recorded baseline (`590589742b217d0f0a0d39cae558aaccae201a7a`): **123 offline tests passed**, local ad-hoc package checks passed, and bounded synthetic native observations and a 30-minute local resource fixture completed. Wave 1 (`v0.2.0`) and Phase 1 hardening (`v0.2.1`) expand the offline synthetic test suite and adaptive capture/vault behavior while keeping the declared production direct-paste compatibility set empty until Phase 2 (`v0.3.0`) verification completes. These reports are not independent full acceptance. See [verification scope and provenance](verification.md). Full native/OS and release acceptance remains incomplete.
 
 The v0.1 retrieval conveniences add synthetic regression and package evidence, recorded in [verification](verification.md#v01-retrieval-conveniences). They do not add observed destination compatibility. Use the [retrieval recipe](retrieval-verification.md) for the new keyboard, display and recorder checks.
 

@@ -49,5 +49,7 @@ final class ColorLiteralTests: XCTestCase {
         XCTAssertEqual(faintWhite.hexString, "#FFFFFF20")
         XCTAssertFalse(faintWhite.prefersDarkForeground(overRed: 0.118, green: 0.118, blue: 0.133))
         XCTAssertTrue(faintWhite.prefersDarkForeground(overRed: 1.0, green: 1.0, blue: 1.0))
+        XCTAssertEqual(faintWhite.rgbString, "rgba(255, 255, 255, 0.13)")
+        XCTAssertEqual(faintWhite.hslString, "hsla(0, 0%, 100%, 0.13)")
     }
 }

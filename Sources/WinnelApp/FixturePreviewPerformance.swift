@@ -75,6 +75,7 @@ import WinnelStorage
                 try Task.checkCancellation()
                 report.phase = "loading-" + kind; try write(report, output)
                 appModel.selectedIDs = [id]; appModel.selectionOrder = [id]
+                appModel.palettePreviewVisible = true
                 let start = ProcessInfo.processInfo.systemUptime
                 let baseline = try resources(start: start)
                 let sampler = Task.detached(priority: .utility) { () throws -> [Sample] in

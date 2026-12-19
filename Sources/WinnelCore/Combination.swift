@@ -28,10 +28,10 @@ public enum Combination {
         case .markdownLinks:
             return try zip(entries, texts).map { entry, text in
                 try Task.checkCancellation()
-                let raw = entry.associatedURL ?? (entry.item.kind == .url ? text : nil)
-                guard let raw, let url = URL(string: raw), let scheme = url.scheme?.lowercased(), ["https", "http", "mailto"].contains(scheme) else { throw CombinationError.missingLink }
+                let raw = entry.associatedURL ?? (entry.item.kind == .url ? (entry.payload.explicitURLString ?? text) : nil)
+                guard let raw, let validatedURL = LocalLinkInfo.validatedOpenURL(raw) else { throw CombinationError.missingLink }
                 let label = text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]").replacingOccurrences(of: "\n", with: " ")
-                let destination = raw.replacingOccurrences(of: " ", with: "%20").replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29").replacingOccurrences(of: "\n", with: "%0A").replacingOccurrences(of: "\r", with: "%0D")
+                let destination = validatedURL.absoluteString.replacingOccurrences(of: " ", with: "%20").replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29").replacingOccurrences(of: "\n", with: "%0A").replacingOccurrences(of: "\r", with: "%0D")
                 return "- [\(label)](\(destination))"
             }.joined(separator: "\n")
         }

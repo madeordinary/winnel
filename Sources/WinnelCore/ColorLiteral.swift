@@ -37,10 +37,12 @@ public struct ColorLiteral: Equatable, Sendable {
         return String(format: "#%02X%02X%02X", r, g, b)
     }
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     public var rgbString: String {
         let r = Int((red * 255).rounded()), g = Int((green * 255).rounded()), b = Int((blue * 255).rounded())
         if hasExplicitAlpha {
-            return String(format: "rgba(%d, %d, %d, %.2f)", r, g, b, alpha)
+            return String(format: "rgba(%d, %d, %d, %.2f)", locale: Self.posixLocale, r, g, b, alpha)
         }
         return "rgb(\(r), \(g), \(b))"
     }
@@ -67,7 +69,7 @@ public struct ColorLiteral: Equatable, Sendable {
         let sInt = Int((s * 100).rounded())
         let lInt = Int((l * 100).rounded())
         if hasExplicitAlpha {
-            return String(format: "hsla(%d, %d%%, %d%%, %.2f)", hInt, sInt, lInt, alpha)
+            return String(format: "hsla(%d, %d%%, %d%%, %.2f)", locale: Self.posixLocale, hInt, sInt, lInt, alpha)
         }
         return "hsl(\(hInt), \(sInt)%, \(lInt)%)"
     }

@@ -25,9 +25,22 @@ export WINNEL_RELEASE_LOCK="$lock"
 rm -rf "$out"; mkdir -p "$out"
 git rev-parse HEAD > "$out/source-revision.txt"
 
+if [ "${WINNEL_SKIP_PREFLIGHT:-0}" != 1 ]; then
+  bash scripts/test-offline.sh
+  bash scripts/update-localizations.sh --check
+fi
+
 CONFIGURATION=release bash scripts/build.sh
 app="$out/Winnel.app"
 /usr/bin/ditto build/Winnel.app "$app"
+# Verify Mach-O deployment minimum and SDK metadata before signing.
+vtool_out="$(xcrun vtool -show-build "$app/Contents/MacOS/Winnel")"
+echo "$vtool_out" | grep -qE 'minos 14\.0' || fail "Expected minos 14.0 in $app Mach-O metadata."
+installed_sdk="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)"
+stamped_sdk="$(echo "$vtool_out" | awk '/sdk / {print $2; exit}' | cut -d. -f1)"
+if [ -n "$installed_sdk" ] && [ -n "$stamped_sdk" ] && [ "$installed_sdk" -gt 14 ] && [ "$stamped_sdk" -le 14 ]; then
+  fail "Unexpected Mach-O SDK stamp ($stamped_sdk) on SDK $installed_sdk host."
+fi
 # grep exits 1 only when it read everything and found nothing; a match or a read error stops here.
 scan=0; LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$app" >&2 || scan=$?
 [ "$scan" = 1 ] || fail "Files in $app record a local path, or could not be read."

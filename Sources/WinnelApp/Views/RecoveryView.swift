@@ -4,6 +4,8 @@ import SwiftUI
 /// locks edits; a full library keeps its management tools so space can be freed.
 struct RecoveryView: View {
     @ObservedObject var model: AppModel
+    var isPrimarySurface = true
+    var embedded = false
     @State private var confirmReset = false
 
     private var kind: RecoveryKind { model.recoveryKind ?? .unreadable }
@@ -13,6 +15,7 @@ struct RecoveryView: View {
         case .storageFull: String(localized: "Your library is full", bundle: L10n.bundle)
         case .cleanupFailed: String(localized: "Cleanup didn’t finish", bundle: L10n.bundle)
         case .actionFailed: String(localized: "That didn’t finish", bundle: L10n.bundle)
+        case .partialReset: String(localized: "Library reset didn’t finish", bundle: L10n.bundle)
         }
     }
     private var summary: String {
@@ -20,6 +23,7 @@ struct RecoveryView: View {
         case .unreadable: String(localized: "Your saved items haven’t been changed. Capture, settings and edits are paused until the library opens, so nothing can overwrite it.", bundle: L10n.bundle)
         case .storageFull: String(localized: "Pins, stacks and saved snippets are safe. Capture is paused until there is room. Clear recent history or remove saved items you no longer need, then try again.", bundle: L10n.bundle)
         case .cleanupFailed, .actionFailed: model.recoveryMessage ?? String(localized: "Existing content is preserved. Try again.", bundle: L10n.bundle)
+        case .partialReset: model.recoveryMessage ?? String(localized: "Some encrypted files may already have been deleted before reset stopped. Run Erase Library again to finish removing remaining files.", bundle: L10n.bundle)
         }
     }
     private var symbol: String {
@@ -27,14 +31,15 @@ struct RecoveryView: View {
         case .unreadable: "lock.trianglebadge.exclamationmark"
         case .storageFull: "externaldrive.badge.exclamationmark"
         case .cleanupFailed, .actionFailed: "exclamationmark.arrow.triangle.2.circlepath"
+        case .partialReset: "exclamationmark.triangle"
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
-                Image(systemName: symbol).font(.system(size: 22, weight: .medium)).foregroundStyle(.orange)
-                    .frame(width: 44, height: 44).background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                Image(systemName: symbol).font(.system(size: 22, weight: .medium)).foregroundStyle(kind == .partialReset ? .red : .orange)
+                    .frame(width: 44, height: 44).background((kind == .partialReset ? Color.red : Color.orange).opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(title).font(.system(size: 15, weight: .bold)).accessibilityAddTraits(.isHeader)
@@ -56,13 +61,21 @@ struct RecoveryView: View {
                 }.font(.system(size: 12))
             }
             HStack(spacing: 8) {
-                Button(String(localized: "Try Again", bundle: L10n.bundle)) { model.retryStorage() }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                if kind == .storageFull {
-                    Button(String(localized: "Manage Storage…", bundle: L10n.bundle)) { if let show = model.onShowStorageSettings { show() } else { model.onShowSettings?() } }
-                    Button(String(localized: "Open Saved Stacks", bundle: L10n.bundle)) { model.onShowLibrary?() }
-                } else {
+                if kind == .partialReset {
+                    Button(String(localized: "Finish Erasing Library…", bundle: L10n.bundle), role: .destructive) { confirmReset = true }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(isPrimarySurface ? .defaultAction : nil)
                     Button(String(localized: "Export Encrypted Copy…", bundle: L10n.bundle)) { model.exportRecovery() }
+                } else {
+                    Button(String(localized: "Try Again", bundle: L10n.bundle)) { model.retryStorage() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(isPrimarySurface ? .defaultAction : nil)
+                    if kind == .storageFull {
+                        Button(String(localized: "Manage Storage…", bundle: L10n.bundle)) { if let show = model.onShowStorageSettings { show() } else { model.onShowSettings?() } }
+                        Button(String(localized: "Open Saved Stacks", bundle: L10n.bundle)) { model.onShowLibrary?() }
+                    } else {
+                        Button(String(localized: "Export Encrypted Copy…", bundle: L10n.bundle)) { model.exportRecovery() }
+                    }
                 }
             }
             if kind == .unreadable || kind == .cleanupFailed {
@@ -73,7 +86,7 @@ struct RecoveryView: View {
                 Label(model.status, systemImage: "info.circle").font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
-        .padding(18)
+        .padding(embedded ? 4 : 18)
         .frame(maxWidth: 560, alignment: .leading)
         .tint(WinnelStyle.accent)
         .alert(String(localized: "Erase the encrypted library?", bundle: L10n.bundle), isPresented: $confirmReset) {

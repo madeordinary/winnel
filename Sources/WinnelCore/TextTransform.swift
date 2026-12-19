@@ -272,6 +272,7 @@ public enum TextTransform: String, CaseIterable, Sendable {
         "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "twclid",
         "mc_cid", "mc_eid", "igshid", "_hsenc", "_hsmi", "ref_src", "si"
     ]
+    private static let maxExactTrackingKeyUTF8Length = exactTrackingKeys.map(\.utf8.count).max() ?? 0
 
     private static func isTrackingParameterKey(_ rawKey: Substring) -> Bool {
         let utf8 = rawKey.utf8
@@ -285,7 +286,7 @@ public enum TextTransform: String, CaseIterable, Sendable {
                let b3 = iter.next(), b3 == 0x5F {         // _
                 return true
             }
-            guard utf8.count >= 2 && utf8.count <= 7 else { return false }
+            guard utf8.count >= 2 && utf8.count <= maxExactTrackingKeyUTF8Length else { return false }
             let lower = rawKey.lowercased()
             return exactTrackingKeys.contains(lower)
         }
@@ -812,7 +813,8 @@ private enum LinearInlineMarkdownStripper {
 /// verbatim (no Double rounding); sorts object keys deterministically; and enforces a checked
 /// UTF-8 output budget while emitting.
 enum StrictJSONFormatter {
-    private static let maxDepth = 512
+    // Bounded to stay safely inside macOS Swift Concurrency 512 KiB cooperative thread stacks.
+    private static let maxDepth = 128
 
     private indirect enum Value {
         case object([(key: String, rawKey: String, value: Value)])
@@ -878,7 +880,7 @@ enum StrictJSONFormatter {
             case 0x7B: return try parseObject(depth: depth + 1)
             case 0x5B: return try parseArray(depth: depth + 1)
             case 0x22:
-                let (_, raw) = try parseString()
+                let (_, raw) = try parseString(decodeValue: false)
                 return .string(raw: raw)
             case 0x74: // true
                 try consumeLiteral([0x74, 0x72, 0x75, 0x65])
@@ -973,11 +975,12 @@ enum StrictJSONFormatter {
             return .array(elements)
         }
 
-        private mutating func parseString() throws -> (decoded: String, raw: String) {
+        private mutating func parseString(decodeValue: Bool = true) throws -> (decoded: String, raw: String) {
             let start = index
             index += 1 // opening '"'
             var decoded = ""
             while index < bytes.count {
+                try tick()
                 let b = bytes[index]
                 if b == 0x22 {
                     index += 1
@@ -991,14 +994,14 @@ enum StrictJSONFormatter {
                     index += 1
                     guard index < bytes.count else { throw TextTransformError.invalidJSON }
                     switch bytes[index] {
-                    case 0x22: decoded.append("\""); index += 1
-                    case 0x5C: decoded.append("\\"); index += 1
-                    case 0x2F: decoded.append("/"); index += 1
-                    case 0x62: decoded.append("\u{08}"); index += 1
-                    case 0x66: decoded.append("\u{0C}"); index += 1
-                    case 0x6E: decoded.append("\n"); index += 1
-                    case 0x72: decoded.append("\r"); index += 1
-                    case 0x74: decoded.append("\t"); index += 1
+                    case 0x22: if decodeValue { decoded.append("\"") }; index += 1
+                    case 0x5C: if decodeValue { decoded.append("\\") }; index += 1
+                    case 0x2F: if decodeValue { decoded.append("/") }; index += 1
+                    case 0x62: if decodeValue { decoded.append("\u{08}") }; index += 1
+                    case 0x66: if decodeValue { decoded.append("\u{0C}") }; index += 1
+                    case 0x6E: if decodeValue { decoded.append("\n") }; index += 1
+                    case 0x72: if decodeValue { decoded.append("\r") }; index += 1
+                    case 0x74: if decodeValue { decoded.append("\t") }; index += 1
                     case 0x75: // \uXXXX
                         index += 1
                         let firstUnit = try parseHex4()
@@ -1011,11 +1014,11 @@ enum StrictJSONFormatter {
                             guard (0xDC00...0xDFFF).contains(secondUnit) else { throw TextTransformError.invalidJSON }
                             let scalarVal = 0x10000 + ((UInt32(firstUnit) - 0xD800) << 10) + (UInt32(secondUnit) - 0xDC00)
                             guard let scalar = UnicodeScalar(scalarVal) else { throw TextTransformError.invalidJSON }
-                            decoded.unicodeScalars.append(scalar)
+                            if decodeValue { decoded.unicodeScalars.append(scalar) }
                         } else if (0xDC00...0xDFFF).contains(firstUnit) {
                             throw TextTransformError.invalidJSON
                         } else if let scalar = UnicodeScalar(firstUnit) {
-                            decoded.unicodeScalars.append(scalar)
+                            if decodeValue { decoded.unicodeScalars.append(scalar) }
                         } else {
                             throw TextTransformError.invalidJSON
                         }
@@ -1023,7 +1026,7 @@ enum StrictJSONFormatter {
                         throw TextTransformError.invalidJSON
                     }
                 } else if b < 0x80 {
-                    decoded.unicodeScalars.append(UnicodeScalar(b))
+                    if decodeValue { decoded.unicodeScalars.append(UnicodeScalar(b)) }
                     index += 1
                 } else {
                     // Multi-byte UTF-8 sequence.
@@ -1038,7 +1041,7 @@ enum StrictJSONFormatter {
                     guard let piece = String(bytes: bytes[seqStart..<index], encoding: .utf8) else {
                         throw TextTransformError.invalidJSON
                     }
-                    decoded.append(piece)
+                    if decodeValue { decoded.append(piece) }
                 }
             }
             throw TextTransformError.invalidJSON

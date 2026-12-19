@@ -9,9 +9,9 @@ import WinnelStorage
 enum LibraryScope: Hashable { case recent, pinned, all, snippets, stack(UUID) }
 /// Precomputed validated link action for the preview panel so SwiftUI body avoids parsing full URLs.
 enum PreviewLinkAction: Equatable, Sendable { case browser, mail }
-/// Why capture stopped. Only an unreadable library locks settings and library edits; a full or
-/// partly cleaned-up library stays readable so the user can free space.
-enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, actionFailed }
+/// Why capture stopped. Only an unreadable library or partial reset locks settings and library edits;
+/// a full or partly cleaned-up library stays readable so the user can free space.
+enum RecoveryKind: Equatable { case unreadable, storageFull, cleanupFailed, actionFailed, partialReset }
 
 /// Frozen `(id, copiedAt)` candidate snapshot for timed Clear Recent (15m / 1h) so simulation and
 /// execution agree even if a new copy—or consecutive re-copy of the same UUID—arrives while open.
@@ -32,7 +32,9 @@ private enum ShortcutSettingsError: Error, Equatable {
             guard searchQuery != oldValue else { return }
             reconcileVisibleSelection(allowedIDs: [], reset: true)
             clearDisplayedPaletteSnippets()
-            searchResults = []
+            if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                clearDisplayedPaletteItems()
+            }
             autoSelectPending = true
             if libraryScope == .snippets {
                 selectedSnippetID = visibleSnippets.first?.id
@@ -153,7 +155,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         didSet {
             if selectedIDs != oldValue {
                 selectionRevision += 1
-                cancelPendingClipboardAction()
+                cancelPendingClipboardAction(fromSelectionChange: true)
                 if let inspected = libraryInspectedItemID, selectedIDs != [inspected] {
                     libraryInspectedItemID = nil
                 }
@@ -172,7 +174,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     @Published private(set) var libraryReady = false
     /// Settings and library edits (and their side effects such as login items) are refused
     /// until the library is validated, and while it cannot be read.
-    var editsLocked: Bool { recoveryKind == .unreadable || !libraryReady }
+    var editsLocked: Bool { recoveryKind == .unreadable || recoveryKind == .partialReset || !libraryReady }
     /// Shortcut edits require an open, recovery-free library (including recoverable storage-limit states).
     var shortcutEditsAllowed: Bool { !editsLocked && recoveryMessage == nil }
     /// Setup can be reopened from the menu until it finishes. Before the library loads, and during
@@ -190,6 +192,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     private enum StaleSelectionError: Error { case expired }
     @Published var previewPayload: ClipPayload?
     @Published private(set) var previewThumbnailData: Data?
+    @Published private(set) var previewThumbnailImage: NSImage?
     @Published private(set) var previewThumbnailFinished = false
     @Published private(set) var previewLinkAction: PreviewLinkAction?
     /// Bounded RAM-only LRU cache of decoded card thumbnails (never written unencrypted to disk).
@@ -264,6 +267,8 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var combinationGeneration = 0
     private var previewGeneration = 0
     private var captureControlGeneration = 0
+    private var suspensionGeneration = 0
+    private var derivedSearchInvalidated = false
     private var contentGeneration = 0
     private var mutationAuthorizationGeneration = 0
     private var nonShutdownLifecycleGeneration = 0
@@ -274,7 +279,16 @@ private enum ShortcutSettingsError: Error, Equatable {
     private let monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))?
     private var selectionRevision = 0
     private var queueGeneration = 0
+    private var queueDispatchGeneration = 0
     private var queueDispatchPending = false
+    private var displayedPaletteItemIDs: [UUID] = []
+    var isAutoSelectPending: Bool { autoSelectPending }
+    func recordDisplayedPaletteItems(_ items: [ClipboardItem]) {
+        displayedPaletteItemIDs = items.prefix(9).map(\.id)
+    }
+    func clearDisplayedPaletteItems() {
+        displayedPaletteItemIDs.removeAll()
+    }
     /// Lock, sleep or user switch suspended capture and plaintext work. Views key the
     /// "Resume after lock or sleep" control on this flag rather than on the monitor state.
     @Published private(set) var lifecycleSuspended = false
@@ -284,6 +298,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var clearClipboardCount: Int?
     private var appliedRevision = -1
     private var lastCommittedSettings = Settings()
+    private var launchAtLoginAppliedValue: Bool?
     private var startupComplete = false
     private var shuttingDown = false
     private var explicitPause = false
@@ -339,19 +354,28 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// that finds a newer token never writes, dispatches, advances a queue or reports success.
     private var clipboardOwner = 0
     private var clipboardCancellationGeneration = 0
+    private var explicitClipboardCancellationGeneration = 0
     private func claimClipboard() -> Int { clipboardOwner += 1; return clipboardOwner }
     private func ownsClipboard(_ token: Int) -> Bool { token == clipboardOwner }
     private var queueExpiryTimer: Timer?
+    private func handleMonitorStateChange(_ new: CaptureState) {
+        let alreadySuspended = lifecycleSuspended && captureState == .suspended
+        captureState = new
+        if new == .suspended, !alreadySuspended {
+            lifecycleSuspended = true
+            suspensionGeneration += 1
+            captureControlGeneration += 1
+            invalidateOpenEditorsForLifecycle()
+            invalidateContentOperations()
+            status = String(localized: "Capture paused while locked or asleep.", bundle: L10n.bundle)
+            let repo = repository
+            Task { await repo?.clearCachedKey() }
+        }
+    }
     lazy var monitor = CaptureMonitor(service: pasteboardService, onCapture: { [weak self] payload, source in
         self?.capture(payload, source: source)
     }, onStateChange: { [weak self] new in
-        self?.captureState = new
-        if new == .suspended {
-            self?.lifecycleSuspended = true
-            self?.captureControlGeneration += 1
-            self?.invalidateOpenEditorsForLifecycle()
-            self?.invalidateContentOperations()
-        }
+        self?.handleMonitorStateChange(new)
     }, onCaptureFailure: { [weak self] reason in
         guard let self else { return }
         self.refreshClipboardAccessStatus()
@@ -442,11 +466,13 @@ private enum ShortcutSettingsError: Error, Equatable {
             else if fixtureMode { directory = FileManager.default.temporaryDirectory.appendingPathComponent("winnel-fixture-" + UUID().uuidString); provider = FixtureVaultKeys() }
             else {
                 let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                let parent = support.appendingPathComponent("org.madeordinary.winnel", isDirectory: true)
+                let isDevBundle = Bundle.main.bundleIdentifier == "org.madeordinary.winnel.dev"
+                let namespace = isDevBundle ? "org.madeordinary.winnel.dev" : "org.madeordinary.winnel"
+                let parent = support.appendingPathComponent(namespace, isDirectory: true)
                 guard parent.deletingLastPathComponent().resolvingSymlinksInPath() == parent.deletingLastPathComponent().standardizedFileURL else { throw VaultError.unsafePath }
                 try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 directory = parent.appendingPathComponent("vault", isDirectory: true)
-                provider = KeychainVaultKeyProvider()
+                provider = KeychainVaultKeyProvider(service: "\(namespace).storage")
             }
             vaultDirectory = directory
             let repo = try LibraryRepository(directory: directory, provider: provider)
@@ -457,12 +483,30 @@ private enum ShortcutSettingsError: Error, Equatable {
             onSettingsChanged?(state.settings)
             onUpdatePreference?(state.settings.updateChecksEnabled)
             if afterRecovery {
-                // A retry never restarts capture on its own; the user resumes when ready.
-                explicitPause = true; monitor.pause(); status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+                // A retry never restarts capture on its own; persist an indefinite pause when
+                // capture was enabled so relaunch cannot silently resume without explicit consent.
+                if state.settings.captureEnabled && (state.settings.capturePaused != true || state.settings.pauseUntil != nil) {
+                    let pausedSnapshot = try await repo.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = true }
+                    apply(pausedSnapshot)
+                    guard recoveryMessage == nil else { return }
+                    onSettingsChanged?(state.settings)
+                }
+                explicitPause = true
+                if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
+                status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
             } else {
                 explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
                 resumeIfPermitted()
             }
+        } catch let transition as RepositoryTransitionError {
+            // The disk manifest is authentic and readable, but a startup retention rewrite hit
+            // capacity. Expose the real validated library so the user can free space in Settings
+            // or Saved Stacks instead of deadlocking with edits locked.
+            libraryReady = true
+            apply(transition.snapshot)
+            onSettingsChanged?(state.settings)
+            onUpdatePreference?(state.settings.updateChecksEnabled)
+            fail(transition.cause)
         } catch {
             fail(error)
             if fixtureRecovery { status = String(localized: "Synthetic recovery fixture: the in-memory key is temporarily unavailable. Retry releases only this fixture key. Capture is off.", bundle: L10n.bundle) }
@@ -500,22 +544,27 @@ private enum ShortcutSettingsError: Error, Equatable {
         activeExportStackID = nil; activeExportItemIDs.removeAll()
         for task in contentTasks.values { task.cancel() }
         clipboardCancellationGeneration += 1
+        explicitClipboardCancellationGeneration += 1
         selectedIDs.removeAll(); selectionOrder.removeAll()
         selectedSnippetID = nil
         librarySelectedSnippetID = nil
         clearDisplayedPaletteSnippets()
+        clearDisplayedPaletteItems()
+        queueDispatchGeneration += 1
+        queueDispatchPending = false
         queue?.cancel(); queue = nil
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; combinationPreview = ""
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; combinationPreview = ""
         clearCardThumbnails()
         copiedBadgeTask?.cancel(); lastCopiedItemID = nil
         copiedSnippetBadgeTask?.cancel(); lastCopiedSnippetID = nil
         searchTask?.cancel(); searchResults = []; autoSelectPending = false; previewTargetID = nil
         librarySearchTask?.cancel(); librarySearchMatchIDs = []
+        derivedSearchInvalidated = true
     }
     private func clearPreviewState() {
         previewGeneration += 1
         contentSlots[.preview]?.task.cancel()
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
     }
     private func clearCardThumbnails() {
         contentSlots[.cardThumbnails]?.task.cancel()
@@ -601,6 +650,20 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     private func apply(_ snapshot: RepositorySnapshot) {
         guard snapshot.revision >= appliedRevision else { return }
+        // Short-circuit idle no-op snapshots (such as the 30-second retention tick when nothing changed)
+        // so mounted SwiftUI views and searches are not invalidated unnecessarily. If derived searches
+        // were cleared by lock/recovery invalidation, still refresh them once searches are permitted.
+        let canRefreshDerivedSearch = !lifecycleSuspended && !shuttingDown && !editsLocked
+        if appliedRevision >= 0, snapshot.revision == appliedRevision, !snapshot.warning,
+           pendingSettings == nil, snapshot.state == state, snapshot.usage == usageBytes {
+            if derivedSearchInvalidated && canRefreshDerivedSearch {
+                derivedSearchInvalidated = false
+                refreshSearch()
+                refreshLibrarySearch()
+            }
+            return
+        }
+        if canRefreshDerivedSearch { derivedSearchInvalidated = false }
         appliedRevision = snapshot.revision
         lastCommittedSettings = snapshot.state.settings
         state = snapshot.state; usageBytes = snapshot.usage
@@ -616,7 +679,20 @@ private enum ShortcutSettingsError: Error, Equatable {
         syncCapturePolicy()
         let liveIDs = Set(state.items.map(\.id))
         let liveStackIDs = Set(state.stacks.map(\.id))
-        selectedIDs.formIntersection(liveIDs); selectionOrder.removeAll { !selectedIDs.contains($0) }
+        if let activeQueue = queue {
+            let deletedFromQueue = activeQueue.retainedIDs.subtracting(liveIDs)
+            if !deletedFromQueue.isEmpty {
+                var updatedQueue = activeQueue
+                updatedQueue.removeDeletedItems(deletedFromQueue)
+                queueDispatchGeneration += 1
+                queueDispatchPending = false
+                queue = updatedQueue.entries.isEmpty ? nil : updatedQueue
+            }
+        }
+        let nextSelected = selectedIDs.intersection(liveIDs)
+        if nextSelected != selectedIDs { selectedIDs = nextSelected }
+        let nextOrder = selectionOrder.filter { nextSelected.contains($0) }
+        if nextOrder != selectionOrder { selectionOrder = nextOrder }
         pruneCardThumbnails(retaining: liveIDs)
         if let inspected = libraryInspectedItemID, !liveIDs.contains(inspected) {
             libraryInspectedItemID = nil
@@ -709,6 +785,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         } else if (error as? VaultError) == .garbageCollectionFailed {
             recoveryKind = .cleanupFailed
             recoveryMessage = String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
+        } else if (error as? VaultError) == .partialReset {
+            recoveryKind = .partialReset
+            libraryReady = false
+            invalidateOpenEditorsForLifecycle()
+            recoveryMessage = String(localized: "Library reset stopped before every encrypted file could be removed. Some earlier data may already have been deleted. Run Erase Library again to finish cleaning up.", bundle: L10n.bundle)
         } else {
             let unreadable = Self.makesLibraryUnreadable(error)
             recoveryKind = unreadable ? .unreadable : .actionFailed
@@ -753,16 +834,44 @@ private enum ShortcutSettingsError: Error, Equatable {
         let ns = error as NSError
         return "error.\(ns.domain) (\(ns.code))"
     }
-    private func perform(_ change: @escaping @Sendable (inout LibraryState) throws -> Void, success: String? = nil) {
-        guard !shuttingDown else { return }
+    private func perform(
+        confirmedRemoval: Bool = false,
+        allowDuringSuspension: Bool = false,
+        _ change: @escaping @Sendable (inout LibraryState) throws -> Void,
+        success: String? = nil
+    ) {
+        if !allowDuringSuspension { guard !shuttingDown else { return } }
         guard !editsLocked else { status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle); return }
-        Task {
-            guard let repository else { status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
-            do { let snapshot = try await repository.mutate(change); apply(snapshot); if !snapshot.warning, let success { status = success } }
-            catch LibraryError.manifestTooLarge {
-                status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+        let mutationGen = mutationAuthorizationGeneration
+        let removalGen = nonShutdownLifecycleGeneration
+        trackMutationTask(confirmedRemoval: confirmedRemoval || allowDuringSuspension) { [weak self] in
+            guard let self else { return }
+            guard let repository = self.repository else { self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
+            do {
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        if allowDuringSuspension {
+                            return !self.editsLocked
+                        }
+                        if confirmedRemoval {
+                            return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
+                        }
+                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                    }
+                }, change)
+                self.apply(snapshot)
+                if !snapshot.warning, let success { self.status = success }
+            } catch LibraryError.manifestTooLarge {
+                self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
+            } catch is CancellationError {
+                return
+            } catch {
+                let genMatches = allowDuringSuspension || (confirmedRemoval ? (self.nonShutdownLifecycleGeneration == removalGen) : (self.mutationAuthorizationGeneration == mutationGen))
+                if genMatches || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
             }
-            catch { fail(error) }
         }
     }
     private func capture(_ payload: ClipPayload, source: SourceApplication) {
@@ -789,23 +898,42 @@ private enum ShortcutSettingsError: Error, Equatable {
                 if generation == captureControlGeneration, captureState == .active {
                     status = String(localized: "Last copy skipped by your capture type rules.", bundle: L10n.bundle)
                 }
-            } catch is CancellationError { }
-            catch { fail(error) }
+            } catch is CancellationError {
+                return
+            } catch {
+                fail(error)
+            }
         }
     }
     private func refreshSearch() {
         searchTask?.cancel()
         guard libraryScope != .snippets else { searchResults = []; autoSelectPending = false; return }
         let query = searchQuery
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; autoSelectPending = false; return }
-        guard !query.isEmpty, let repository else {
-            searchResults = state.search(query)
+        let immediate = state.search(trimmed)
+        let needsPayloadFallback = !trimmed.isEmpty
+            && !(ClipboardAnnotationPolicy.exactTagQuery(from: trimmed) != nil && ColorLiteral(hexLiteral: trimmed) == nil)
+            && state.items.contains(where: \.mayNeedFullPayloadSearch)
+        guard !trimmed.isEmpty, let repository else {
+            searchResults = immediate
             autoSelectFirstIfPending()
+            return
+        }
+        searchResults = immediate
+        if !needsPayloadFallback {
+            // Defer auto-selection by one task turn so explicit user selection right after query
+            // change still takes precedence while skipping repository FIFO contention.
+            searchTask = Task {
+                await Task.yield()
+                guard !Task.isCancelled, searchQuery == query, libraryScope != .snippets else { return }
+                autoSelectFirstIfPending()
+            }
             return
         }
         searchTask = Task {
             do {
-                let result = try await repository.search(query)
+                let result = try await repository.search(trimmed)
                 guard !Task.isCancelled, searchQuery == query, libraryScope != .snippets else { return }
                 searchResults = result
                 autoSelectFirstIfPending()
@@ -821,8 +949,11 @@ private enum ShortcutSettingsError: Error, Equatable {
             librarySearchMatchIDs = []
             return
         }
-        guard let repository else {
-            librarySearchMatchIDs = Set(state.search(query).map(\.id))
+        let immediate = Set(state.search(query).map(\.id))
+        librarySearchMatchIDs = immediate
+        let needsPayloadFallback = !(ClipboardAnnotationPolicy.exactTagQuery(from: query) != nil && ColorLiteral(hexLiteral: query) == nil)
+            && state.items.contains(where: \.mayNeedFullPayloadSearch)
+        guard needsPayloadFallback, let repository else {
             return
         }
         librarySearchTask = Task {
@@ -914,7 +1045,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard reset || previousFirst != selectedItems.first?.id else { return }
         previewGeneration += 1
         contentSlots[.preview]?.task.cancel()
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
         if hadPreviewDemand, let next = selectedItems.first?.id { loadPreview(next) }
     }
     private func clearCombinationState() {
@@ -928,23 +1059,30 @@ private enum ShortcutSettingsError: Error, Equatable {
         contentSlots[.combination]?.task.cancel()
     }
     func enableCapture() {
-        guard recoveryMessage == nil else { status = String(localized: "Resolve storage recovery before enabling capture.", bundle: L10n.bundle); return }
+        guard libraryReady, recoveryMessage == nil else { status = String(localized: "Resolve storage recovery before enabling capture.", bundle: L10n.bundle); return }
         acknowledgeUserPresence()
         captureControlGeneration += 1
         let generation = captureControlGeneration
         Task {
             guard let repository else { return }
             do {
-                apply(try await repository.mutate { $0.settings.captureEnabled = true; $0.settings.pauseUntil = nil; $0.settings.capturePaused = false })
+                let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return self.libraryReady && self.recoveryMessage == nil && !self.shuttingDown && generation == self.captureControlGeneration
+                    }
+                }) { $0.settings.captureEnabled = true; $0.settings.pauseUntil = nil; $0.settings.capturePaused = false }
+                apply(snapshot)
                 guard recoveryMessage == nil, generation == captureControlGeneration else { return }; explicitPause = false; resumeIfPermitted()
                 if captureState == .active { status = String(localized: "Capture active. Earlier clipboard contents were not imported.", bundle: L10n.bundle) }
-            } catch { fail(error) }
+            } catch is CancellationError { return }
+            catch { fail(error) }
         }
     }
-    func disableCapture() { captureControlGeneration += 1; monitor.stop(); perform({ $0.settings.captureEnabled = false; $0.settings.capturePaused = false }, success: String(localized: "Capture is off.", bundle: L10n.bundle)) }
+    func disableCapture() { captureControlGeneration += 1; monitor.stop(); perform(allowDuringSuspension: true, { $0.settings.captureEnabled = false; $0.settings.capturePaused = false; $0.settings.pauseUntil = nil }, success: String(localized: "Capture is off.", bundle: L10n.bundle)) }
     func pause(until: Date? = nil) {
-        captureControlGeneration += 1; explicitPause = true; monitor.pause()
-        perform({ $0.settings.pauseUntil = until; $0.settings.capturePaused = true }, success: until.map { String(localized: "Paused until \($0.formatted(date: .abbreviated, time: .shortened)).", bundle: L10n.bundle) } ?? String(localized: "Paused until you resume.", bundle: L10n.bundle))
+        captureControlGeneration += 1; explicitPause = (until == nil); monitor.pause()
+        perform(allowDuringSuspension: true, { $0.settings.pauseUntil = until; $0.settings.capturePaused = true }, success: until.map { String(localized: "Paused until \($0.formatted(date: .abbreviated, time: .shortened)).", bundle: L10n.bundle) } ?? String(localized: "Paused until you resume.", bundle: L10n.bundle))
     }
     func resumeCapture() {
         guard recoveryMessage == nil, state.settings.captureEnabled else { return }
@@ -966,9 +1104,21 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// capture choice still applies: capture stays off, paused or timed-paused as the user left it.
     func endSuspensionFromUser() {
         guard recoveryMessage == nil, lifecycleSuspended || screenLocked else { return }
-        acknowledgeUserPresence()
+        screenLocked = false
+        lifecycleSuspended = false
         let generation = captureControlGeneration
-        Task { do { guard let repository else { return }; apply(try await repository.mutate { _ = $0.enforceRetention(now: Date()) }); if generation == captureControlGeneration { resumeIfPermitted() } } catch { fail(error) } }
+        let ids = queue?.retainedIDs ?? []
+        Task {
+            do {
+                guard let repository else { return }
+                let snapshot = try await repository.mutate { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
+                guard generation == captureControlGeneration, !screenLocked, !lifecycleSuspended, !shuttingDown else { return }
+                apply(snapshot)
+                resumeIfPermitted()
+            } catch {
+                fail(error)
+            }
+        }
     }
     var isLifecycleSuspended: Bool { lifecycleSuspended }
     /// A click on a Winnel control proves an active, unlocked session, so it may clear a
@@ -992,7 +1142,10 @@ private enum ShortcutSettingsError: Error, Equatable {
     private func resumeIfPermitted() {
         syncCapturePolicy()
         monitor.exclusions = state.settings.excludedBundleIdentifiers
-        guard !lifecycleSuspended else { monitor.suspend(); return }
+        guard !lifecycleSuspended else {
+            if monitor.state != .suspended { monitor.suspend() }
+            return
+        }
         guard state.settings.captureEnabled, recoveryMessage == nil, !shuttingDown else { monitor.stop(); return }
         guard !explicitPause else { monitor.pause(); return }
         if state.settings.capturePaused == true && state.settings.pauseUntil == nil { monitor.pause(); status = String(localized: "Capture paused until you resume.", bundle: L10n.bundle) }
@@ -1036,7 +1189,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         // Withdrawing update consent takes effect at once, before the write commits.
         if !requested.updateChecksEnabled { onUpdatePreference?(false) }
         var settings = requested
-        settings.launchAtLogin = loginChoice(requested.launchAtLogin, previous: state.settings.launchAtLogin)
+        let previousLaunchAtLogin = state.settings.launchAtLogin
+        settings.launchAtLogin = loginChoice(requested.launchAtLogin, previous: previousLaunchAtLogin)
+        if settings.launchAtLogin != previousLaunchAtLogin {
+            launchAtLoginAppliedValue = settings.launchAtLogin
+        }
         let committedSettings = settings
         if settings.captureEnabled != baseline.captureEnabled || settings.capturePaused != baseline.capturePaused || settings.pauseUntil != baseline.pauseUntil {
             pendingSettingsTouchesCapture = true
@@ -1044,7 +1201,15 @@ private enum ShortcutSettingsError: Error, Equatable {
         pendingSettings = settings
         state.settings = settings
         syncCapturePolicy()
-        let pauseMonitor = !isShortcutEdit || pendingSettingsPausedMonitor
+        let affectsCaptureBehavior =
+            settings.captureEnabled != baseline.captureEnabled ||
+            settings.capturePaused != baseline.capturePaused ||
+            settings.pauseUntil != baseline.pauseUntil ||
+            settings.retention != baseline.retention ||
+            settings.excludedBundleIdentifiers != baseline.excludedBundleIdentifiers ||
+            settings.captureByteLimit != baseline.captureByteLimit ||
+            settings.effectiveSkippedCaptureKinds != baseline.effectiveSkippedCaptureKinds
+        let pauseMonitor = (!isShortcutEdit && affectsCaptureBehavior) || pendingSettingsPausedMonitor
         var generation: Int?
         if pauseMonitor {
             pendingSettingsPausedMonitor = true
@@ -1052,6 +1217,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             generation = captureControlGeneration
             if lifecycleSuspended { monitor.suspend() } else { monitor.pause() }
         }
+        let retainedQueueIDs = queue?.retainedIDs ?? []
         let settingsTaskID = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1098,7 +1264,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     }
                     state.settings = merged
                     if previous != .ramOnly && state.settings.retention == .ramOnly { _ = state.clearRecent() }
-                    _ = state.enforceRetention(now: Date())
+                    _ = state.enforceRetention(now: Date(), sessionRetainedIDs: retainedQueueIDs)
                 }
                 if let beforeSettingsApply { await beforeSettingsApply() }
                 if settingsWrite == settingsGeneration {
@@ -1113,6 +1279,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 apply(snapshot)
                 // A newer write supersedes this one: only the latest may publish its effects.
                 guard settingsWrite == settingsGeneration else { return }
+                reconcileLaunchAtLoginToCommitted()
                 onUpdatePreference?(state.settings.updateChecksEnabled)
                 guard recoveryMessage == nil else { return }
                 let committedShortcutsMatchRequest =
@@ -1129,6 +1296,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 onSettingsChanged?(state.settings); if let generation, generation == captureControlGeneration { resumeIfPermitted() }
             } catch is CancellationError {
                 guard settingsWrite == settingsGeneration else { return }
+                reconcileLaunchAtLoginToCommitted()
                 pendingSettings = nil
                 pendingSettingsTouchesCapture = false
                 pendingSettingsPausedMonitor = false
@@ -1137,6 +1305,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
             } catch is ShortcutSettingsError {
                 guard settingsWrite == settingsGeneration else { return }
+                reconcileLaunchAtLoginToCommitted()
                 pendingSettings = nil
                 pendingSettingsTouchesCapture = false
                 pendingSettingsPausedMonitor = false
@@ -1148,12 +1317,20 @@ private enum ShortcutSettingsError: Error, Equatable {
                 recordShortcutStatus(conflictMessage)
                 shortcutValidationMessage = conflictMessage
             } catch {
+                if settingsWrite == settingsGeneration { reconcileLaunchAtLoginToCommitted() }
                 // A superseded request's failure only matters if it shows the library is unreadable.
                 if settingsWrite == settingsGeneration || Self.makesLibraryUnreadable(error) { fail(error) }
             }
         }
         pendingSettingsWriteTasks[settingsTaskID] = task
         settingsWriteTask = task
+    }
+    private func reconcileLaunchAtLoginToCommitted() {
+        guard let applied = launchAtLoginAppliedValue else { return }
+        launchAtLoginAppliedValue = nil
+        if applied != lastCommittedSettings.launchAtLogin {
+            _ = loginChoice(lastCommittedSettings.launchAtLogin, previous: applied)
+        }
     }
     nonisolated static func mergeSettings(requested: Settings, baseline: Settings, current: Settings) -> Settings {
         var result = current
@@ -1215,7 +1392,12 @@ private enum ShortcutSettingsError: Error, Equatable {
                 resumeIfPermitted()
             }
             onDismissOnboarding?()
-        } catch { fail(error) } }
+        } catch {
+            if login != lastCommittedSettings.launchAtLogin {
+                _ = loginChoice(lastCommittedSettings.launchAtLogin, previous: login)
+            }
+            fail(error)
+        } }
     }
     func completeOnboarding() { perform({ $0.settings.onboardingComplete = true }, success: String(localized: "Ready. Capture starts when you enable it.", bundle: L10n.bundle)) }
     func requestAccessibility() {
@@ -1225,7 +1407,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func capturePaletteTarget() { paletteTarget = targetService.captureTarget() }
     func loadPreview(_ id: UUID) {
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewGeneration += 1
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewGeneration += 1
         previewTargetID = nil
         let generation = previewGeneration
         let itemKind = state.items.first { $0.id == id }?.kind
@@ -1245,7 +1427,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     let bytes = isImage ? payload.representations.first { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) }?.data : nil
                     // ImageIO work cannot be interrupted mid-decode. The preview slot
                     // waits for this worker to finish before loading another payload.
-                    let thumbnail = bytes.flatMap { CapturePolicy().thumbnail($0) }
+                    let thumbnail = bytes.flatMap { CapturePolicy().thumbnail($0, maximumDimension: 512) }
                     try Task.checkCancellation()
                     let linkAction: PreviewLinkAction?
                     if isURL, let explicit = payload.explicitURLString,
@@ -1256,8 +1438,11 @@ private enum ShortcutSettingsError: Error, Equatable {
                     }
                     return (preview, thumbnail, linkAction)
                 }
-                guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation, self.selectedItems.first?.id == id else { return }
-                self.previewThumbnailData = thumbnail; self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewPayload = preview
+                guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation,
+                      self.selectedItems.first?.id == id || self.libraryInspectedItemID == id else { return }
+                self.previewThumbnailData = thumbnail
+                self.previewThumbnailImage = thumbnail.flatMap { NSImage(data: $0) }
+                self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewPayload = preview
             }
             catch { if self.contentOperationIsCurrent(operation) { self.fail(error) } }
         }
@@ -1382,8 +1567,9 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     var canCopyPlainText: Bool { selectedItems.count == 1 && [.text, .richText, .url].contains(selectedItems[0].kind) }
     func canCopyPlainText(_ item: ClipboardItem) -> Bool { [.text, .richText, .url].contains(item.kind) }
-    func cancelPendingClipboardAction() {
+    func cancelPendingClipboardAction(fromSelectionChange: Bool = false) {
         clipboardCancellationGeneration += 1
+        if !fromSelectionChange { explicitClipboardCancellationGeneration += 1 }
         contentSlots[.clipboard]?.task.cancel()
     }
     private func revokePendingClipboardAndQueueOwnership() {
@@ -1393,7 +1579,8 @@ private enum ShortcutSettingsError: Error, Equatable {
     func copySelected(asPlainText: Bool = false) { useSelected(paste: false, plainText: asPlainText) }
     /// Primary Return action in the Palette: copies the selected snippet bound to the last
     /// displayed Palette snapshot and highlighted ID when Snippets is active, or invokes the
-    /// configured default Copy/Paste action for the selected clip.
+    /// configured default Copy/Paste action for the selected clip (including an instant first
+    /// search match when Return is pressed immediately after typing).
     func invokePrimaryPaletteAction() {
         if libraryScope == .snippets {
             guard let liveID = selectedSnippetID,
@@ -1405,6 +1592,11 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
             copySnippet(displayed)
             return
+        }
+        if selectedItems.isEmpty, autoSelectPending, let first = visibleItems.first {
+            autoSelectPending = false
+            selectedIDs = [first.id]
+            selectionOrder = [first.id]
         }
         if effectiveDefaultAction == .paste { pasteSelected() } else { copySelected() }
     }
@@ -1438,12 +1630,27 @@ private enum ShortcutSettingsError: Error, Equatable {
             copySnippet(displayedPaletteSnippets[index])
             return
         }
-        let items = visibleItems
-        guard items.indices.contains(index) else {
-            revokePendingClipboardAndQueueOwnership()
-            return
+        let id: UUID
+        let currentVisibleIDs = Set(visibleItems.map(\.id))
+        if !displayedPaletteItemIDs.isEmpty {
+            guard displayedPaletteItemIDs.indices.contains(index) else {
+                revokePendingClipboardAndQueueOwnership()
+                return
+            }
+            let candidate = displayedPaletteItemIDs[index]
+            guard currentVisibleIDs.contains(candidate) else {
+                revokePendingClipboardAndQueueOwnership()
+                return
+            }
+            id = candidate
+        } else {
+            let items = visibleItems
+            guard items.indices.contains(index) else {
+                revokePendingClipboardAndQueueOwnership()
+                return
+            }
+            id = items[index].id
         }
-        let id = items[index].id
         if effectiveDefaultAction == .paste { pasteItem(id) } else { copyItem(id) }
     }
     func copyColorFormat(_ id: UUID, format: ColorFormat, dismissPalette: Bool = false) {
@@ -1613,9 +1820,10 @@ private enum ShortcutSettingsError: Error, Equatable {
             status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
             return
         }
-        let cancelGen = clipboardCancellationGeneration
+        let explicitCancelGen = explicitClipboardCancellationGeneration
         let mutationGen = mutationAuthorizationGeneration
         let opGen = contentGeneration
+        let retainedQueueIDs = queue?.retainedIDs ?? []
         trackMutationTask { [weak self] in
             guard let self else { return }
             guard let repository = self.repository else {
@@ -1623,7 +1831,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 return
             }
             do {
-                let result = try await repository.pinAndLoadPayload(id, now: Date(), isStillAuthorized: { [weak self] in
+                let result = try await repository.pinAndLoadPayload(id, now: Date(), sessionRetainedIDs: retainedQueueIDs, isStillAuthorized: { [weak self] in
                     await MainActor.run {
                         guard let self else { return false }
                         return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
@@ -1631,7 +1839,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 })
                 self.apply(result.snapshot)
                 guard !self.shuttingDown, !self.lifecycleSuspended, self.contentOperationIsCurrent(opGen),
-                      self.ownsClipboard(token), self.clipboardCancellationGeneration == cancelGen else {
+                      self.ownsClipboard(token), self.explicitClipboardCancellationGeneration == explicitCancelGen else {
                     if !result.snapshot.warning, !self.shuttingDown, !self.lifecycleSuspended, self.mutationAuthorizationGeneration == mutationGen {
                         self.status = String(localized: "Item pinned. Clipboard write was canceled or superseded.", bundle: L10n.bundle)
                     }
@@ -1960,7 +2168,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 var clipboardText: String? = nil
                 if needsClipboard, let expectedCount = invocationChangeCount {
                     if monitor.hasPendingRead && monitor.state == .active {
-                        await monitor.waitForPendingRead()
+                        await monitor.waitForSettledProvenance(changeCount: expectedCount)
                     }
                     guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
                     guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
@@ -2094,6 +2302,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             return
         }
         let mutationGen = mutationAuthorizationGeneration
+        let retainedQueueIDs = queue?.retainedIDs ?? []
         let now = Date()
         trackMutationTask { [weak self] in
             guard let self else { return }
@@ -2109,7 +2318,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     }
                 }) { state in
                     guard state.items.contains(where: { $0.id == id }) else { throw LibraryError.missingItem }
-                    _ = try state.setPinned(id, true, now: now)
+                    _ = try state.setPinned(id, true, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
                 self.apply(snapshot)
                 if !snapshot.warning, snapshot.state.items.first(where: { $0.id == id })?.isPinned == true {
@@ -2129,14 +2338,20 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     func togglePin(_ id: UUID) {
+        guard let target = state.items.first(where: { $0.id == id }) else { return }
+        setPinned(id, !target.isPinned)
+    }
+    func setPinned(_ id: UUID, _ desiredPinned: Bool, confirmedRemoval: Bool = false) {
         guard !shuttingDown, !lifecycleSuspended else { return }
         guard !editsLocked else {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
             return
         }
         let mutationGen = mutationAuthorizationGeneration
+        let removalGen = nonShutdownLifecycleGeneration
+        let retainedQueueIDs = confirmedRemoval ? [] : (queue?.retainedIDs ?? [])
         let now = Date()
-        trackMutationTask { [weak self] in
+        trackMutationTask(confirmedRemoval: confirmedRemoval) { [weak self] in
             guard let self else { return }
             guard let repository = self.repository else {
                 self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle)
@@ -2146,11 +2361,14 @@ private enum ShortcutSettingsError: Error, Equatable {
                 let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
                     await MainActor.run {
                         guard let self else { return false }
+                        if confirmedRemoval {
+                            return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
+                        }
                         return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
                     }
                 }) { state in
-                    guard let item = state.items.first(where: { $0.id == id }) else { return }
-                    _ = try state.setPinned(id, !item.isPinned, now: now)
+                    guard state.items.contains(where: { $0.id == id }) else { return }
+                    _ = try state.setPinned(id, desiredPinned, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
                 self.apply(snapshot)
             } catch LibraryError.manifestTooLarge {
@@ -2158,7 +2376,8 @@ private enum ShortcutSettingsError: Error, Equatable {
             } catch is CancellationError {
                 return
             } catch {
-                if self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(error) {
+                let genMatches = confirmedRemoval ? (self.nonShutdownLifecycleGeneration == removalGen) : (self.mutationAuthorizationGeneration == mutationGen)
+                if genMatches || Self.makesLibraryUnreadable(error) {
                     self.fail(error)
                 }
             }
@@ -2221,7 +2440,8 @@ private enum ShortcutSettingsError: Error, Equatable {
             activeQueuePreparationIDs.removeAll()
             contentSlots[.queuePreparation]?.task.cancel()
         }
-        perform { _ = $0.deleteStack(id, now: Date()) }
+        let retainedQueueIDs = queue?.retainedIDs ?? []
+        perform(confirmedRemoval: true) { _ = $0.deleteStack(id, now: Date(), sessionRetainedIDs: retainedQueueIDs) }
     }
     func addToStack(_ id: UUID) { addItems(selectedItems.map(\.id), toStack: id) }
     func addItems(_ ids: [UUID], toStack id: UUID) {
@@ -2231,6 +2451,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             return
         }
         let mutationGen = mutationAuthorizationGeneration
+        let retainedQueueIDs = queue?.retainedIDs ?? []
         let now = Date()
         trackMutationTask { [weak self] in
             guard let self else { return }
@@ -2250,7 +2471,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     for itemID in ids where state.items.contains(where: { $0.id == itemID }) && !members.contains(where: { $0.itemID == itemID }) {
                         members.append(.init(itemID: itemID))
                     }
-                    _ = try state.setMemberships(id, memberships: members, now: now)
+                    _ = try state.setMemberships(id, memberships: members, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
                 self.apply(snapshot)
                 if !snapshot.warning { self.status = String(localized: "Added to stack.", bundle: L10n.bundle) }
@@ -2265,16 +2486,20 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
         }
     }
-    func removeFromStack(_ id: UUID, itemID: UUID) { perform { state in guard let stack = state.stacks.first(where: { $0.id == id }) else { return }; _ = try state.setMemberships(id, memberships: stack.memberships.filter { $0.itemID != itemID }, now: Date()) } }
+    func removeFromStack(_ id: UUID, itemID: UUID) {
+        let retainedQueueIDs = queue?.retainedIDs ?? []
+        perform(confirmedRemoval: true) { state in guard let stack = state.stacks.first(where: { $0.id == id }) else { return }; _ = try state.setMemberships(id, memberships: stack.memberships.filter { $0.itemID != itemID }, now: Date(), sessionRetainedIDs: retainedQueueIDs) }
+    }
     func associateURL(stackID: UUID, itemID: UUID, url: String?) {
-        if let url, !(URL(string: url)?.scheme.map { ["http", "https", "mailto"].contains($0.lowercased()) } ?? false) { status = String(localized: "Use an absolute HTTP, HTTPS or mailto URL.", bundle: L10n.bundle); return }
-        perform { state in guard let stack = state.stacks.first(where: { $0.id == stackID }) else { return }; var members = stack.memberships; guard let index = members.firstIndex(where: { $0.itemID == itemID }) else { return }; members[index].associatedURL = url; _ = try state.setMemberships(stackID, memberships: members, now: Date()) }
+        if let url, LocalLinkInfo.validatedOpenURL(url) == nil { status = String(localized: "Use an absolute HTTP, HTTPS or mailto URL.", bundle: L10n.bundle); return }
+        let retainedQueueIDs = queue?.retainedIDs ?? []
+        perform { state in guard let stack = state.stacks.first(where: { $0.id == stackID }) else { return }; var members = stack.memberships; guard let index = members.firstIndex(where: { $0.itemID == itemID }) else { return }; members[index].associatedURL = url; _ = try state.setMemberships(stackID, memberships: members, now: Date(), sessionRetainedIDs: retainedQueueIDs) }
     }
     func deleteEverywhere(_ id: UUID) { deleteEverywhere([id]) }
     func deleteEverywhere(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
         invalidateContentOperations()
-        perform({ state in for id in ids { state.deleteEverywhere(id) } }, success: ids.count == 1 ? String(localized: "Deleted from all app locations.", bundle: L10n.bundle) : String(localized: "Deleted \(ids.count) items from all app locations.", bundle: L10n.bundle))
+        perform(confirmedRemoval: true, { state in for id in ids { state.deleteEverywhere(id) } }, success: ids.count == 1 ? String(localized: "Deleted from all app locations.", bundle: L10n.bundle) : String(localized: "Deleted \(ids.count) items from all app locations.", bundle: L10n.bundle))
     }
     /// Runs the real library mutation on a copy so confirmations name exactly what would be removed.
     private func simulatedRemovals(_ change: (inout LibraryState) throws -> Set<UUID>) -> Set<UUID> {
@@ -2302,7 +2527,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             return removed
         }.count
     }
-    func clearRecent() { invalidateContentOperations(); perform({ _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
+    func clearRecent() { invalidateContentOperations(); perform(confirmedRemoval: true, { _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
     func makeClearRecentWindow(since cutoff: Date, title: String) -> ClearRecentWindow {
         let pairs = state.items.filter { $0.isRecent && $0.copiedAt >= cutoff }.map { ($0.id, $0.copiedAt) }
         return ClearRecentWindow(title: title, approvedItems: Dictionary(uniqueKeysWithValues: pairs))
@@ -2314,24 +2539,34 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard !window.approvedItems.isEmpty else { return }
         invalidateContentOperations()
         let items = window.approvedItems
-        perform({ _ = $0.clearRecent(matching: items) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
+        perform(confirmedRemoval: true, { _ = $0.clearRecent(matching: items) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
     }
     func resetStorageAfterConfirmation() { deleteAllData() }
     func deleteAllData() {
-        captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.pause()
-        Task { do {
-            guard let repository else { status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
-            let resetSnapshot = try await repository.reset()
-            libraryReady = true
-            // Only an explicit reset of the generated fixture releases its RAM key.
-            if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
-            recoveryMessage = nil; explicitPause = true
-            apply(resetSnapshot)
-            apply(try await repository.mutate { $0.settings.capturePaused = true })
-            onSettingsChanged?(state.settings)
-            onUpdatePreference?(effectiveUpdateChecksEnabled)
-            status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
-        } catch { fail(error) } }
+        captureControlGeneration += 1; explicitPause = true; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.pause()
+        let recoverySeed = fixtureRecoverySeed
+        trackMutationTask(confirmedRemoval: true) { [weak self] in
+            guard let self else { return }
+            do {
+                guard let repository = self.repository else { self.status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
+                let resetSnapshot = try await repository.reset(pausingCapture: true, onBeforeCommit: {
+                    // Only an explicit reset of the generated fixture releases its RAM key,
+                    // right after vault files are removed and before the paused manifest saves.
+                    if let recoverySeed { await recoverySeed.keys.release() }
+                })
+                self.libraryReady = true
+                self.recoveryMessage = nil; self.explicitPause = true
+                self.apply(resetSnapshot)
+                self.onSettingsChanged?(self.state.settings)
+                self.onUpdatePreference?(self.effectiveUpdateChecksEnabled)
+                self.status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
+            } catch let transition as RepositoryTransitionError {
+                // Files were already deleted; immediately show the authoritative empty state so
+                // UI never lists deleted clips, then enter partialReset recovery truthfully.
+                self.apply(transition.snapshot)
+                self.fail(transition.cause)
+            } catch { self.fail(error) }
+        }
     }
     func startQueue(mode: ItemAction = .copy, stackID: UUID? = nil) {
         let stack: SavedStack?
@@ -2373,7 +2608,9 @@ private enum ShortcutSettingsError: Error, Equatable {
                 guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else { return }
                 entries.append(.init(item: item, payload: payload))
             }
-            guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid(), !entries.isEmpty else { return }; queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
+            guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid(), !entries.isEmpty else { return }
+            queueDispatchGeneration += 1; queueDispatchPending = false
+            queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
         } catch { if contentOperationIsCurrent(operation), queueGeneration == generation { fail(error) } } }
     }
     /// Expires the queue at its actual idle deadline rather than on the next maintenance tick,
@@ -2396,20 +2633,20 @@ private enum ShortcutSettingsError: Error, Equatable {
     func nextInQueue() {
         guard !expireQueue(), !queueDispatchPending, let entry = queue?.current else { return }
         let token = claimClipboard()
-        let mode = queue!.mode, position = queue!.position, generation = queueGeneration
+        let mode = queue!.mode, position = queue!.position, dispatchGen = queueDispatchGeneration
         let target = mode == .paste ? targetService.captureTarget() : nil
         runContentOperation(kind: .queueDispatch) { [self] operation in
-            guard !expireQueue(), !queueDispatchPending, queueGeneration == generation, queue?.current?.id == entry.id, queue?.position == position, ownsClipboard(token) else { return }
+            guard !expireQueue(), !queueDispatchPending, queueDispatchGeneration == dispatchGen, queue?.current?.id == entry.id, queue?.position == position, ownsClipboard(token) else { return }
             queueDispatchPending = true
-            defer { if queueGeneration == generation { queueDispatchPending = false } }
+            defer { if queueDispatchGeneration == dispatchGen { queueDispatchPending = false } }
             guard pasteboardService.write(entry.payload) else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle); return }
             let writtenCount = pasteboardService.changeCount
             if mode == .paste {
                 guard state.settings.directPasteEnabled, let target else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle); return }
                 let result = await targetService.waitForModifiersThenDispatch(to: target, isCurrent: { [self] in
-                    !expireQueue() && contentOperationIsCurrent(operation) && ownsClipboard(token) && queueGeneration == generation && queue?.position == position && queue?.current?.id == entry.id && queue?.mode == mode && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
+                    !expireQueue() && contentOperationIsCurrent(operation) && ownsClipboard(token) && queueDispatchGeneration == dispatchGen && queue?.position == position && queue?.current?.id == entry.id && queue?.mode == mode && state.settings.directPasteEnabled && pasteboardService.changeCount == writtenCount
                 })
-                guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueGeneration == generation, queue?.position == position, queue?.current?.id == entry.id else { return }
+                guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.position == position, queue?.current?.id == entry.id else { return }
                 guard result == .dispatched else {
                     queue?.recordDispatch(success: false, now: Date())
                     status = pasteboardService.changeCount == writtenCount ? String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle) : String(localized: "Clipboard changed. Queue did not advance; use Next to copy this item again.", bundle: L10n.bundle)
@@ -2421,8 +2658,8 @@ private enum ShortcutSettingsError: Error, Equatable {
             if let queue { onFeedback?(queue.isComplete ? .queueFinished(queue.entries.count) : (mode == .paste ? .queuePasteSent(queue.position, queue.entries.count) : .queueStep(queue.position, queue.entries.count))) }
         }
     }
-    func backInQueue() { guard !expireQueue() else { return }; queueGeneration += 1; queueDispatchPending = false; queue?.back(now: Date()) }
-    func cancelQueue() { queueGeneration += 1; queueDispatchPending = false; queue?.cancel(); queue = nil }
+    func backInQueue() { guard !expireQueue() else { return }; queueDispatchGeneration += 1; queueDispatchPending = false; queue?.back(now: Date()) }
+    func cancelQueue() { queueGeneration += 1; queueDispatchGeneration += 1; queueDispatchPending = false; queue?.cancel(); queue = nil }
     func moveSelection(_ id: UUID, offset: Int) {
         var ids = selectedItems.map(\.id); guard let index = ids.firstIndex(of: id), ids.indices.contains(index + offset) else { return }; ids.swapAt(index, index + offset); selectionOrder = ids
     }
@@ -2529,13 +2766,21 @@ private enum ShortcutSettingsError: Error, Equatable {
         if let stackID = activeCombinationStackID, !state.stacks.contains(where: { $0.id == stackID }) { return false }
         return activeCombinationItemIDs.isSubset(of: Set(state.items.map(\.id)))
     }
-    func copyCombination(token: UUID) {
-        guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return }
+    @discardableResult func copyCombination(token: UUID) -> Bool {
+        guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return false }
         _ = claimClipboard()
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(combinationPreview.utf8))])
+        let serializedBytes = pasteboardService.policy.serializedSize(payload)
         let written = pasteboardService.write(payload)
-        status = written ? String(localized: "Exact preview copied.", bundle: L10n.bundle) : String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
-        if written { onFeedback?(.copied) }
+        if written {
+            status = String(localized: "Exact preview copied.", bundle: L10n.bundle)
+            onFeedback?(.copied)
+        } else if let serializedBytes, serializedBytes > PasteboardService.maxOutboundBytes {
+            status = String(localized: "Preview exceeds the clipboard limit.", bundle: L10n.bundle)
+        } else {
+            status = String(localized: "Could not write preview to the clipboard.", bundle: L10n.bundle)
+        }
+        return written
     }
     func pasteCombination(token: UUID) {
         guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return }
@@ -2773,17 +3018,29 @@ private enum ShortcutSettingsError: Error, Equatable {
         Task { do {
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             guard let repository else { startupComplete = false; recoveryMessage = nil; await start(afterRecovery: true); return }
-            let snapshot = try await repository.load(now: Date())
+            let snapshot = try await repository.load(now: Date(), allowInteractiveKey: true)
             libraryReady = true
             recoveryMessage = nil
             apply(snapshot)
             guard recoveryMessage == nil else { return }
-            // Same callbacks as a successful startup: saved shortcuts return, capture stays paused.
+            // Same callbacks as a successful startup: saved shortcuts return, capture stays paused
+            // indefinitely until the user explicitly resumes (persisting pause and clearing any stale timed deadline).
+            if state.settings.captureEnabled && (state.settings.capturePaused != true || state.settings.pauseUntil != nil) {
+                let pausedSnapshot = try await repository.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = true }
+                apply(pausedSnapshot)
+                guard recoveryMessage == nil else { return }
+            }
             onSettingsChanged?(state.settings)
             onUpdatePreference?(effectiveUpdateChecksEnabled)
             explicitPause = true
             if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
             status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+        } catch let transition as RepositoryTransitionError {
+            libraryReady = true
+            apply(transition.snapshot)
+            onSettingsChanged?(state.settings)
+            onUpdatePreference?(effectiveUpdateChecksEnabled)
+            fail(transition.cause)
         } catch { fail(error) } }
     }
     private func prepareExportModal() {
@@ -2804,37 +3061,72 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func handleLifecycleSuspension(screenLocked locked: Bool = false) {
         if locked { screenLocked = true }
-        lifecycleSuspended = true; captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.suspend()
+        lifecycleSuspended = true; suspensionGeneration += 1; captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.suspend()
+        status = String(localized: "Capture paused while locked or asleep.", bundle: L10n.bundle)
+        let repo = repository
+        Task { await repo?.clearCachedKey() }
     }
     func handleScreenUnlocked() { screenLocked = false; resumeAfterWake() }
-    /// Wake and session activation never end a suspension while the screen is known to be locked.
+    /// Wake and session activation never end a suspension while the screen is known to be locked,
+    /// and never expose results until retention enforcement has completed.
     func resumeAfterWake() {
         guard !screenLocked, !screenLockProbe() else { return }
-        lifecycleSuspended = false
         let generation = captureControlGeneration
-        guard !editsLocked else { return }
-        Task { do { guard let repository else { return }; apply(try await repository.mutate { _ = $0.enforceRetention(now: Date()) }); if generation == captureControlGeneration { resumeIfPermitted() } } catch { fail(error) } }
+        let wakeSuspension = suspensionGeneration
+        guard !editsLocked else { lifecycleSuspended = false; return }
+        let ids = queue?.retainedIDs ?? []
+        Task {
+            do {
+                guard let repository else { lifecycleSuspended = false; return }
+                let snapshot = try await repository.mutate { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
+                guard wakeSuspension == suspensionGeneration, !screenLocked, !screenLockProbe(), !shuttingDown else { return }
+                lifecycleSuspended = false
+                apply(snapshot)
+                if generation == captureControlGeneration { resumeIfPermitted() }
+            } catch {
+                if wakeSuspension == suspensionGeneration { lifecycleSuspended = false }
+                fail(error)
+            }
+        }
     }
     private func tick() {
         expireQueue()
+        // Maintenance and timed-pause expiry never touch the vault while unreadable, storage-full
+        // recovery is active (so selection/settings stay stable while the user frees space),
+        // locked/asleep, or shutting down.
+        guard !editsLocked, recoveryMessage == nil, !lifecycleSuspended, !shuttingDown else { return }
         expireTimedPause()
-        // Maintenance never tries to write a library that can't be read.
-        guard !editsLocked else { return }
         let ids = queue?.retainedIDs ?? []
         perform { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
     }
     func expireTimedPause(now: Date = Date()) {
-        if let until = state.settings.pauseUntil, until <= now, recoveryMessage == nil { explicitPause = false; resumeCapture() }
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !explicitPause, recoveryMessage == nil,
+              let until = state.settings.pauseUntil, until <= now else { return }
+        captureControlGeneration += 1; let generation = captureControlGeneration
+        let expectedDeadline = until
+        Task {
+            guard let repository else { return }
+            do {
+                let snapshot = try await repository.mutate { state in
+                    guard state.settings.pauseUntil == expectedDeadline else { return }
+                    state.settings.pauseUntil = nil
+                    state.settings.capturePaused = false
+                }
+                apply(snapshot)
+                if generation == captureControlGeneration { resumeIfPermitted() }
+            } catch { fail(error) }
+        }
     }
     func shutdown() async {
         captureControlGeneration += 1; shuttingDown = true; invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
         // Allow any already-confirmed non-RAM-promoting settings write (such as switching to
         // RAM-only retention to clear recent history) and confirmed removals (snippet deletes,
-        // annotation clears) to complete before shutdown maintenance.
+        // annotation clears, confirmed deletes) to complete before shutdown maintenance.
         await waitForSettingsWrite()
         let removals = Array(pendingConfirmedRemovalTasks.values)
         for task in removals { await task.value }
         do { if let repository, !editsLocked { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
+        await repository?.clearCachedKey()
         if fixtureMode, let vaultDirectory { try? FileManager.default.removeItem(at: vaultDirectory) }
     }
 }

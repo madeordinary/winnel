@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a local-first improvement to Winnel
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Winnel is a native, encrypted, 100% local-first macOS clipboard workspace. Keep proposals aligned with our privacy boundaries (no telemetry, accounts, cloud lock-in, or global keystroke logging).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What workflow problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+    validations:
+      required: true
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy / permission considerations
+      placeholder: Does this require any macOS permission (Accessibility, etc.) or change what is stored?

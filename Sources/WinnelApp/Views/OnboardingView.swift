@@ -200,7 +200,7 @@ struct OnboardingView: View {
     /// Label leading, switch trailing, as in System Settings.
     private func switchRow(_ title: String, isOn: Binding<Bool>) -> some View {
         HStack {
-            Text(title).font(.system(size: 13))
+            Text(title).font(.system(size: 13)).accessibilityHidden(true)
             Spacer(minLength: 12)
             Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch)
         }

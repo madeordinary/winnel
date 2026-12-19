@@ -87,6 +87,11 @@ final class CaptureRaceTests: XCTestCase {
             board.declareTypes([.string, PasteboardService.ownMarker], owner: nil)
             board.setString("forbidden own fixture", forType: .string)
             let beforeForbidden = captured.count
+            if cadence == 250 {
+                XCTAssertGreaterThanOrEqual(beforeForbidden, 15, "Adaptive background polling must capture rapid 250ms copies reliably")
+            } else if cadence == 1250 {
+                XCTAssertGreaterThanOrEqual(beforeForbidden, 18, "1250ms cadence must capture reliably")
+            }
             try await Task.sleep(for: .milliseconds(1500))
             XCTAssertEqual(captured.count, beforeForbidden)
             print("CAPTURE_PROBE cadence_ms=\(cadence) produced=20 captured=\(beforeForbidden) misses=\(20-beforeForbidden) elapsed_s=\(Date().timeIntervalSince(started))")
@@ -457,5 +462,49 @@ final class CaptureRaceTests: XCTestCase {
         }
         XCTAssertEqual(markerProvider.requestCount, 0)
         withExtendedLifetime((markerItem, markerProvider)) {}
+    }
+
+    @MainActor func testBetweenPollExcludedAppActivationBlocksSubPollExclusionBypass() async {
+        let board = NSPasteboard(name: .init("winnel-intervening-excluded-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        var currentApp: (bundleIdentifier: String?, name: String?) = ("com.example.notes", "Notes")
+        var captured: [String] = []
+        let monitor = CaptureMonitor(
+            service: .init(pasteboard: board),
+            onCapture: { payload, _ in captured.append(payload.plainText ?? "") },
+            frontmostApplicationProvider: { currentApp }
+        )
+        monitor.exclusions = ["com.example.secretvault"]
+        monitor.enable()
+        defer { monitor.stop() }
+
+        // Simulate a brief App A -> Excluded App -> App A switch that occurred between polls.
+        monitor.recordActivatedApplication(bundleIdentifier: "com.example.secretvault")
+        currentApp = ("com.example.notes", "Notes")
+        board.clearContents()
+        board.setString("copied during brief excluded switch", forType: .string)
+        let secretCount = board.changeCount
+        monitor.poll()
+        monitor.poll()
+        await monitor.waitForPendingRead()
+
+        XCTAssertTrue(captured.isEmpty, "Intervening excluded app activation must suppress capture")
+        XCTAssertFalse(monitor.permitsSnippetClipboard(changeCount: secretCount, currentExclusions: monitor.exclusions))
+
+        // Codex H7 regression: an excluded app activating WHILE a read is already in flight
+        // must immediately cancel/invalidate that in-flight read even if frontmost returns to Notes.
+        currentApp = ("com.example.notes", "Notes")
+        monitor.resume()
+        let slowProvider = ChangingProvider(.replace)
+        let slowItem = NSPasteboardItem()
+        XCTAssertTrue(slowItem.setDataProvider(slowProvider, forTypes: [.string]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([slowItem]))
+        monitor.poll()
+        monitor.poll()
+        monitor.recordActivatedApplication(bundleIdentifier: "com.example.secretvault")
+        await monitor.waitForPendingRead()
+        XCTAssertTrue(captured.isEmpty, "Excluded activation during an in-flight read must prevent publication")
+        withExtendedLifetime((slowItem, slowProvider)) {}
     }
 }

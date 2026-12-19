@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Version | 1.5 — v0.2 Local Expansion roadmap (Waves 1–4, owner decision 2026-12-09); optional updates through Sparkle (1.4) and all v0.1 safety, encryption and release gates retained |
-| Readiness | v0.1 shipped (signed/notarized through v0.1.3); Wave 1 (`v0.2.0`) approved for implementation, Waves 2–4 planned |
+| Version | 1.6 — Trust & Stability Gate (`v0.2.1`), Two-Tier Opt-In Direct Paste, and Local Power Roadmap (`v0.3.0`–`v1.0.0`, owner decision 2026-12-18); optional updates through Sparkle (1.4) and all v0.1 safety, encryption and release gates retained |
+| Readiness | v0.1 shipped (signed/notarized through v0.1.3); Wave 1 (`v0.2.0`) implemented; `v0.2.1` trust/reliability/performance gate active before `v0.3.0` and later waves |
 | Owner | Made Ordinary |
 | Public name | Winnel by Made Ordinary — approved 2026-10-01. Final naming checks remain outstanding; see [naming review](docs/naming-review.md). |
 | Platform | Apple silicon Mac; deployment target macOS 14.0 |
@@ -53,9 +53,13 @@ A freshly opened palette appears on the display containing the pointer, falling 
 
 Outside v0.1: OCR, browser extensions, automatic source-page discovery, text expansion/templates, cloud or iCloud sync, shared libraries, generative AI, audio/video storage, automatic form filling, automatic submission and a notch surface. No calendar, microphone or screen recording access is required. Intel builds and an App Store edition are later decisions.
 
-Selected local-only items from that v0.1 exclusion list enter the **v0.2 Local Expansion** roadmap below under strict privacy and permission boundaries: explicit-copy local templates/snippets (Wave 1, never global auto-typing or keystroke monitoring), on-device Vision OCR (Wave 2, on-demand plus an opt-in background toggle off by default), an ephemeral floating drop shelf (Wave 3), and an opt-in top-edge/notch pill surface (Wave 4, off by default). Cloud or iCloud sync, accounts, telemetry, remote AI/inference, browser extensions, automatic source-page scraping, global text-expansion keylogging, audio/video storage, automatic form filling, automatic submission, and default Input Monitoring or Screen Recording permissions remain out of scope across v0.2.
+Selected local-only items from that v0.1 exclusion list enter the **v0.2–v1.0 Local Expansion** roadmap below under strict privacy and permission boundaries: explicit-copy local templates/snippets (`v0.2.0`, never global auto-typing or keystroke monitoring), configurable retention/storage limits and two-tier opt-in Direct Paste (`v0.3.0`), on-device Vision OCR (`v0.4.0`, on-demand plus an opt-in background toggle off by default), and an ephemeral floating drop shelf (`v0.5.0`). The optional top-edge/notch pill surface is deferred post-1.0. Cloud or iCloud sync, accounts, telemetry, remote AI/inference, browser extensions, automatic source-page scraping, global text-expansion keylogging, audio/video storage, automatic form filling, automatic submission, and default Input Monitoring or Screen Recording permissions remain out of scope through v1.0.
 
-Direct paste remains part of the release requirements for a documented supported-app set. A per-app manual fallback is normal. Failure to demonstrate a viable supported-app set blocks that release claim and requires a scope revision; it is not permission to silently remove the feature.
+Direct paste evolves to a **Two-Tier Opt-In** model in `v0.3.0` (amending the original v0.1 exact-build allowlist gate, which left production direct paste permanently empty):
+- **Tier 1 (Verified Safe Targets):** Standard focus/target validation (PID, window, non-secure field, non-terminal/password-manager denylist, explicit Accessibility permission, and irreversible focus-loss observer) without requiring fragile exact-build pinning for every app update.
+- **Tier 2 (Strict Allowlist Mode):** Optional high-security toggle restricting direct paste strictly to user-approved bundle identifiers and verified controls.
+
+Secure fields, terminals, password managers, changed focus, and unverified permissions still fail closed to Copy with a clear manual Command-V notice. Failure to demonstrate zero wrong-target dispatches blocks direct-paste release claims.
 
 ## 4. Native interface and everyday flows
 
@@ -155,16 +159,18 @@ Initial product budgets are targets to measure, not existing benchmark results. 
 
 Product validation uses voluntary dogfood feedback rather than installed analytics: a new user retrieves an earlier copy within three minutes, and repeated users find saved groups useful during at least one real weekly workflow. Record actual research results before making adoption claims.
 
-## 9. v0.2 Local Expansion roadmap
+## 9. Post-v0.2 Trust & Local Expansion roadmap
 
-Every wave of the v0.2 Local Expansion keeps all user content and expansion features **100% local and offline-only** using native macOS frameworks and Winnel's existing AES-GCM encrypted local vault. Optional Sparkle update checks (off by default, user-confirmed download/install) remain the sole optional network path. Zero cloud, accounts, telemetry, remote AI, global keylogging / Input Monitoring, or default Screen Recording permissions are added.
+Every wave keeps all user content and expansion features **100% local and offline-only** using native macOS frameworks and Winnel's AES-GCM encrypted local vault. Optional Sparkle update checks (off by default, user-confirmed download/install) remain the sole optional network path. Zero cloud, accounts, telemetry, remote AI, global keylogging / Input Monitoring, or default Screen Recording permissions are added through v1.0.
 
-| Wave | Target release | Scope and local-only boundary |
+| Milestone | Target release | Scope and local-only boundary |
 |---|---|---|
-| Wave 1 | `v0.2.0` | **Power Clipboard Actions, Notes/Tags, Quick Snippets & Atomic Copy & Pin.** Expanded deterministic local text transforms (grouped case/whitespace, line sort/dedupe, JSON pretty/minify, tracking-parameter URL cleaning, URL-to-Markdown link, Markdown stripping) with bounded inputs and untouched clipboard on failure. Optional encrypted per-item notes and `#tags` with explicit Save, tag filtering, exact `#tag` search, and optional inclusion in exports. Explicit-copy-only local Snippets/Templates supporting single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` (no global auto-typing; `{{clipboard}}` enforces strict plain-text-only reading, capture permission, all-item blocked-marker checks, settled non-excluded provenance when exclusions exist, and pre-write race recheck). Atomic Copy & Pin inside one FIFO repository transaction. |
-| Wave 2 | `v0.2.1` | **On-Device Vision OCR.** Apple `VNRecognizeTextRequest` (local on-device only, no model downloads). Always available on demand per image clip ("Extract Text" / "Copy Text from Image"), plus an opt-in background OCR indexing toggle (off by default) to protect idle CPU/battery budgets. Extracted OCR text obeys the same encryption, storage budget, and deletion rules as clip payloads. |
-| Wave 3 | `v0.2.2` | **Floating Drop Shelf / File Basket.** Ephemeral drag-and-drop staging shelf for files, images, and text clips kept in RAM by default (clears automatically on quit, lock, sleep, or user switch). Includes explicit one-click "Save to Stack" to persist staged references/items into the encrypted vault, plus local file-reference/drag-out ergonomics without reading arbitrary file contents into storage unless explicitly staged within capture limits. |
-| Wave 4 | `v0.2.3` | **Optional Notch / Top-Edge Pill Surface.** Opt-in compact top-edge / notch trigger and drop target (off by default) for built-in MacBook displays with notch geometry, respecting multi-display layouts, Reduce Motion, Increase Contrast, keyboard access, and VoiceOver. Never requires Screen Recording or Input Monitoring. |
+| Wave 1 (Shipped) | `v0.2.0` | **Power Clipboard Actions, Notes/Tags, Quick Snippets & Atomic Copy & Pin.** Expanded deterministic local text transforms, encrypted per-item notes and `#tags`, explicit-copy local Snippets (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), and atomic Copy & Pin inside one FIFO repository transaction. |
+| Phase 1 (Trust Gate) | `v0.2.1` | **Trust, Data Safety, Capture Reliability, Vault Speed & UI Polish.** Fix multi-item stack deletion retention bug, eliminate repeated decryption of unchanged payloads on `EncryptedVault.commit` + Keychain session caching, adaptive background capture polling (eliminating `NSApp.isActive` inversion), single-file Finder copy handling, exact two-step capacity preflight without destructive eviction, instant in-memory search, truthful partial-reset recovery, accessibility & localization fixes, CI workflow, and benchmark harness fixes. |
+| Phase 2 (Power Core) | `v0.3.0` | **Power User Parity.** Two-Tier Opt-In Direct Paste, configurable retention & capacity caps (up to 5,000 items / 90 days) backed by Storage Format v2 (binary manifest + split search index), fuzzy/subsequence ranking with match highlighting, snippet folders/arguments & interactive `⌘1–9` ergonomics, and Homebrew Cask distribution. |
+| Wave 2 | `v0.4.0` | **On-Device Vision OCR & Security Polish.** Apple `VNRecognizeTextRequest` (local on-device only, no model downloads — on-demand per image plus opt-in background toggle off by default), optional Touch ID / password vault lock, and regex/content ignore rules (API keys, private keys, JWTs). |
+| Wave 3 | `v0.5.0` | **Floating Drop Shelf, App Shortcuts & Ecosystem.** Ephemeral drag-and-drop staging shelf (RAM-only by default, clears on quit/lock/sleep/switch, one-click Save to Stack), App Intents / Shortcuts actions, rich HTML/syntax preview & code-block copy, and URL/regex smart auto-stacks. |
+| Post-1.0 (Deferred) | `> v1.0` | **Optional Notch / Top-Edge Pill Surface** and any future opt-in local-only surfaces (evaluated only after v1.0 core clipboard polish and accessibility/release gates are closed). |
 
 ## 10. Delivery plan and feasibility decisions
 

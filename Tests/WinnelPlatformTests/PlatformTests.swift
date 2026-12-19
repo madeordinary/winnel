@@ -386,4 +386,73 @@ final class PlatformTests: XCTestCase {
         board.clearContents(); board.writeObjects([concealed])
         if case .skipped(.marker) = service.readSnapshot() {} else { XCTFail("Concealed marker must take precedence over kind filter") }
     }
+
+    @MainActor func testSingleFileFinderCopyCapturesSingleReferenceAndSkipsRedundantTIFF() throws {
+        let board = NSPasteboard(name: .init("winnel-finder-single-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let service = PasteboardService(pasteboard: board)
+
+        // H10 regression: Finder copies a single file as fileURL + filename string + icon TIFF.
+        // Winnel must classify it as a pure file reference without failing on icon TIFF bytes.
+        let finderItem = NSPasteboardItem()
+        finderItem.setString("file:///synthetic/report.pdf", forType: .fileURL)
+        finderItem.setString("report.pdf", forType: .string)
+        finderItem.setData(Data("not-a-valid-icon-tiff".utf8), forType: .tiff)
+        board.clearContents(); XCTAssertTrue(board.writeObjects([finderItem]))
+        if case .captured(let payload, _) = service.readSnapshot() {
+            XCTAssertEqual(payload.fileReferences.count, 1)
+            XCTAssertEqual(payload.fileReferences.first?.urlString, "file:///synthetic/report.pdf")
+            XCTAssertTrue(payload.representations.isEmpty)
+            // Writing back must emit a single pasteboard item carrying both fileURL and ownMarker.
+            XCTAssertTrue(service.write(payload))
+            XCTAssertEqual(board.pasteboardItems?.count, 1)
+        } else {
+            XCTFail("Single-file Finder copy must capture as a file reference")
+        }
+
+        // Valid PNG + oversized uncompressed TIFF companion must skip redundant TIFF and succeed.
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 2, bitsPerComponent: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let cgImage = try XCTUnwrap(context.makeImage())
+        let pngData = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(pngData, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        var tightPolicy = CapturePolicy(); tightPolicy.byteLimit = 2_048
+        let tightService = PasteboardService(pasteboard: board, policy: tightPolicy)
+        let imgItem = NSPasteboardItem()
+        imgItem.setData(pngData as Data, forType: .png)
+        imgItem.setData(Data(repeating: 0x42, count: 4_096), forType: .tiff)
+        board.clearContents(); XCTAssertTrue(board.writeObjects([imgItem]))
+        if case .captured(let payload, _) = tightService.readSnapshot() {
+            XCTAssertEqual(payload.representations.map(\.type), ["public.png"])
+        } else {
+            XCTFail("Valid PNG companion should skip redundant uncompressed TIFF")
+        }
+    }
+
+    @MainActor func testLegacyPasswordManagerMarkersAndExpandedSafeRTFControls() {
+        let board = NSPasteboard(name: .init("winnel-legacy-markers-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let service = PasteboardService(pasteboard: board)
+        let policy = CapturePolicy()
+        for legacy in [
+            "com.agilebits.onepassword",
+            "com.apple.password",
+            "de.petermaurer.TransientPasteboardType",
+            "com.typeit4me.clipping",
+            "Pasteboard generator type",
+            "net.antelle.keeweb",
+            "com.nspasteboard.ConcealedType"
+        ] {
+            XCTAssertTrue(CapturePolicy.blockedMarkers.contains(legacy), "Expected \(legacy) to be in blockedMarkers")
+            board.declareTypes([.string, .init(legacy)], owner: nil)
+            board.setString("secret", forType: .string)
+            board.setData(Data(), forType: .init(legacy))
+            if case .skipped(.marker) = service.readSnapshot() {} else {
+                XCTFail("Expected \(legacy) to skip with .marker")
+            }
+        }
+        let cocoaRTF = Data("{\\rtf1\\ansi\\pardeftab720\\chcbpat2\\strokewidth0\\dn2 Hello Cocoa}".utf8)
+        XCTAssertEqual(policy.plainTextFromSafeRTF(cocoaRTF), "Hello Cocoa")
+    }
 }

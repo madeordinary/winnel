@@ -30,10 +30,26 @@ struct SettingsView: View {
     @State private var pendingRetention: Retention?
     private enum ClearAction: String, Identifiable { case recent, all, clipboard; var id: String { rawValue } }
     private static let captureLimitChoices: [Int] = [1 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024, 20 * 1024 * 1024]
-    private static let suggestedPrivacyApps: [(id: String, name: String)] = [
+    private static let alwaysSuggestedPrivacyApps: [(id: String, name: String)] = [
         ("com.apple.Passwords", "Passwords"),
         ("com.apple.keychainaccess", "Keychain Access")
     ]
+    private static let optionalInstalledPrivacyApps: [(id: String, name: String)] = [
+        ("com.1password.1password", "1Password"),
+        ("com.agilebits.onepassword7", "1Password 7"),
+        ("com.bitwarden.desktop", "Bitwarden"),
+        ("org.keepassxc.keepassxc", "KeePassXC"),
+        ("ch.protonmail.pass", "Proton Pass"),
+        ("com.dashlane.Dashlane", "Dashlane"),
+        ("com.strongboxsafe.mac", "Strongbox"),
+        ("in.sinew.Enpass-Desktop", "Enpass")
+    ]
+    private var suggestedPrivacyApps: [(id: String, name: String)] {
+        let installedOptional = Self.optionalInstalledPrivacyApps.filter {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.id) != nil
+        }
+        return Self.alwaysSuggestedPrivacyApps + installedOptional
+    }
     init(model: AppModel, initialSection: SettingsSection = .capture) {
         self.model = model
         section = initialSection
@@ -41,7 +57,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             if model.recoveryMessage != nil {
-                Section { RecoveryView(model: model) } header: { Text(String(localized: "Storage recovery", bundle: L10n.bundle)) }
+                Section { RecoveryView(model: model, isPrimarySurface: false, embedded: true) } header: { Text(String(localized: "Storage recovery", bundle: L10n.bundle)) }
             }
             Group { sectionContent }
                 // An unreadable library locks edits; a full one stays editable so space can be freed.
@@ -121,10 +137,13 @@ struct SettingsView: View {
                 if model.state.settings.excludedBundleIdentifiers.isEmpty { Text(String(localized: "No excluded apps.", bundle: L10n.bundle)).foregroundStyle(.secondary) }
                 HStack {
                     Button(String(localized: "Add App…", bundle: L10n.bundle), action: chooseExcludedApp)
-                    TextField(String(localized: "Or type a bundle identifier, e.g. com.example.app", bundle: L10n.bundle), text: $exclusion).labelsHidden().onSubmit(addExclusion)
+                    TextField(String(localized: "Or type a bundle identifier, e.g. com.example.app", bundle: L10n.bundle), text: $exclusion)
+                        .labelsHidden()
+                        .accessibilityLabel(String(localized: "Excluded app bundle identifier", bundle: L10n.bundle))
+                        .onSubmit(addExclusion)
                     Button(String(localized: "Add", bundle: L10n.bundle), action: addExclusion).disabled(exclusion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                let missingSuggested = Self.suggestedPrivacyApps.filter { !model.state.settings.excludedBundleIdentifiers.contains($0.id) }
+                let missingSuggested = suggestedPrivacyApps.filter { !model.state.settings.excludedBundleIdentifiers.contains($0.id) }
                 if !missingSuggested.isEmpty {
                     HStack(spacing: 8) {
                         Text(String(localized: "Quick exclude:", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
@@ -248,7 +267,7 @@ struct SettingsView: View {
             }
             Section {
                 Toggle(String(localized: "Check for updates automatically", bundle: L10n.bundle), isOn: setting(\.updateChecksEnabled))
-                LabeledContent(String(localized: "Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0")", bundle: L10n.bundle)) {
+                LabeledContent(String(localized: "Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1")", bundle: L10n.bundle)) {
                     Button(String(localized: "Check Now…", bundle: L10n.bundle)) { model.checkForUpdates() }.disabled(model.fixtureMode)
                 }
             } header: {
@@ -312,18 +331,29 @@ struct ClipboardAccessView: View {
                 if !compact { Label(String(localized: "Clipboard access available", bundle: L10n.bundle), systemImage: "checkmark.shield").font(.callout) }
             case .required:
                 Label(String(localized: "Clipboard access needs your permission", bundle: L10n.bundle), systemImage: "hand.raised").font(.headline)
-                Text(String(localized: "macOS requires a separate clipboard choice. Capture stays paused until access is available; Winnel does not import copies made while paused.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                Button(String(localized: "Request clipboard access", bundle: L10n.bundle)) { model.requestClipboardAccess() }
+                Text(String(localized: "macOS requires a separate clipboard choice. Choose Always Allow in Privacy & Security if automatic capture stays paused; Winnel does not import copies made while paused.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Button(String(localized: "Request clipboard access", bundle: L10n.bundle)) { model.requestClipboardAccess() }
+                    Button(String(localized: "Open System Settings", bundle: L10n.bundle)) { openPrivacySettings() }
+                    Button(String(localized: "Recheck access", bundle: L10n.bundle)) { model.refreshClipboardAccessStatus() }
+                }
             case .denied:
                 Label(String(localized: "Clipboard access denied — capture paused", bundle: L10n.bundle), systemImage: "hand.raised.slash").font(.headline)
                 Text(String(localized: "Review Winnel’s clipboard permission in System Settings if you want to capture new copies. Existing saved content remains available. Winnel cannot grant permission for you.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
                 HStack {
-                    Button(String(localized: "Open System Settings", bundle: L10n.bundle)) {
-                        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") { NSWorkspace.shared.open(url) }
-                    }
+                    Button(String(localized: "Open System Settings", bundle: L10n.bundle)) { openPrivacySettings() }
                     Button(String(localized: "Recheck access", bundle: L10n.bundle)) { model.refreshClipboardAccessStatus() }
                 }
             }
         }.accessibilityElement(children: .contain).accessibilityLabel(String(localized: "Clipboard permission", bundle: L10n.bundle))
+    }
+    private func openPrivacySettings() {
+        if let privacyURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy"),
+           NSWorkspace.shared.open(privacyURL) {
+            return
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }

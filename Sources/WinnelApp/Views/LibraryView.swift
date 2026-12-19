@@ -293,6 +293,7 @@ struct LibraryView: View {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary).accessibilityHidden(true)
                 TextField(scope == .snippets ? String(localized: "Filter snippets…", bundle: L10n.bundle) : String(localized: "Filter or #tag…", bundle: L10n.bundle), text: $model.librarySearchQuery)
                     .textFieldStyle(.plain).font(.system(size: 12.5)).frame(width: 150)
+                    .accessibilityLabel(scope == .snippets ? String(localized: "Filter snippets", bundle: L10n.bundle) : String(localized: "Filter library items", bundle: L10n.bundle))
                 if !model.librarySearchQuery.isEmpty {
                     Button { model.librarySearchQuery = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary) }
                         .buttonStyle(.plain).accessibilityLabel(String(localized: "Clear filter", bundle: L10n.bundle))
@@ -812,6 +813,7 @@ struct LibraryView: View {
                                 item: item,
                                 payload: model.previewPayload,
                                 thumbnailData: model.previewThumbnailData,
+                                thumbnailImage: model.previewThumbnailImage,
                                 thumbnailFinished: model.previewThumbnailFinished,
                                 linkAction: model.previewLinkAction,
                                 onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
@@ -1057,7 +1059,6 @@ private struct LibraryObserversModifier: ViewModifier {
                 model.selectedIDs = [id]; model.selectionOrder = [id]
                 inspectorVisible = true
                 model.libraryInspectedItemID = id
-                model.loadPreview(id)
             }
             .onChange(of: model.selectedIDs) { _, ids in
                 if let memberID, ids != [memberID] { self.memberID = nil }
@@ -1166,7 +1167,7 @@ private struct LibraryAlertsModifier: ViewModifier {
             .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: Binding(get: { unpinTargetItem != nil }, set: { if !$0 { unpinTargetItem = nil } })) {
                 Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { unpinTargetItem = nil }
                 Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) {
-                    if let item = unpinTargetItem { model.togglePin(item.id) }
+                    if let item = unpinTargetItem { model.setPinned(item.id, false, confirmedRemoval: true) }
                     unpinTargetItem = nil
                 }
             } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }

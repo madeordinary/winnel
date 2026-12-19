@@ -223,4 +223,111 @@ final class LibraryTests: XCTestCase {
         XCTAssertNil(state.snippets)
         XCTAssertTrue(state.effectiveSnippets.isEmpty)
     }
+
+    func testDeleteStackAndSetMembershipsReconcileAllReleasedYoungItemsInBatch() throws {
+        // C1 regression: releasing multiple still-young cleared items via deleteStack or
+        // setMemberships must preserve ALL eligible items instead of deleting items 2..N
+        // when enforceRetention runs per-item mid-loop.
+        var state = LibraryState()
+        let items = (0..<25).map { idx in
+            ClipboardItem(
+                copiedAt: now.addingTimeInterval(Double(-idx * 10)),
+                kind: .text,
+                textPreview: "young-item-\(idx)",
+                payloadByteCount: 16,
+                fingerprint: "fp-young-\(idx)"
+            )
+        }
+        state.items = items
+        let stack = try state.createStack(name: "Release Batch", itemIDs: items.reversed().map(\.id))
+        _ = state.clearRecent()
+        XCTAssertTrue(state.items.allSatisfy { !$0.isRecent })
+
+        // Preview count must match actual post-delete state (zero young items lost).
+        var simulated = state
+        let simulatedRemoved = simulated.deleteStack(stack, now: now)
+        XCTAssertTrue(simulatedRemoved.isEmpty)
+
+        let removed = state.deleteStack(stack, now: now)
+        XCTAssertTrue(removed.isEmpty, "No still-young item should be deleted when its stack is removed")
+        XCTAssertEqual(state.items.count, 25)
+        XCTAssertTrue(state.items.allSatisfy(\.isRecent))
+        XCTAssertEqual(state, simulated)
+
+        // Same invariant for setMemberships releasing a subset of still-young cleared items.
+        let stack2 = try state.createStack(name: "Subset Batch", itemIDs: items.map(\.id))
+        _ = state.clearRecent()
+        let keepOnlyFirstFive = items.prefix(5).map { StackMembership(itemID: $0.id) }
+        let removedBySet = try state.setMemberships(stack2, memberships: keepOnlyFirstFive, now: now)
+        XCTAssertTrue(removedBySet.isEmpty)
+        XCTAssertEqual(state.items.count, 25)
+        let releasedIDs = Set(items.dropFirst(5).map(\.id))
+        XCTAssertTrue(state.items.filter { releasedIDs.contains($0.id) }.allSatisfy(\.isRecent))
+    }
+
+    func testTextPreviewAndSearchTextAreBoundedInUTF8BytesForMultibyteScalars() {
+        // 4-byte emoji (500 characters = 2,000 UTF-8 bytes) and combining-mark cluster.
+        let emoji = String(repeating: "🎉", count: 5_000)
+        let item = ClipboardItem(copiedAt: now, kind: .text, textPreview: emoji, searchText: emoji, payloadByteCount: emoji.utf8.count, fingerprint: "fp-emoji")
+        XCTAssertLessThanOrEqual(item.textPreview.utf8.count, ClipboardItem.maxTextPreviewUTF8Bytes)
+        XCTAssertLessThanOrEqual(item.searchText.utf8.count, ClipboardItem.maxSearchTextUTF8Bytes)
+        XCTAssertEqual(item.searchTextTruncated, true)
+        XCTAssertTrue(item.mayNeedFullPayloadSearch)
+
+        // Short ASCII does not trigger full-payload search fallback.
+        let short = ClipboardItem(copiedAt: now, kind: .text, textPreview: "short ascii", searchText: "short ascii", payloadByteCount: 11, fingerprint: "fp-short")
+        XCTAssertNil(short.searchTextTruncated)
+        XCTAssertFalse(short.mayNeedFullPayloadSearch)
+    }
+
+    func testPlainSearchIgnoresBundleIDAndKindRawValueWhileHexColorMatchesHexClips() throws {
+        var state = LibraryState()
+        let safariItem = ClipboardItem(
+            copiedAt: now,
+            source: .init(bundleIdentifier: "com.apple.Safari", name: "Safari", confidence: .inferred),
+            kind: .text,
+            textPreview: "meeting notes",
+            payloadByteCount: 13,
+            fingerprint: "fp-safari"
+        )
+        let hexItem = ClipboardItem(
+            copiedAt: now.addingTimeInterval(-5),
+            kind: .text,
+            textPreview: "#FF5733",
+            payloadByteCount: 7,
+            fingerprint: "fp-hex"
+        )
+        var taggedItem = ClipboardItem(
+            copiedAt: now.addingTimeInterval(-10),
+            kind: .text,
+            textPreview: "brand palette",
+            payloadByteCount: 13,
+            fingerprint: "fp-tagged"
+        )
+        taggedItem.tags = ["ff5733"]
+        state.items = [safariItem, hexItem, taggedItem]
+
+        // Bundle ID ("apple") and internal kind rawValue ("text") must not pollute plain search.
+        XCTAssertTrue(state.search("apple").isEmpty)
+        XCTAssertTrue(state.search("text").isEmpty)
+        XCTAssertEqual(state.search("Safari").map(\.id), [safariItem.id])
+
+        // Literal HEX color query finds both exact tag matches and hex color clips.
+        XCTAssertEqual(Set(state.search("#FF5733").map(\.id)), Set([hexItem.id, taggedItem.id]))
+    }
+
+    func testClearRecentAndRetentionClearDanglingLastUserCopyID() throws {
+        var state = LibraryState()
+        let old = ClipboardItem(copiedAt: now.addingTimeInterval(-90_000), kind: .text, textPreview: "old", payloadByteCount: 3, fingerprint: "fp-old")
+        _ = try state.ingest(old, now: old.copiedAt)
+        XCTAssertEqual(state.lastUserCopyID, old.id)
+        _ = state.enforceRetention(now: now)
+        XCTAssertNil(state.lastUserCopyID)
+
+        let fresh = ClipboardItem(copiedAt: now, kind: .text, textPreview: "fresh", payloadByteCount: 5, fingerprint: "fp-fresh")
+        _ = try state.ingest(fresh, now: now)
+        XCTAssertEqual(state.lastUserCopyID, fresh.id)
+        _ = state.clearRecent()
+        XCTAssertNil(state.lastUserCopyID)
+    }
 }

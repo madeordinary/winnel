@@ -377,6 +377,7 @@ final class PalettePanel: NSPanel {
     }
     func showPalette() {
         guard NSApp.modalWindow == nil else { return }
+        model.monitor.pollNow()
         model.capturePaletteTarget()
         // Only a fresh opening starts a new session. Re-focusing a visible palette, or opening it
         // while a sheet still depends on the shared selection, keeps the user's query and selection.
@@ -442,6 +443,7 @@ final class PalettePanel: NSPanel {
     func dismissPalette(cancelPendingCopy: Bool = true) {
         stopWatchingForClickAway()
         model.clearDisplayedPaletteSnippets()
+        model.clearDisplayedPaletteItems()
         if cancelPendingCopy { model.cancelPendingClipboardAction() }
         model.palettePopoverActive = false
         model.palettePreviewVisible = false
@@ -597,7 +599,10 @@ final class PalettePanel: NSPanel {
         observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleScreenUnlocked(); self?.refreshMenu(); self?.refreshQueueHUD() } })
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateNow }; quitting = true; shortcuts.shutdown(); feedback.hide(); queueHUD.hide()
+        guard !quitting else { return .terminateNow }; quitting = true
+        stopWatchingForClickAway()
+        if let localKeys { NSEvent.removeMonitor(localKeys); self.localKeys = nil }
+        shortcuts.shutdown(); feedback.hide(); queueHUD.hide()
         Task { await model.shutdown(); NSApp.reply(toApplicationShouldTerminate: true) }; return .terminateLater
     }
 }

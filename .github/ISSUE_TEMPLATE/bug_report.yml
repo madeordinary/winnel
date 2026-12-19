@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a bug in Winnel without sharing private clipboard content
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy reminder:** Never paste real passwords, tokens, private clipboard entries, or `.sealed` vault files into a public issue. Use synthetic examples only.
+  - type: input
+    id: version
+    attributes:
+      label: Winnel version & build
+      placeholder: e.g. 0.2.1 (build 6)
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version & Mac architecture
+      placeholder: e.g. macOS 15.5, Apple silicon (M2)
+    validations:
+      required: true
+  - type: input
+    id: keyboard_display
+    attributes:
+      label: Keyboard layout & display setup (if relevant)
+      placeholder: e.g. US English, MacBook Pro + external 4K monitor
+  - type: input
+    id: diagnostic
+    attributes:
+      label: Recovery diagnostic code (if Recovery appeared)
+      description: Copy only the non-secret diagnostic code from Recovery › Details (for example `vault.keychain.read (OSStatus -25308)`).
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce (using synthetic content)
+      placeholder: |
+        1. Copy "hello world" in TextEdit
+        2. Press ⌥⌘V
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

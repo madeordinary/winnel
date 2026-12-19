@@ -22,11 +22,15 @@ enum WinnelStyle {
     static func bytes(_ count: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .binary) }
     /// The capture limit measures the encoded copy; Base64 encoding makes the original data about three quarters of it.
     static func captureLimitLabel(_ serializedLimit: Int) -> String { String(localized: "about \(bytes(serializedLimit / 4 * 3))", bundle: L10n.bundle) }
+    @MainActor private static let ageFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
     /// A coarse, static age keeps rows calm; the inspector shows the exact copy time.
-    static func age(_ date: Date, now: Date = Date()) -> String {
+    @MainActor static func age(_ date: Date, now: Date = Date()) -> String {
         guard now.timeIntervalSince(date) >= 60 else { return String(localized: "Just now", bundle: L10n.bundle) }
-        let formatter = RelativeDateTimeFormatter(); formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: now)
+        return ageFormatter.localizedString(for: date, relativeTo: now)
     }
     /// Selection and primary actions follow the accent colour the user chose in macOS (blue by
     /// default). Winnel's own blue stays on the app icon.

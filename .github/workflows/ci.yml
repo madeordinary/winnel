@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Offline Tests & Package Verification
+    # Requires macOS 26+ SDK (NSGlassEffectView) and Swift 6.2+/Xcode 26+.
+    runs-on: macos-26
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and verify toolchain
+        run: |
+          xcodebuild -version
+          xcrun swift --version
+
+      - name: Resolve pinned SwiftPM dependencies (network-enabled pre-step)
+        run: |
+          DEVELOPER_DIR="$(xcode-select -p)" xcrun swift package --disable-sandbox --scratch-path "$PWD/.build" resolve
+
+      - name: Run offline test suite (network-denied sandbox)
+        run: DEVELOPER_DIR="$(xcode-select -p)" bash scripts/test-offline.sh
+
+      - name: Check English localization catalog freshness
+        run: DEVELOPER_DIR="$(xcode-select -p)" bash scripts/update-localizations.sh --check
+
+      - name: Package and verify extracted archive (build-tree access denied)
+        run: |
+          DEVELOPER_DIR="$(xcode-select -p)" bash scripts/package.sh
+          DEVELOPER_DIR="$(xcode-select -p)" bash scripts/verify-package.sh

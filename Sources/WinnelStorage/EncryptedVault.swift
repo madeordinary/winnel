@@ -7,6 +7,7 @@ import Darwin
 public enum VaultError: Error, Equatable, Sendable {
     case keyUnavailable, invalidKey, corruptData, unsupportedVersion, unsafePath, busy
     case sizeLimit, storageLimit, missingPayload, immutablePayload, ioFailure, garbageCollectionFailed
+    case partialReset
 
     /// Stable, non-secret diagnostic code safe to display in Recovery Details without local paths.
     public var diagnosticCode: String {
@@ -23,6 +24,7 @@ public enum VaultError: Error, Equatable, Sendable {
         case .immutablePayload: "vault.immutablePayload"
         case .ioFailure: "vault.ioFailure"
         case .garbageCollectionFailed: "vault.garbageCollectionFailed"
+        case .partialReset: "vault.partialReset"
         }
     }
 }
@@ -51,24 +53,91 @@ public enum VaultCommitStage: Sendable { case beforePayloads, afterPayloads, bef
 
 public protocol VaultKeyProvider: Sendable {
     func key(createIfMissing: Bool) async throws -> Data?
+    func key(createIfMissing: Bool, allowInteraction: Bool) async throws -> Data?
+    func clearCache() async
+}
+
+public extension VaultKeyProvider {
+    func key(createIfMissing: Bool, allowInteraction: Bool) async throws -> Data? {
+        try await key(createIfMissing: createIfMissing)
+    }
+    func clearCache() async {}
 }
 
 public struct KeychainVaultKeyProvider: VaultKeyProvider {
+    private final class SessionKeyCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let buffer: UnsafeMutableRawPointer
+        private var hasKey = false
+        private var generation: UInt64 = 0
+        init() {
+            buffer = UnsafeMutableRawPointer.allocate(byteCount: 32, alignment: 1)
+            memset_s(buffer, 32, 0, 32)
+        }
+        deinit {
+            memset_s(buffer, 32, 0, 32)
+            buffer.deallocate()
+        }
+        func currentGeneration() -> UInt64 { lock.withLock { generation } }
+        func get() -> Data? {
+            lock.withLock {
+                guard hasKey else { return nil }
+                return Data(bytes: buffer, count: 32)
+            }
+        }
+        func set(_ data: Data, expectedGeneration: UInt64) {
+            guard data.count == 32 else { return }
+            lock.withLock {
+                guard generation == expectedGeneration else { return }
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        memcpy(buffer, base, 32)
+                        hasKey = true
+                    }
+                }
+            }
+        }
+        func clear() {
+            lock.withLock {
+                generation &+= 1
+                memset_s(buffer, 32, 0, 32)
+                hasKey = false
+            }
+        }
+    }
+
     public let service: String
+    private let cache = SessionKeyCache()
     public init(service: String = "org.madeordinary.winnel.storage") { self.service = service }
+    public func clearCache() async { cache.clear() }
     public func key(createIfMissing: Bool) async throws -> Data? {
-        let context = LAContext()
-        context.interactionNotAllowed = true
+        try await key(createIfMissing: createIfMissing, allowInteraction: false)
+    }
+    public func key(createIfMissing: Bool, allowInteraction: Bool) async throws -> Data? {
+        if allowInteraction {
+            // Explicit user Retry always refreshes from Keychain so an obsolete cached key
+            // can never mask a restored or updated Keychain entry.
+            cache.clear()
+        } else if let cached = cache.get(), cached.count == 32 {
+            return cached
+        }
+        let lookupGeneration = cache.currentGeneration()
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service, kSecAttrAccount as String: "vault-key",
-            kSecAttrSynchronizable as String: false, kSecUseAuthenticationContext as String: context]
+            kSecAttrSynchronizable as String: false]
         var read = query
         read[kSecReturnData as String] = true
         read[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !allowInteraction {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            read[kSecUseAuthenticationContext as String] = context
+        }
         var result: CFTypeRef?
         let status = SecItemCopyMatching(read as CFDictionary, &result)
         if status == errSecSuccess {
             guard let data = result as? Data, data.count == 32 else { throw VaultError.invalidKey }
+            cache.set(data, expectedGeneration: lookupGeneration)
             return data
         }
         guard status == errSecItemNotFound else { throw KeychainVaultError(operation: "read", status: status) }
@@ -77,12 +146,12 @@ public struct KeychainVaultKeyProvider: VaultKeyProvider {
         let randomStatus = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
         guard randomStatus == errSecSuccess else { throw KeychainVaultError(operation: "random", status: randomStatus) }
         var insert = query
-        insert.removeValue(forKey: kSecUseAuthenticationContext as String)
         insert[kSecValueData as String] = bytes
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let added = SecItemAdd(insert as CFDictionary, nil)
-        if added == errSecDuplicateItem { return try await key(createIfMissing: false) }
+        if added == errSecDuplicateItem { return try await key(createIfMissing: false, allowInteraction: allowInteraction) }
         guard added == errSecSuccess else { throw KeychainVaultError(operation: "add", status: added) }
+        cache.set(bytes, expectedGeneration: lookupGeneration)
         return bytes
     }
 }
@@ -106,7 +175,8 @@ public actor EncryptedVault {
     private let fd: Int32
     private var operationInProgress = false
     private static let header = Data([0x57, 0x4e, 0x4c, 1])
-    private static let overhead = 32
+    public static let sealOverhead = 32
+    private static let overhead = sealOverhead
 
     public init(directory: URL, keyProvider: any VaultKeyProvider = KeychainVaultKeyProvider(), limits: VaultLimits = .init(), failureInjector: (@Sendable (VaultCommitStage) throws -> Void)? = nil) throws {
         guard directory.isFileURL, limits.payloadBytes > 0, limits.payloadBytes <= Int.max - Self.overhead, limits.manifestBytes > 0, limits.manifestBytes <= Int.max - Self.overhead, limits.totalBytes > 0 else { throw VaultError.unsafePath }
@@ -123,7 +193,8 @@ public actor EncryptedVault {
     private func names() throws -> [String] {
         // Enumerate the held directory, never a substituted pathname.
         let duplicate = dup(fd)
-        guard duplicate >= 0, let stream = fdopendir(duplicate) else { throw VaultError.ioFailure }
+        guard duplicate >= 0 else { throw VaultError.ioFailure }
+        guard let stream = fdopendir(duplicate) else { close(duplicate); throw VaultError.ioFailure }
         rewinddir(stream)
         defer { closedir(stream) }
         var result: [String] = []
@@ -149,9 +220,53 @@ public actor EncryptedVault {
             return total + bytes
         }
     }
-    private func key(create: Bool) async throws -> SymmetricKey {
+    public func payloadFileSizes() throws -> (totalBytes: Int, manifestBytes: Int, payloadSizes: [UUID: Int]) {
         let existing = try names()
-        guard let data = try await provider.key(createIfMissing: create && existing.isEmpty) else { throw VaultError.keyUnavailable }
+        var total = 0
+        var manifestSize = 0
+        var payloadSizes: [UUID: Int] = [:]
+        for name in existing {
+            let bytes = try size(name)
+            guard bytes <= Int.max - total else { throw VaultError.storageLimit }
+            total += bytes
+            if name == "manifest.sealed" {
+                manifestSize = bytes
+            } else if name.hasSuffix(".sealed"), let id = UUID(uuidString: String(name.dropLast(7))) {
+                payloadSizes[id] = bytes
+            }
+        }
+        return (total, manifestSize, payloadSizes)
+    }
+    public func hasOrphanArtifacts(retaining: Set<UUID>) throws -> Bool {
+        let keep = Set(retaining.map(payloadName)).union(["manifest.sealed"])
+        for name in try names() where !keep.contains(name) {
+            if isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) {
+                return true
+            }
+        }
+        return false
+    }
+    /// Removes app-owned leftover stage files and unreferenced sealed payloads directly without
+    /// rewriting `manifest.sealed`, so orphan cleanup succeeds even when the vault is at capacity.
+    public func removeOrphanArtifacts(retaining: Set<UUID>) throws {
+        guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
+        defer { operationInProgress = false }
+        let keep = Set(retaining.map(payloadName)).union(["manifest.sealed"])
+        var removedAny = false
+        for name in try names() where !keep.contains(name) {
+            guard isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) else { continue }
+            _ = try size(name)
+            guard unlinkat(fd, name, 0) == 0 else { throw VaultError.garbageCollectionFailed }
+            removedAny = true
+        }
+        if removedAny {
+            guard fsync(fd) == 0 else { throw VaultError.garbageCollectionFailed }
+        }
+    }
+    public func clearCachedKey() async { await provider.clearCache() }
+    private func key(create: Bool, allowInteraction: Bool = false) async throws -> SymmetricKey {
+        let existing = try names()
+        guard let data = try await provider.key(createIfMissing: create && existing.isEmpty, allowInteraction: allowInteraction) else { throw VaultError.keyUnavailable }
         guard data.count == 32 else { throw VaultError.invalidKey }
         return SymmetricKey(data: data)
     }
@@ -188,21 +303,35 @@ public actor EncryptedVault {
         do { return try AES.GCM.open(AES.GCM.SealedBox(combined: data.dropFirst(4)), using: key, authenticating: Self.header + Data(role.utf8)) }
         catch { throw VaultError.corruptData }
     }
-    public func loadManifest() async throws -> Data? {
+    public func loadManifest(allowInteractiveKey: Bool = false) async throws -> Data? {
         guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
         defer { operationInProgress = false }
         let existing = try names()
         guard !existing.isEmpty else { return nil }
-        let secret = try await key(create: false)
+        let secret = try await key(create: false, allowInteraction: allowInteractiveKey)
         guard existing.contains("manifest.sealed") else { throw VaultError.corruptData }
-        return try unseal(read("manifest.sealed", bound: limits.manifestBytes + Self.overhead), role: "manifest", key: secret)
+        do {
+            return try unseal(read("manifest.sealed", bound: limits.manifestBytes + Self.overhead), role: "manifest", key: secret)
+        } catch VaultError.corruptData {
+            await provider.clearCache()
+            throw VaultError.corruptData
+        }
     }
-    public func readPayload(id: UUID) async throws -> Data {
+    public func readPayload(id: UUID, allowInteractiveKey: Bool = false) async throws -> Data {
         guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
         defer { operationInProgress = false }
-        let secret = try await key(create: false)
-        guard try names().contains(payloadName(id)) else { throw VaultError.missingPayload }
-        return try unseal(read(payloadName(id), bound: limits.payloadBytes + Self.overhead), role: payloadName(id), key: secret)
+        let secret = try await key(create: false, allowInteraction: allowInteractiveKey)
+        let name = payloadName(id)
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw errno == ENOENT ? VaultError.missingPayload : VaultError.ioFailure
+        }
+        do {
+            return try unseal(read(name, bound: limits.payloadBytes + Self.overhead), role: name, key: secret)
+        } catch VaultError.corruptData {
+            await provider.clearCache()
+            throw VaultError.corruptData
+        }
     }
     private func write(_ data: Data, name: String) throws {
         let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -220,43 +349,72 @@ public actor EncryptedVault {
         }
         guard success else { throw VaultError.ioFailure }
     }
-    public func commit(manifest: Data, newPayloads: [UUID: Data], retaining: Set<UUID>, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws {
+    public func commit(manifest: Data, newPayloads: [UUID: Data], retaining: Set<UUID>, allowInteractiveKey: Bool = false, isStillAuthorized: @Sendable () async -> Bool = { true }) async throws {
         guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
         defer { operationInProgress = false }
         guard manifest.count <= limits.manifestBytes, newPayloads.values.allSatisfy({ $0.count <= limits.payloadBytes }), Set(newPayloads.keys).isSubset(of: retaining) else { throw VaultError.sizeLimit }
-        let secret = try await key(create: true)
+        let secret = try await key(create: true, allowInteraction: allowInteractiveKey)
         guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
         let before = try names()
+        var beforeSizes: [String: Int] = [:]
+        beforeSizes.reserveCapacity(before.count)
+        var current = 0
         for name in before {
             guard name == "manifest.sealed" || isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) else { throw VaultError.unsafePath }
-            _ = try size(name)
+            let fileBytes = try size(name)
+            guard fileBytes <= Int.max - current else { throw VaultError.storageLimit }
+            current += fileBytes
+            beforeSizes[name] = fileBytes
         }
         if !before.isEmpty {
-            guard before.contains("manifest.sealed") else { throw VaultError.corruptData }
-            _ = try unseal(read("manifest.sealed", bound: limits.manifestBytes + Self.overhead), role: "manifest", key: secret)
+            guard beforeSizes["manifest.sealed"] != nil else { throw VaultError.corruptData }
+            do {
+                _ = try unseal(read("manifest.sealed", bound: limits.manifestBytes + Self.overhead), role: "manifest", key: secret)
+            } catch VaultError.corruptData {
+                await provider.clearCache()
+                throw VaultError.corruptData
+            }
         }
+        // Only read and authenticate an existing payload when `newPayloads` attempts to write
+        // the same UUID, preserving payload immutability without decrypting every unchanged
+        // payload on every commit. Size bounds are still enforced from stat results, and full
+        // payload authentication still runs on every readPayload.
         for id in retaining {
             let name = payloadName(id)
-            if before.contains(name) {
-                let old = try unseal(read(name, bound: limits.payloadBytes + Self.overhead), role: name, key: secret)
-                if let replacement = newPayloads[id], replacement != old { throw VaultError.immutablePayload }
+            if let existingBytes = beforeSizes[name] {
+                guard existingBytes <= limits.payloadBytes + Self.overhead else { throw VaultError.sizeLimit }
+                if let replacement = newPayloads[id] {
+                    do {
+                        let old = try unseal(read(name, bound: limits.payloadBytes + Self.overhead), role: name, key: secret)
+                        if replacement != old { throw VaultError.immutablePayload }
+                    } catch VaultError.corruptData {
+                        await provider.clearCache()
+                        throw VaultError.corruptData
+                    }
+                }
             } else if newPayloads[id] == nil { throw VaultError.missingPayload }
         }
-        let additions = newPayloads.filter { !before.contains(payloadName($0.key)) }
+        let additions = newPayloads.filter { beforeSizes[payloadName($0.key)] == nil }
         var extra = manifest.count + Self.overhead
         for payload in additions.values {
             let bytes = payload.count + Self.overhead
             guard bytes <= limits.totalBytes, extra <= limits.totalBytes - bytes else { throw VaultError.storageLimit }
             extra += bytes
         }
-        let current = try usageBytes()
         guard extra <= limits.totalBytes, current <= limits.totalBytes - extra else { throw VaultError.storageLimit }
         // Reserve space for a second copy of the next manifest. Otherwise a nearly full
         // vault could accept growth and later reject a shrinking deletion transaction.
         let manifestBytes = manifest.count + Self.overhead
         var finalBytes = manifestBytes
         for id in retaining {
-            let bytes = try additions[id].map { $0.count + Self.overhead } ?? size(payloadName(id))
+            let bytes: Int
+            if let added = additions[id] {
+                bytes = added.count + Self.overhead
+            } else if let existingBytes = beforeSizes[payloadName(id)] {
+                bytes = existingBytes
+            } else {
+                throw VaultError.missingPayload
+            }
             guard bytes <= limits.totalBytes, finalBytes <= limits.totalBytes - bytes else { throw VaultError.storageLimit }
             finalBytes += bytes
         }
@@ -321,15 +479,22 @@ public actor EncryptedVault {
         } catch { try? manager.removeItem(at: staging); throw error }
     }
     /// Explicit UI-confirmed reset removes active app artifacts, retaining the app key for later capture.
-    public func reset() throws {
+    /// If deletion fails after removing at least one file, throws `.partialReset` so Recovery never
+    /// falsely claims existing content was preserved.
+    public func reset() async throws {
         guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
         defer { operationInProgress = false }
+        await provider.clearCache()
         let files = try names()
         for name in files {
             guard name == "manifest.sealed" || isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) else { throw VaultError.unsafePath }
             _ = try size(name)
         }
-        for name in files { guard unlinkat(fd, name, 0) == 0 else { throw VaultError.ioFailure } }
-        guard fsync(fd) == 0 else { throw VaultError.ioFailure }
+        var removedAny = false
+        for name in files {
+            guard unlinkat(fd, name, 0) == 0 else { throw removedAny ? VaultError.partialReset : VaultError.ioFailure }
+            removedAny = true
+        }
+        guard fsync(fd) == 0 else { throw removedAny ? VaultError.partialReset : VaultError.ioFailure }
     }
 }

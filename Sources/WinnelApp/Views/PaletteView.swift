@@ -22,6 +22,7 @@ struct PaletteView: View {
     @FocusState private var searchFocused: Bool
     @FocusState private var gridFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Presentation: String, CaseIterable {
         case cards, list
@@ -124,7 +125,7 @@ struct PaletteView: View {
                 Divider().opacity(0.6)
                 HStack { closeButton; Spacer() }.padding(.leading, 16).padding(.trailing, 12).frame(minHeight: 44)
             } else {
-                if model.recoveryMessage != nil { RecoveryView(model: model).frame(maxWidth: .infinity, alignment: .leading); Divider() }
+                if model.recoveryMessage != nil { RecoveryView(model: model, isPrimarySurface: false).frame(maxWidth: .infinity, alignment: .leading); Divider() }
                 if model.clipboardAccessStatus != .allowed { ClipboardAccessView(model: model, compact: true).padding(14); Divider() }
                 HStack(spacing: 0) {
                     resultsArea.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -454,14 +455,24 @@ struct PaletteView: View {
     }
 
     @ViewBuilder private var resultsArea: some View {
-        if model.libraryScope == .snippets {
-            snippetsArea
-        } else if model.visibleItems.isEmpty {
-            emptyState
-        } else if presentation == .cards {
-            cardGrid
-        } else {
-            itemList
+        let displayedForShortcuts: [ClipboardItem] = {
+            guard model.libraryScope != .snippets, !model.visibleItems.isEmpty else { return [] }
+            return presentation == .cards ? model.visibleItems : sections.flatMap(\.items)
+        }()
+        Group {
+            if model.libraryScope == .snippets {
+                snippetsArea
+            } else if model.visibleItems.isEmpty {
+                emptyState
+            } else if presentation == .cards {
+                cardGrid
+            } else {
+                itemList
+            }
+        }
+        .onAppear { model.recordDisplayedPaletteItems(displayedForShortcuts) }
+        .onChange(of: displayedForShortcuts.prefix(9).map(\.id)) { _, _ in
+            model.recordDisplayedPaletteItems(displayedForShortcuts)
         }
     }
 
@@ -538,7 +549,10 @@ struct PaletteView: View {
                     .onAppear { gridColumns = cols }
                     .onChange(of: cols) { _, newCols in gridColumns = newCols }
                     .onChange(of: model.selectedSnippetID) { _, id in
-                        if let id { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
+                        if let id {
+                            if reduceMotion { proxy.scrollTo(id) }
+                            else { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
+                        }
                     }
                 }
             }
@@ -655,10 +669,15 @@ struct PaletteView: View {
                     guard canRunPaletteCommand, !visibleSelectedItems.isEmpty else { return .ignored }
                     primaryAction(); return .handled
                 }
-                .onAppear { gridColumns = cols }
+                .onAppear {
+                    gridColumns = cols
+                }
                 .onChange(of: cols) { _, newCols in gridColumns = newCols }
                 .onChange(of: visibleSelectedItems.first?.id) { _, id in
-                    if let id { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
+                    if let id {
+                        if reduceMotion { proxy.scrollTo(id) }
+                        else { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
+                    }
                 }
             }
         }
@@ -704,7 +723,12 @@ struct PaletteView: View {
             }
             .listStyle(.plain).scrollContentBackground(.hidden).padding(.horizontal, 6)
             .accessibilityLabel(String(localized: "Clipboard items. Hold Command to select several.", bundle: L10n.bundle))
-            .onChange(of: visibleSelectedItems.first?.id) { _, id in if let id { proxy.scrollTo(id) } }
+            .onChange(of: visibleSelectedItems.first?.id) { _, id in
+                if let id {
+                    if reduceMotion { proxy.scrollTo(id) }
+                    else { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
+                }
+            }
         }
     }
 
@@ -752,6 +776,7 @@ struct PaletteView: View {
                             item: item,
                             payload: model.previewPayload,
                             thumbnailData: model.previewThumbnailData,
+                            thumbnailImage: model.previewThumbnailImage,
                             thumbnailFinished: model.previewThumbnailFinished,
                             linkAction: model.previewLinkAction,
                             onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
@@ -882,14 +907,19 @@ struct PaletteView: View {
         }
         model.reconcilePaletteSelectionToVisible()
         let items = visibleSelectedItems
-        guard !items.isEmpty else { return }
+        if items.isEmpty {
+            if model.isAutoSelectPending, !model.visibleItems.isEmpty {
+                model.invokePrimaryPaletteAction()
+            }
+            return
+        }
         if items.count > 1 { model.startQueue(mode: .copy) } else { defaultAction() }
     }
 
     private func submit() {
         if model.libraryScope == .snippets {
             primaryAction()
-        } else if !visibleSelectedItems.isEmpty {
+        } else if !visibleSelectedItems.isEmpty || (model.isAutoSelectPending && !model.visibleItems.isEmpty) {
             primaryAction()
         }
     }
@@ -1067,7 +1097,7 @@ private struct PaletteSheetsModifier: ViewModifier {
             }
             .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: Binding(get: { unpinItem != nil }, set: { if !$0 { unpinItem = nil } })) {
                 Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { unpinItem = nil }
-                Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) { if let item = unpinItem { model.togglePin(item.id) }; unpinItem = nil }
+                Button(String(localized: "Unpin and remove", bundle: L10n.bundle), role: .destructive) { if let item = unpinItem { model.setPinned(item.id, false, confirmedRemoval: true) }; unpinItem = nil }
             } message: { Text(String(localized: "It has no other saved reference and is no longer kept in recent history, so unpinning removes it from Winnel.", bundle: L10n.bundle)) }
     }
 }
@@ -1157,6 +1187,7 @@ struct PayloadPreviewView: View {
     let item: ClipboardItem
     let payload: ClipPayload?
     let thumbnailData: Data?
+    var thumbnailImage: NSImage? = nil
     let thumbnailFinished: Bool
     var linkAction: PreviewLinkAction? = nil
     var onCopyColorFormat: ((ColorFormat) -> Void)? = nil
@@ -1166,7 +1197,7 @@ struct PayloadPreviewView: View {
         if let payload {
             if item.kind == .image {
                 Group {
-                    if let thumbnailData, let image = NSImage(data: thumbnailData) {
+                    if let image = thumbnailImage ?? thumbnailData.flatMap(NSImage.init(data:)) {
                         Image(nsImage: image).resizable().scaledToFit()
                             .frame(maxWidth: .infinity, maxHeight: 260)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1184,8 +1215,8 @@ struct PayloadPreviewView: View {
                             Image(nsImage: LocalIconCache.shared.fileIcon(displayName: file.displayName))
                                 .resizable().interpolation(.high).scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(file.displayName).font(.system(size: 13, weight: .semibold))
-                                Text(file.urlString).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                Text(WinnelStyle.displayText(file.displayName)).font(.system(size: 13, weight: .semibold))
+                                Text(WinnelStyle.displayText(file.urlString)).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                                 Text(file.availability.label).font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -1337,7 +1368,7 @@ struct CombinationSheet: View {
                 if isLoading && currentPreview.isEmpty { ProgressView(String(localized: "Preparing preview…", bundle: L10n.bundle)).frame(maxWidth: .infinity).padding(24) }
                 else { Text(currentPreview.isEmpty ? String(localized: "No compatible preview. Select text or links; Markdown links need a copied URL or an explicit stack association.", bundle: L10n.bundle) : currentPreview).font(.system(.body, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(12) }
             }.background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-            HStack { Button(String(localized: "Export preview…", bundle: L10n.bundle)) { model.exportCombination(token: token) }.disabled(currentPreview.isEmpty); Spacer(); Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }.keyboardShortcut(.cancelAction); if model.directPasteAvailable { Button(String(localized: "Paste preview", bundle: L10n.bundle)) { model.pasteCombination(token: token); dismiss() }.disabled(currentPreview.isEmpty) }; Button(String(localized: "Copy preview", bundle: L10n.bundle)) { model.copyCombination(token: token); dismiss() }.keyboardShortcut(.defaultAction).disabled(currentPreview.isEmpty) }
+            HStack { Button(String(localized: "Export preview…", bundle: L10n.bundle)) { model.exportCombination(token: token) }.disabled(currentPreview.isEmpty); Spacer(); Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }.keyboardShortcut(.cancelAction); if model.directPasteAvailable { Button(String(localized: "Paste preview", bundle: L10n.bundle)) { model.pasteCombination(token: token); dismiss() }.disabled(currentPreview.isEmpty) }; Button(String(localized: "Copy preview", bundle: L10n.bundle)) { if model.copyCombination(token: token) { dismiss() } }.keyboardShortcut(.defaultAction).disabled(currentPreview.isEmpty) }
         }.padding(24).frame(minWidth: 520, minHeight: 420)
     }
 }

@@ -21,4 +21,18 @@ final class LocalizationTests: XCTestCase {
             XCTAssertEqual(String(localized: "Saved stacks: \(count)", bundle: L10n.bundle), "Saved stacks: \(count)")
         }
     }
+    func testStringsdictPluralRulesFormatSingularAndPluralCorrectly() {
+        XCTAssertEqual(String(localized: "\(1) snippets", bundle: L10n.bundle), "1 snippet")
+        XCTAssertEqual(String(localized: "\(2) snippets", bundle: L10n.bundle), "2 snippets")
+        XCTAssertEqual(String(localized: "Pinned, \(1) items", bundle: L10n.bundle), "Pinned, 1 item")
+        XCTAssertEqual(String(localized: "Pinned, \(3) items", bundle: L10n.bundle), "Pinned, 3 items")
+        XCTAssertEqual(String(localized: "Queue complete: \(1) items copied", bundle: L10n.bundle), "Queue complete: 1 item copied")
+        XCTAssertEqual(String(localized: "Queue complete: \(2) items copied", bundle: L10n.bundle), "Queue complete: 2 items copied")
+        XCTAssertEqual(String(localized: "Queue complete: \(1) paste requests sent", bundle: L10n.bundle), "Queue complete: 1 paste request sent")
+        XCTAssertEqual(String(localized: "Queue complete: \(2) paste requests sent", bundle: L10n.bundle), "Queue complete: 2 paste requests sent")
+        XCTAssertEqual(String(localized: "All \(1) items copied. Back lets you copy one again.", bundle: L10n.bundle), "1 item copied. Back lets you copy it again.")
+        XCTAssertEqual(String(localized: "All \(2) items copied. Back lets you copy one again.", bundle: L10n.bundle), "All 2 items copied. Back lets you copy one again.")
+        XCTAssertEqual(String(localized: "Deleted \(1) items from all app locations.", bundle: L10n.bundle), "Deleted 1 item from all app locations.")
+        XCTAssertEqual(String(localized: "Deleted \(2) items from all app locations.", bundle: L10n.bundle), "Deleted 2 items from all app locations.")
+    }
 }

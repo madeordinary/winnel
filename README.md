@@ -49,7 +49,7 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 1. Download the latest `Winnel-x.y.z.dmg` from [Releases](https://github.com/madeordinary/winnel/releases/latest), open it, and drag **Winnel** into **Applications**.
 2. Launch Winnel. It lives in your menu bar (no Dock clutter).
 3. Complete the short setup window to turn clipboard capture on—capture starts off until you enable it.
-4. Open **Settings › Privacy** if you want Winnel to ignore specific apps (such as password managers), and **Settings › Shortcuts** if you want to customize or test your global shortcut (`⌥⌘V` by default on new installs).
+4. Open **Settings › Capture** if you want Winnel to ignore specific apps (such as password managers), and **Settings › Shortcuts** if you want to customize or test your global shortcut (`⌥⌘V` by default on new installs).
 
 ### 2. Find and reuse recent copies
 - Copy normally (`⌘C`) in any app.
@@ -65,10 +65,10 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
     - **Case & Whitespace:** `UPPERCASE`, `lowercase`, `Title Case`, `Trim Whitespace`, `Single Line`, `camelCase`, `snake_case`, `kebab-case`
     - **Lines:** `Sort Lines`, `Deduplicate Lines`
     - **JSON, Links & Markdown:** `Pretty JSON`, `Minify JSON`, `Clean URL (Remove Tracking)`, `URL to Markdown Link`, `Strip Markdown`
-- Copied color codes (`#HEX`, `rgb(...)`, `hsl(...)`) show color swatch cards with one-click **HEX**, **RGB**, **HSL**, and **CMYK** copy buttons.
+- Copied hex color codes (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) show color swatch cards with one-click **HEX**, **RGB**, **HSL**, and **CMYK** copy buttons.
 
 ### 4. Notes & `#tags`
-- Choose **Edit Note & Tags** from `⌘K`, the right-click menu, or the Library inspector to attach an encrypted local note and tags (separated by commas or spaces).
+- Choose **Edit Note & Tags** from `⌘K`, the right-click menu, or the Library inspector to attach an encrypted local note and tags (separated by commas, or space-separated `#tags`; spaces inside a comma-separated tag become hyphens).
 - Type **`#tagname`** in search for an exact tag match, or pick a tag from the **Tag** filter menu in the Palette or Library.
 - Adding a note or tag does **not** automatically pin a recent clip—pin it (`⌘P` or the **Pin Item** button in the editor) if you want to keep it permanently.
 
@@ -92,9 +92,9 @@ Download the latest **Winnel-x.y.z.dmg** from [Releases](https://github.com/made
 
 ## Status
 
-This is v0.2 (Wave 1 of the local-only v0.2 roadmap). The automated suite (275 tests, run with network access denied), the 801-key English localization check, the packaging checks, and 58 light/dark/accessibility synthetic renders pass, and earlier builds have been exercised natively with synthetic data. Full native checks of keyboard and VoiceOver use, the floating panel's focus and glass on each macOS version, and an observed end-to-end Sparkle update between two signed releases remain open. Direct paste into other apps stays off until specific apps are verified; Winnel copies and you press ⌘V.
+This is v0.2 (Wave 1 + Phase 1 hardening on the local-only roadmap). The automated offline test suite (run with network access denied), the English localization catalog check, the packaging checks, and 58 light/dark/accessibility synthetic renders pass, and earlier builds have been exercised natively with synthetic data. Full native checks of keyboard and VoiceOver use, the floating panel's focus and glass on each macOS version, and an observed end-to-end Sparkle update between two signed releases remain open. Direct paste into other apps stays off until specific apps are verified; Winnel copies and you press ⌘V.
 
-The [verification summary](docs/verification.md) and [requirement evidence](docs/requirement-evidence.md) record exactly what has and hasn't been observed. The [design direction](docs/ui-revamp.md) explains the interface choices.
+The [verification summary](docs/verification.md), [requirement evidence](docs/requirement-evidence.md), [comparison](docs/comparison.md), and [changelog](CHANGELOG.md) record what has and hasn't been observed. The [design direction](docs/ui-revamp.md) explains the interface choices, and [SECURITY.md](SECURITY.md) covers vulnerability reporting and release verification.
 
 ## Build from source
 
@@ -102,8 +102,8 @@ Requires Apple silicon and Xcode 27 (Swift 6.4, macOS 27 SDK). SwiftPM downloads
 
 ```sh
 bash scripts/test.sh          # or test-offline.sh to deny the test process network access
-bash scripts/build.sh         # ad-hoc signed development bundles in build/
-open build/Winnel.app
+bash scripts/build.sh         # ad-hoc signed development bundles in build/ (isolated org.madeordinary.winnel.dev vault)
+bash scripts/run-fixture.sh   # recommended safe contributor mode (named synthetic pasteboard & temp store)
 ```
 
 `DEVELOPER_DIR` is set per command; the global Xcode selection is unchanged. More scripts:

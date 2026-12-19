@@ -50,6 +50,14 @@ public struct LibraryState: Codable, Equatable, Sendable {
         }
         return wave1MetadataBytes <= ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes
     }
+    public var savedIDs: Set<UUID> {
+        var result = Set<UUID>()
+        for item in items where item.isPinned { result.insert(item.id) }
+        for stack in stacks {
+            for member in stack.memberships { result.insert(member.itemID) }
+        }
+        return result
+    }
     public func isSaved(_ id: UUID) -> Bool { items.contains { $0.id == id && $0.isPinned } || stacks.contains { $0.memberships.contains { $0.itemID == id } } }
     public var managedPayloadBytes: Int { items.reduce(0) { $0 + $1.payloadByteCount } }
     public var recentItems: [ClipboardItem] { items.filter(\.isRecent).sorted { $0.copiedAt > $1.copiedAt } }
@@ -58,7 +66,15 @@ public struct LibraryState: Codable, Equatable, Sendable {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty { return recentItems }
         if let exactTag = ClipboardAnnotationPolicy.exactTagQuery(from: query) {
-            return items.filter { $0.effectiveTags.contains(exactTag) }.sorted { $0.copiedAt > $1.copiedAt }
+            let tagMatches = items.filter { $0.effectiveTags.contains(exactTag) }.sorted { $0.copiedAt > $1.copiedAt }
+            // Preserve exact #tag-only search for regular tags, while allowing literal HEX color queries
+            // like `#FF5733` to match untagged color cards as well as any exact tag with that name.
+            guard ColorLiteral(hexLiteral: query) != nil else { return tagMatches }
+            let seen = Set(tagMatches.map(\.id))
+            let colorMatches = items.filter {
+                !seen.contains($0.id) && $0.searchText.localizedCaseInsensitiveContains(query)
+            }.sorted { $0.copiedAt > $1.copiedAt }
+            return tagMatches + colorMatches
         }
         let stackIDs = Set(stacks.filter { $0.name.localizedCaseInsensitiveContains(query) }.flatMap { $0.memberships.map(\.itemID) })
         return items.filter {
@@ -67,8 +83,6 @@ public struct LibraryState: Codable, Equatable, Sendable {
                 || ($0.note ?? "").localizedCaseInsensitiveContains(query)
                 || $0.effectiveTags.contains(where: { $0.localizedCaseInsensitiveContains(query) })
                 || ($0.source.name ?? "").localizedCaseInsensitiveContains(query)
-                || ($0.source.bundleIdentifier ?? "").localizedCaseInsensitiveContains(query)
-                || $0.kind.rawValue.localizedCaseInsensitiveContains(query)
         }.sorted { $0.copiedAt > $1.copiedAt }
     }
     public func searchSnippets(_ query: String) -> [SavedSnippet] {
@@ -177,10 +191,23 @@ public struct LibraryState: Codable, Equatable, Sendable {
             return .init(itemID: previousID, inserted: false, removedIDs: removed)
         }
         // Make space before insertion; deliberate saved items and active queue snapshots are protected.
-        for item in candidate.items.sorted(by: { $0.copiedAt < $1.copiedAt }) where candidate.managedPayloadBytes + incoming.payloadByteCount > settings.storageByteLimit {
-            if !candidate.isSaved(item.id) && !sessionRetainedIDs.contains(item.id) { candidate.items.removeAll { $0.id == item.id }; removed.insert(item.id) }
+        let saved = candidate.savedIDs
+        var totalBytes = candidate.managedPayloadBytes
+        if totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
+            var evictedIDs = Set<UUID>()
+            for item in candidate.items.sorted(by: { $0.copiedAt < $1.copiedAt }) where totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
+                if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) {
+                    evictedIDs.insert(item.id)
+                    totalBytes -= item.payloadByteCount
+                }
+            }
+            if !evictedIDs.isEmpty {
+                candidate.items.removeAll { evictedIDs.contains($0.id) }
+                removed.formUnion(evictedIDs)
+                if let last = candidate.lastUserCopyID, evictedIDs.contains(last) { candidate.lastUserCopyID = nil }
+            }
         }
-        guard candidate.managedPayloadBytes + incoming.payloadByteCount <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
+        guard totalBytes + incoming.payloadByteCount <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
         candidate.items.append(incoming)
         candidate.lastUserCopyID = incoming.id
         removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
@@ -188,25 +215,38 @@ public struct LibraryState: Codable, Equatable, Sendable {
         return .init(itemID: incoming.id, inserted: true, removedIDs: removed)
     }
     @discardableResult public mutating func enforceRetention(now: Date, sessionRetainedIDs: Set<UUID> = [], endingSession: Bool = false) -> Set<UUID> {
+        let saved = savedIDs
         for index in items.indices {
             let expired = settings.retention.duration.map { now.timeIntervalSince(items[index].copiedAt) >= $0 } ?? endingSession
             if expired { items[index].isRecent = false }
         }
-        let eligible = items.filter { $0.isRecent && !isSaved($0.id) }.sorted { $0.copiedAt > $1.copiedAt }
+        let eligible = items.filter { $0.isRecent && !saved.contains($0.id) }.sorted { $0.copiedAt > $1.copiedAt }
         let excess = Set(eligible.dropFirst(max(0, settings.recentLimit)).map(\.id))
         for index in items.indices where excess.contains(items[index].id) { items[index].isRecent = false }
-        var removed = Set(items.filter { !$0.isRecent && !isSaved($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id))
+        var removed = Set(items.filter { !$0.isRecent && !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id))
         items.removeAll { removed.contains($0.id) }
-        for item in items.sorted(by: { $0.copiedAt < $1.copiedAt }) where managedPayloadBytes > settings.storageByteLimit {
-            if !isSaved(item.id) && !sessionRetainedIDs.contains(item.id) { items.removeAll { $0.id == item.id }; removed.insert(item.id) }
+        var totalBytes = managedPayloadBytes
+        if totalBytes > settings.storageByteLimit {
+            var budgetEvicted = Set<UUID>()
+            for item in items.sorted(by: { $0.copiedAt < $1.copiedAt }) where totalBytes > settings.storageByteLimit {
+                if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) {
+                    budgetEvicted.insert(item.id)
+                    totalBytes -= item.payloadByteCount
+                }
+            }
+            if !budgetEvicted.isEmpty {
+                items.removeAll { budgetEvicted.contains($0.id) }
+                removed.formUnion(budgetEvicted)
+            }
         }
+        if let last = lastUserCopyID, removed.contains(last) { lastUserCopyID = nil }
         return removed
     }
-    @discardableResult public mutating func setPinned(_ id: UUID, _ pinned: Bool, now: Date) throws -> Set<UUID> {
+    @discardableResult public mutating func setPinned(_ id: UUID, _ pinned: Bool, now: Date, sessionRetainedIDs: Set<UUID> = []) throws -> Set<UUID> {
         guard let index = items.firstIndex(where: { $0.id == id }) else { throw LibraryError.missingItem }
         items[index].isPinned = pinned
-        var removed = reconcileReleased(id, now: now)
-        removed.formUnion(enforceRetention(now: now))
+        var removed = reconcileReleased(id, now: now, sessionRetainedIDs: sessionRetainedIDs)
+        removed.formUnion(enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
         return removed
     }
     @discardableResult public mutating func createStack(name: String, itemIDs: [UUID]) throws -> UUID {
@@ -246,32 +286,51 @@ public struct LibraryState: Codable, Equatable, Sendable {
         stacks[stackIndex].memberships = members
         return true
     }
-    public mutating func setMemberships(_ id: UUID, memberships: [StackMembership], now: Date) throws -> Set<UUID> {
+    public mutating func setMemberships(_ id: UUID, memberships: [StackMembership], now: Date, sessionRetainedIDs: Set<UUID> = []) throws -> Set<UUID> {
         guard let index = stacks.firstIndex(where: { $0.id == id }) else { throw LibraryError.missingStack }
         guard Set(memberships.map(\.itemID)).count == memberships.count else { throw LibraryError.invalidOrder }
         guard memberships.allSatisfy({ member in items.contains { $0.id == member.itemID } }) else { throw LibraryError.missingItem }
         let oldIDs = Set(stacks[index].memberships.map(\.itemID)); stacks[index].memberships = memberships
-        var removed = Set<UUID>(); for id in oldIDs.subtracting(memberships.map(\.itemID)) { removed.formUnion(reconcileReleased(id, now: now)) }; return removed
+        return reconcileReleased(oldIDs.subtracting(memberships.map(\.itemID)), now: now, sessionRetainedIDs: sessionRetainedIDs)
     }
-    @discardableResult public mutating func deleteStack(_ id: UUID, now: Date) -> Set<UUID> {
+    @discardableResult public mutating func deleteStack(_ id: UUID, now: Date, sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
         let ids = affectedItemIDs(stack: id); stacks.removeAll { $0.id == id }
-        var removed = Set<UUID>(); for itemID in ids { removed.formUnion(reconcileReleased(itemID, now: now)) }; return removed
+        return reconcileReleased(ids, now: now, sessionRetainedIDs: sessionRetainedIDs)
     }
     private func affectedItemIDs(stack id: UUID) -> [UUID] { stacks.first { $0.id == id }?.memberships.map(\.itemID) ?? [] }
-    private mutating func reconcileReleased(_ id: UUID, now: Date) -> Set<UUID> {
-        guard !isSaved(id), let index = items.firstIndex(where: { $0.id == id }) else { return [] }
-        let alive = settings.retention.duration.map { now.timeIntervalSince(items[index].copiedAt) < $0 } ?? true
-        items[index].isRecent = alive
-        return enforceRetention(now: now)
+    private mutating func reconcileReleased(_ id: UUID, now: Date, sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
+        reconcileReleased([id], now: now, sessionRetainedIDs: sessionRetainedIDs)
+    }
+    /// Restores recency for every released, non-saved item whose original copy timestamp is still
+    /// within the configured retention window BEFORE enforcing retention once across the batch.
+    private mutating func reconcileReleased<S: Sequence>(_ ids: S, now: Date, sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> where S.Element == UUID {
+        let released = Set(ids)
+        guard !released.isEmpty else { return [] }
+        let saved = savedIDs
+        var touchedAny = false
+        for index in items.indices {
+            let itemID = items[index].id
+            guard released.contains(itemID), !saved.contains(itemID) else { continue }
+            let alive = settings.retention.duration.map { now.timeIntervalSince(items[index].copiedAt) < $0 } ?? true
+            items[index].isRecent = alive
+            touchedAny = true
+        }
+        guard touchedAny else { return [] }
+        return enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs)
     }
     @discardableResult public mutating func clearRecent(sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
+        let saved = savedIDs
         for index in items.indices { items[index].isRecent = false }
-        let removed = Set(items.filter { !isSaved($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id)); items.removeAll { removed.contains($0.id) }; return removed
+        let removed = Set(items.filter { !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id))
+        items.removeAll { removed.contains($0.id) }
+        if let last = lastUserCopyID, removed.contains(last) { lastUserCopyID = nil }
+        return removed
     }
     /// Clears recency only on items whose `(id, copiedAt)` still matches the frozen confirmation
     /// snapshot (protecting pins, stacks, new copies, and consecutive re-copies of the same UUID).
     @discardableResult public mutating func clearRecent(matching approvedItems: [UUID: Date], sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
         guard !approvedItems.isEmpty else { return [] }
+        let saved = savedIDs
         var matchedIDs = Set<UUID>()
         for index in items.indices {
             let item = items[index]
@@ -280,13 +339,15 @@ public struct LibraryState: Codable, Equatable, Sendable {
                 matchedIDs.insert(item.id)
             }
         }
-        let removed = Set(items.filter { matchedIDs.contains($0.id) && !$0.isRecent && !isSaved($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id))
+        let removed = Set(items.filter { matchedIDs.contains($0.id) && !$0.isRecent && !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }.map(\.id))
         items.removeAll { removed.contains($0.id) }
+        if let last = lastUserCopyID, removed.contains(last) { lastUserCopyID = nil }
         return removed
     }
     /// RAM-only history keeps unsaved payloads within the session memory budget, oldest first.
     @discardableResult public mutating func trimUnsavedRAM(budget: Int) -> Set<UUID> {
-        let unsaved = items.filter { !isSaved($0.id) }
+        let saved = savedIDs
+        let unsaved = items.filter { !saved.contains($0.id) }
         var bytes = unsaved.reduce(0) { $0 + $1.payloadByteCount }
         var removed = Set<UUID>()
         for item in unsaved.sorted(by: { $0.copiedAt < $1.copiedAt }) where bytes > budget {
@@ -300,7 +361,12 @@ public struct LibraryState: Codable, Equatable, Sendable {
     @discardableResult public mutating func deleteAll() -> Set<UUID> { let ids = Set(items.map(\.id)); items.removeAll(); stacks.removeAll(); snippets = nil; lastUserCopyID = nil; return ids }
     public func persistentSnapshot() -> LibraryState {
         var snapshot = self
-        if settings.retention == .ramOnly { snapshot.items = items.filter { isSaved($0.id) }; for index in snapshot.items.indices { snapshot.items[index].isRecent = false }; snapshot.lastUserCopyID = nil }
+        if settings.retention == .ramOnly {
+            let saved = savedIDs
+            snapshot.items = items.filter { saved.contains($0.id) }
+            for index in snapshot.items.indices { snapshot.items[index].isRecent = false }
+            snapshot.lastUserCopyID = nil
+        }
         return snapshot
     }
 }

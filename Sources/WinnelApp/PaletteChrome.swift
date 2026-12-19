@@ -4,7 +4,7 @@ import SwiftUI
 /// The palette's frame: one glass surface on macOS 26 and later, the system popover material
 /// before that. Both follow Reduce Transparency and Increase Contrast automatically. Content
 /// inside it stays on solid surfaces, so there is never glass on glass.
-enum PaletteChrome {
+@MainActor enum PaletteChrome {
     static let cornerRadius: CGFloat = 24
 
     static func container(for content: NSView, cornerRadius: CGFloat = cornerRadius) -> NSView {
@@ -162,13 +162,28 @@ struct FeedbackPill: View {
     func update(visible: Bool) {
         guard visible else { hide(); return }
         let size = hosting.fittingSize
+        let wasVisible = panel?.isVisible == true
         let panel = self.panel ?? makePanel()
-        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
-        if let bounds = screen?.visibleFrame {
-            // Sit cleanly beneath FeedbackHUD's top-right slot so the two never overlap.
-            let width = max(size.width, 260)
-            let height = max(size.height, 46)
-            panel.setFrame(NSRect(x: bounds.maxX - width - 16, y: bounds.maxY - height - 62, width: width, height: height), display: false)
+        let width = max(size.width, 260)
+        let height = max(size.height, 46)
+        if wasVisible {
+            // Keep the HUD anchored on its current display/position while the queue advances so
+            // cursor movement onto another monitor never teleports the strip away.
+            var frame = panel.frame
+            let deltaW = width - frame.width
+            frame.origin.x -= deltaW
+            frame.size = NSSize(width: width, height: height)
+            if let bounds = panel.screen?.visibleFrame {
+                frame.origin.x = min(max(frame.origin.x, bounds.minX + 8), bounds.maxX - width - 8)
+                frame.origin.y = min(max(frame.origin.y, bounds.minY + 8), bounds.maxY - height - 8)
+            }
+            panel.setFrame(frame, display: false)
+        } else {
+            let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
+            if let bounds = screen?.visibleFrame {
+                // Sit cleanly beneath FeedbackHUD's top-right slot so the two never overlap.
+                panel.setFrame(NSRect(x: bounds.maxX - width - 16, y: bounds.maxY - height - 62, width: width, height: height), display: false)
+            }
         }
         panel.orderFrontRegardless()
     }
@@ -182,6 +197,7 @@ struct FeedbackPill: View {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.ignoresMouseEvents = false
+        panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.contentView = PaletteChrome.container(for: hosting, cornerRadius: 18)

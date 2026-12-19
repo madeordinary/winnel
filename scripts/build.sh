@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 # Xcode27 SwiftBuild stamps SDK14.0 here; native SwiftPM records the selected SDK correctly.
+# Fall back cleanly when running on older SwiftPM toolchains without `--build-system`.
 winnel_sdk_path=$(xcrun --sdk macosx --show-sdk-path)
 export CLANG_MODULE_CACHE_PATH="$PWD/.build/module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/module-cache"
@@ -12,7 +13,12 @@ source scripts/version.env
 # The reviewed EdDSA public key; its private half stays in the release operator's Keychain.
 sparkle_public_key="$(tr -d '[:space:]' < scripts/sparkle-public-key.txt)"
 # Release binaries carry no debug info: its symbol map would record absolute source and build paths.
-build_flags=(--build-system native --sdk "$winnel_sdk_path" --disable-sandbox -c "$configuration")
+build_flags=(--sdk "$winnel_sdk_path" --disable-sandbox -c "$configuration")
+if [ -n "${WINNEL_BUILD_SYSTEM:-}" ]; then
+  build_flags=(--build-system "$WINNEL_BUILD_SYSTEM" "${build_flags[@]}")
+elif xcrun swift build --help 2>&1 | grep -q -- '--build-system'; then
+  build_flags=(--build-system native "${build_flags[@]}")
+fi
 if [ "$configuration" = release ]; then build_flags+=(-debug-info-format none); fi
 xcrun swift build "${build_flags[@]}" --product Winnel
 xcrun swift build "${build_flags[@]}" --product WinnelFixture
@@ -55,7 +61,13 @@ for product in Winnel WinnelFixture; do
 <key>SUEnableSystemProfiling</key><false/>
 <key>SUShowReleaseNotes</key><false/>"
   fi
-  bundle_id="org.madeordinary.winnel"
+  # Development (debug) builds use an isolated bundle ID so launching build/Winnel.app never
+  # touches or upgrades a developer's production vault or Keychain item.
+  if [ "$configuration" = release ] || [ "${WINNEL_RELEASE_IDENTITY:-0}" = 1 ]; then
+    bundle_id="org.madeordinary.winnel"
+  else
+    bundle_id="org.madeordinary.winnel.dev"
+  fi
   agent_app='<true/>'
   if [ "$product" = WinnelFixture ]; then bundle_id="org.madeordinary.winnel.fixture"; agent_app='<false/>'; fi
   cat > "$app_path/Contents/Info.plist" <<PLIST

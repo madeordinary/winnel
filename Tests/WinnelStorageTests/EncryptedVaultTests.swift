@@ -225,4 +225,65 @@ extension EncryptedVaultTests {
         let manifest = try await vault.loadManifest()
         XCTAssertEqual(manifest, Data("committed".utf8))
     }
+
+    func testCommitDoesNotDecryptUnrelatedRetainedPayloadsAndStillEnforcesImmutability() async throws {
+        // C2 regression: committing a new item must NOT read/decrypt unrelated retained payload
+        // files (O(new payloads) instead of O(entire vault)), while colliding newPayloads[id]
+        // still authenticates the existing file and rejects overwrite with .immutablePayload,
+        // and readPayload still authenticates on read.
+        let url = try folder()
+        let vault = try EncryptedVault(directory: url, keyProvider: TestKeys())
+        let oldID = UUID()
+        let newID = UUID()
+        try await vault.commit(manifest: Data("m1".utf8), newPayloads: [oldID: Data("old payload".utf8)], retaining: [oldID])
+
+        // Flip a ciphertext byte in the unrelated retained payload file on disk.
+        let oldFile = url.appendingPathComponent(oldID.uuidString.lowercased() + ".sealed")
+        var tampered = try Data(contentsOf: oldFile)
+        tampered[tampered.count - 1] ^= 0xFF
+        try tampered.write(to: oldFile)
+
+        // Committing a DIFFERENT item succeeds because `commit` checks existence/size without
+        // decrypting unrelated retained payloads.
+        try await vault.commit(manifest: Data("m2".utf8), newPayloads: [newID: Data("new payload".utf8)], retaining: [oldID, newID])
+        let loadedNew = try await vault.readPayload(id: newID)
+        XCTAssertEqual(loadedNew, Data("new payload".utf8))
+
+        // Reading the tampered payload still authenticates and fails with .corruptData.
+        do {
+            _ = try await vault.readPayload(id: oldID)
+            XCTFail("Tampered payload must fail authentication on readPayload")
+        } catch { XCTAssertEqual(error as? VaultError, .corruptData) }
+
+        // Colliding write to an intact existing UUID still verifies immutability and throws .immutablePayload.
+        do {
+            try await vault.commit(manifest: Data("m3".utf8), newPayloads: [newID: Data("mutated".utf8)], retaining: [oldID, newID])
+            XCTFail("Mutating an existing payload UUID must throw .immutablePayload")
+        } catch { XCTAssertEqual(error as? VaultError, .immutablePayload) }
+    }
+
+    func testInteractiveKeyForwardingClearCacheAndPartialResetDiagnostic() async throws {
+        actor TrackingKeyProvider: VaultKeyProvider {
+            let secret = Data(repeating: 0x42, count: 32)
+            var interactions: [Bool] = []
+            var clearCount = 0
+            func key(createIfMissing: Bool) async throws -> Data? { secret }
+            func key(createIfMissing: Bool, allowInteraction: Bool) async throws -> Data? {
+                interactions.append(allowInteraction)
+                return secret
+            }
+            func clearCache() async { clearCount += 1 }
+        }
+        let provider = TrackingKeyProvider()
+        let vault = try EncryptedVault(directory: try folder(), keyProvider: provider)
+        try await vault.commit(manifest: Data("hello".utf8), newPayloads: [:], retaining: [])
+        _ = try await vault.loadManifest(allowInteractiveKey: false)
+        _ = try await vault.loadManifest(allowInteractiveKey: true)
+        await vault.clearCachedKey()
+        let interactions = await provider.interactions
+        let clears = await provider.clearCount
+        XCTAssertEqual(interactions, [false, false, true])
+        XCTAssertEqual(clears, 1)
+        XCTAssertEqual(VaultError.partialReset.diagnosticCode, "vault.partialReset")
+    }
 }

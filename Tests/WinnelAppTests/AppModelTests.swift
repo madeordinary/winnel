@@ -540,14 +540,15 @@ extension AppModelTests {
         let bytes = try XCTUnwrap(model.previewThumbnailData)
         let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
         let thumbnail = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        XCTAssertEqual(thumbnail.width, 256); XCTAssertEqual(thumbnail.height, 128)
+        XCTAssertEqual(thumbnail.width, 512); XCTAssertEqual(thumbnail.height, 256)
+        XCTAssertNotNil(model.previewThumbnailImage)
         XCTAssertTrue(model.previewThumbnailFinished)
         XCTAssertNotNil(model.previewPayload)
         await gate.arm(); model.loadPreview(image.id); await gate.waitUntilEntered()
-        XCTAssertNil(model.previewThumbnailData); XCTAssertFalse(model.previewThumbnailFinished)
+        XCTAssertNil(model.previewThumbnailData); XCTAssertNil(model.previewThumbnailImage); XCTAssertFalse(model.previewThumbnailFinished)
         model.handleLifecycleSuspension()
         await gate.release(); await model.waitForContentOperations()
-        XCTAssertNil(model.previewThumbnailData); XCTAssertNil(model.previewPayload)
+        XCTAssertNil(model.previewThumbnailData); XCTAssertNil(model.previewThumbnailImage); XCTAssertNil(model.previewPayload)
         XCTAssertFalse(model.previewThumbnailFinished)
         await model.shutdown()
     }
@@ -1388,9 +1389,18 @@ extension AppModelTests {
         await model.waitForCapture()
         try await settle { model.state.items.contains(where: { $0.textPreview == "copied during shortcut save" }) }
 
-        // If a non-shortcut settings edit paused capture and a shortcut-only edit supersedes it, capture still resumes.
+        // UI-only settings edits keep capture active without pausing.
         await gate.arm()
         model.updateSettings { $0.openPaletteAtPointer = true }
+        await gate.waitUntilEntered()
+        XCTAssertEqual(model.captureState, .active, "UI-only settings save must not pause capture")
+        await gate.release()
+        await model.waitForSettingsWrite()
+        XCTAssertEqual(model.captureState, .active)
+
+        // If a capture-affecting settings edit paused capture and a shortcut-only edit supersedes it, capture still resumes.
+        await gate.arm()
+        model.updateSettings { $0.retention = .sevenDays }
         await gate.waitUntilEntered()
         XCTAssertEqual(model.captureState, .paused)
         XCTAssertTrue(model.applyOpenShortcut(.palette))
@@ -2500,5 +2510,93 @@ extension AppModelTests {
         XCTAssertEqual(failingModel.recoveryDiagnostic, "vault.keychain.read (OSStatus -25308) (interaction disallowed)")
         XCTAssertTrue(failingModel.editsLocked)
         await failingModel.shutdown()
+    }
+
+    @MainActor func testPhase1RegressionsPauseUntilQueueDeadlockInstantSearchQuickInvokeAndPartialReset() async throws {
+        let gate = OperationBarrier()
+        let (model, repo, first) = try await controlledModel(payloadGate: gate)
+        defer { model.pasteboardService.pasteboard.releaseGlobally() }
+
+        // H13: typing searchQuery immediately populates visibleItems synchronously without blanking,
+        // and invokePrimaryPaletteAction acts on the first match right away even while autoSelectPending is true.
+        let second = try await addTextItem("unique-instant-match", to: model, repo: repo, copiedAt: Date().addingTimeInterval(2))
+        model.searchQuery = "unique-instant"
+        XCTAssertEqual(model.visibleItems.map(\.id), [second.id], "In-memory search must update visibleItems synchronously")
+        model.invokePrimaryPaletteAction()
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), "unique-instant-match")
+        model.searchQuery = ""
+        try await settle { model.visibleItems.count == 2 }
+
+        // M5: Cmd+1..9 uses displayedPaletteItemIDs snapshot even if live order shifts.
+        model.recordDisplayedPaletteItems([first, second])
+        model.quickInvokeVisibleItem(at: 0)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.pasteboard.string(forType: .string), "synthetic protected content")
+
+        // H7: changing selection (bumping queueGeneration) mid-dispatch must NOT deadlock queueDispatchPending,
+        // and deleting a queued item reconciles active queue instead of keeping stale entries.
+        let p1 = try await repo.payload(first.id)
+        let p2 = try await repo.payload(second.id)
+        model.queue = PasteQueue(entries: [.init(item: first, payload: p1), .init(item: second, payload: p2)], now: Date())
+        model.nextInQueue()
+        model.selectedIDs = [second.id]; model.selectionOrder = [second.id] // bumps queueGeneration
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.queue?.position, 1)
+        model.nextInQueue()
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.queue?.position, 2, "Second nextInQueue must not deadlock after selection change")
+
+        model.queue = PasteQueue(entries: [.init(item: first, payload: p1), .init(item: second, payload: p2)], now: Date())
+        let snap = try await repo.mutate { $0.deleteEverywhere(first.id) }
+        model.state = snap.state
+        // Deleting a queued item via repository update must cancel the active queue in apply().
+        let deletedQueue = PasteQueue(entries: [.init(item: first, payload: p1), .init(item: second, payload: p2)], now: Date())
+        model.queue = deletedQueue
+        model.deleteEverywhere(second.id)
+        try await settle { !model.state.items.contains(where: { $0.id == second.id }) }
+        XCTAssertNil(model.queue, "Deleting a queued item must cancel the active queue")
+
+        // H1: deleteAllData clears stale pauseUntil so timed-pause expiry can NEVER auto-resume capture.
+        model.enableCapture(); try await settle { model.captureState == .active }
+        model.pause(until: Date().addingTimeInterval(600))
+        try await settle { model.state.settings.pauseUntil != nil }
+        model.deleteAllData()
+        try await settle { model.state.items.isEmpty && model.state.settings.capturePaused == true && model.state.settings.pauseUntil == nil }
+        model.expireTimedPause(now: Date().addingTimeInterval(3_600))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(model.captureState, .paused, "Cleared pauseUntil after Erase Library must never auto-resume")
+
+        // H4: partialReset recovery state locks edits and exposes truthful diagnostic code.
+        XCTAssertEqual(AppModel.diagnosticText(for: VaultError.partialReset), "vault.partialReset")
+        XCTAssertTrue(AppModel.makesLibraryUnreadable(VaultError.partialReset))
+
+        // Codex M4 / Claude M-2: same-revision wake after suspension still refreshes active Library search.
+        let wakeItem = try await addTextItem("wake-search-target", to: model, repo: repo, copiedAt: Date().addingTimeInterval(5))
+        model.librarySearchQuery = "wake-search"
+        try await settle { model.librarySearchMatchIDs == [wakeItem.id] }
+        model.handleLifecycleSuspension(screenLocked: true)
+        XCTAssertTrue(model.librarySearchMatchIDs.isEmpty)
+        model.handleScreenUnlocked()
+        try await settle { !model.isLifecycleSuspended && model.librarySearchMatchIDs == [wakeItem.id] }
+        XCTAssertEqual(model.librarySearchMatchIDs, [wakeItem.id])
+
+        // Codex H9: Quick Copy refuses a stale displayedPaletteItemIDs entry that is no longer visible under active filters.
+        model.recordDisplayedPaletteItems([wakeItem])
+        model.kindFilter = .image
+        XCTAssertTrue(model.visibleItems.isEmpty)
+        let beforeQuick = model.pasteboardService.changeCount
+        model.quickInvokeVisibleItem(at: 0)
+        await model.waitForContentOperations()
+        XCTAssertEqual(model.pasteboardService.changeCount, beforeQuick, "Cmd+1 must never invoke a filtered-out invisible item")
+        model.kindFilter = nil
+
+        // Codex H2/R2: disableCapture drains on shutdown AND survives immediate lock suspension.
+        model.enableCapture(); try await settle { model.captureState == .active }
+        model.disableCapture()
+        model.handleLifecycleSuspension(screenLocked: true)
+        await model.shutdown()
+        let afterShutdown = try await repo.mutate { _ in }
+        XCTAssertFalse(afterShutdown.state.settings.captureEnabled, "Disable Capture must persist through lock and immediate shutdown")
     }
 }

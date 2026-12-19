@@ -21,6 +21,14 @@ test "$(/usr/libexec/PlistBuddy -c 'Print SUFeedURL' "$plist")" = "https://githu
 for key in SURequireSignedFeed SUVerifyUpdateBeforeExtraction; do test "$(/usr/libexec/PlistBuddy -c "Print $key" "$plist")" = true; done
 for key in SUEnableAutomaticChecks SUAllowsAutomaticUpdates SUEnableSystemProfiling; do test "$(/usr/libexec/PlistBuddy -c "Print $key" "$plist")" = false; done
 if /usr/bin/otool -l "$winnel_app/Contents/MacOS/Winnel" | grep -A2 LC_RPATH | grep -q "$PWD/.build"; then echo "Build-tree rpath found" >&2; exit 1; fi
+# Verify Mach-O minimum deployment target and SDK metadata (catches SwiftBuild SDK 14.0 stamping regression).
+vtool_out="$(xcrun vtool -show-build "$winnel_app/Contents/MacOS/Winnel")"
+echo "$vtool_out" | grep -qE 'minos 14\.0' || { echo "Expected minos 14.0 in Mach-O build version:" >&2; echo "$vtool_out" >&2; exit 1; }
+installed_sdk="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)"
+stamped_sdk="$(echo "$vtool_out" | awk '/sdk / {print $2; exit}' | cut -d. -f1)"
+if [ -n "$installed_sdk" ] && [ -n "$stamped_sdk" ] && [ "$installed_sdk" -gt 14 ] && [ "$stamped_sdk" -le 14 ]; then
+  echo "Unexpected Mach-O SDK stamp ($stamped_sdk) on SDK $installed_sdk host" >&2; echo "$vtool_out" >&2; exit 1
+fi
 # Shipped files must not record local paths such as a user name, checkout or temporary folder.
 # grep exits 1 only when it read everything and found nothing; a match or a read error fails.
 scan=0; LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$winnel_app" >&2 || scan=$?

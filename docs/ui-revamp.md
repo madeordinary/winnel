@@ -108,5 +108,15 @@ Reviewed 2026-12-02. The owner asked for a more modern, Apple-like look and a re
 | Standard Mac containers adopt the current system look automatically. | Library on a split view with an inspector and bridged toolbar; Settings as toolbar tabs with grouped forms. |
 | Confirmations in a status line are easy to miss. | A short pop-up under the menu bar for Winnel's own copies, without clipboard content. |
 
-The palette groups results by day in the same order the arrow keys follow, shows tinted type tiles, keeps exact copy time and source attribution in the preview, and puts every former "More" action, including Review Selection Order and the disabled-Combine explanation, in a ⌘K list. Selection follows the macOS accent colour; Winnel's blue stays on the icon. A floating queue card was designed but deferred until native focus and VoiceOver checks pass; the menu bar count and the in-window queue strip cover the queue meanwhile. Thumbnails, numbered quick copy and drag reordering remain v0.2 candidates.
+The palette groups results by day in the same order the arrow keys follow, shows tinted type tiles, keeps exact copy time and source attribution in the preview, and puts every former "More" action, including Review Selection Order and the disabled-Combine explanation, in a ⌘K list. Selection follows the macOS accent colour; Winnel's blue stays on the icon.
+
+## v0.1.2–v0.2.0 Card-first update (2026-12-06 – 2026-12-10)
+
+Building on the Liquid Glass frame and system-accent palette, `v0.1.2` (`18ad118`) and `v0.2.0` (`6507431`) shipped the previously deferred capabilities while preserving offline privacy boundaries:
+
+- **Card-first Quick Palette & unified Library:** Visual type-tailored cards (with List toggle), top collection pill bar (Pinned, History, All, Snippets, Saved Stacks), right-hand `HStack` inspector, `⌘1`–`⌘9` quick copy, `⌘Y` on-demand preview, and internal drag-and-drop stack reordering (`org.madeordinary.winnel.item-drag-id` + per-launch nonce).
+- **Bounded RAM-only thumbnails & floating Queue HUD:** Image cards load bounded RAM-only LRU thumbnails (max 24 / 12 MiB decoded, cleared on lock/delete/shutdown), and the optional content-free `QueueHUD` floats beneath the menu bar without stealing focus.
+- **Wave 1 local power workflows:** 15 deterministic local text transforms, encrypted per-item notes & `#tags`, explicit-copy local Snippets (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{clipboard}}`), and atomic FIFO Copy & Pin.
+
+Live native acceptance (keyboard, VoiceOver, IME, non-US layouts, drag-and-drop, and macOS 14–26 runtime) remains an open verification gate tracked in [verification.md](verification.md).
 

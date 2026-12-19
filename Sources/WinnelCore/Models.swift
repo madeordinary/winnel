@@ -421,6 +421,11 @@ public struct SavedSnippet: Identifiable, Codable, Equatable, Sendable {
 }
 
 public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
+    public static let maxTextPreviewCharacters = 512
+    public static let maxTextPreviewUTF8Bytes = 1_024
+    public static let maxSearchTextCharacters = 16_384
+    public static let maxSearchTextUTF8Bytes = 16_384
+
     public var id: UUID
     public var copiedAt: Date
     public var source: SourceApplication
@@ -434,10 +439,58 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     // Optional fields preserve decoding of existing v1 manifests without rewriting unchanged ciphertext.
     public var note: String?
     public var tags: [String]?
+    public var searchTextTruncated: Bool?
     public var effectiveTags: [String] { tags ?? [] }
     public var hasAnnotations: Bool { (note?.isEmpty == false) || !(tags?.isEmpty ?? true) }
-    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, note: String? = nil, tags: [String]? = nil) {
-        self.id = id; self.copiedAt = copiedAt; self.source = source; self.kind = kind; self.textPreview = String(textPreview.prefix(512)); self.searchText = String((searchText ?? textPreview).prefix(16_384)); self.payloadByteCount = max(0, payloadByteCount); self.fingerprint = fingerprint; self.isPinned = isPinned; self.isRecent = isRecent; self.note = note; self.tags = tags
+    /// Fast O(1) UTF-8 check for whether full-payload search fallback may be needed (avoiding O(n) Character count).
+    public var mayNeedFullPayloadSearch: Bool {
+        searchTextTruncated == true || searchText.utf8.count >= Self.maxSearchTextUTF8Bytes
+    }
+
+    public static func boundedUTF8(_ text: String, maxUTF8Bytes: Int, maxCharacters: Int) -> (text: String, truncated: Bool) {
+        if text.utf8.count <= maxUTF8Bytes && text.utf8.count <= maxCharacters {
+            return (text, false)
+        }
+        var out = String()
+        out.reserveCapacity(min(text.utf8.count, maxUTF8Bytes))
+        var bytes = 0
+        var chars = 0
+        for character in text {
+            let charBytes = character.utf8.count
+            if chars >= maxCharacters || bytes + charBytes > maxUTF8Bytes {
+                if bytes == 0 && charBytes > maxUTF8Bytes {
+                    // Single grapheme cluster packed with combining marks exceeds byte cap: slice by scalar.
+                    for scalar in character.unicodeScalars {
+                        let sb = scalar.utf8.count
+                        if bytes + sb > maxUTF8Bytes { break }
+                        out.unicodeScalars.append(scalar)
+                        bytes += sb
+                    }
+                }
+                return (out, true)
+            }
+            out.append(character)
+            bytes += charBytes
+            chars += 1
+        }
+        return (out, false)
+    }
+
+    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil) {
+        self.id = id
+        self.copiedAt = copiedAt
+        self.source = source
+        self.kind = kind
+        self.textPreview = Self.boundedUTF8(textPreview, maxUTF8Bytes: Self.maxTextPreviewUTF8Bytes, maxCharacters: Self.maxTextPreviewCharacters).text
+        let boundedSearch = Self.boundedUTF8(searchText ?? textPreview, maxUTF8Bytes: Self.maxSearchTextUTF8Bytes, maxCharacters: Self.maxSearchTextCharacters)
+        self.searchText = boundedSearch.text
+        self.searchTextTruncated = searchTextTruncated ?? (boundedSearch.truncated ? true : nil)
+        self.payloadByteCount = max(0, payloadByteCount)
+        self.fingerprint = fingerprint
+        self.isPinned = isPinned
+        self.isRecent = isRecent
+        self.note = note
+        self.tags = tags
     }
 }
 public struct StackMembership: Codable, Equatable, Sendable {

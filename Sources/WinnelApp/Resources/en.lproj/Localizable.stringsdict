@@ -18,5 +18,101 @@
 			<string>%lld items</string>
 		</dict>
 	</dict>
+	<key>%lld snippets</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>lld</string>
+			<key>one</key>
+			<string>%lld snippet</string>
+			<key>other</key>
+			<string>%lld snippets</string>
+		</dict>
+	</dict>
+	<key>Pinned, %lld items</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>lld</string>
+			<key>one</key>
+			<string>Pinned, %lld item</string>
+			<key>other</key>
+			<string>Pinned, %lld items</string>
+		</dict>
+	</dict>
+	<key>Queue complete: %lld items copied</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>lld</string>
+			<key>one</key>
+			<string>Queue complete: %lld item copied</string>
+			<key>other</key>
+			<string>Queue complete: %lld items copied</string>
+		</dict>
+	</dict>
+	<key>Queue complete: %lld paste requests sent</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>lld</string>
+			<key>one</key>
+			<string>Queue complete: %lld paste request sent</string>
+			<key>other</key>
+			<string>Queue complete: %lld paste requests sent</string>
+		</dict>
+	</dict>
+	<key>All %lld items copied. Back lets you copy one again.</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>lld</string>
+			<key>one</key>
+			<string>%lld item copied. Back lets you copy it again.</string>
+			<key>other</key>
+			<string>All %lld items copied. Back lets you copy one again.</string>
+		</dict>
+	</dict>
+	<key>Deleted %lld items from all app locations.</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@count@</string>
+		<key>count</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>lld</string>
+			<key>one</key>
+			<string>Deleted %lld item from all app locations.</string>
+			<key>other</key>
+			<string>Deleted %lld items from all app locations.</string>
+		</dict>
+	</dict>
 </dict>
 </plist>

@@ -85,6 +85,7 @@
 "Capture on" = "Capture on";
 "Capture paused" = "Capture paused";
 "Capture paused until you resume." = "Capture paused until you resume.";
+"Capture paused while locked or asleep." = "Capture paused while locked or asleep.";
 "Capture paused: action or storage failed." = "Capture paused: action or storage failed.";
 "Capture paused: clipboard access is denied in macOS. Review access in Settings." = "Capture paused: clipboard access is denied in macOS. Review access in Settings.";
 "Capture paused: clipboard access needs your choice. Request access in Settings." = "Capture paused: clipboard access needs your choice. Request access in Settings.";
@@ -202,6 +203,7 @@
 "Copy to Clipboard" = "Copy to Clipboard";
 "Copy, Paste and Export use this exact preview. Original items stay unchanged." = "Copy, Paste and Export use this exact preview. Original items stay unchanged.";
 "Could not open that link." = "Could not open that link.";
+"Could not write preview to the clipboard." = "Could not write preview to the clipboard.";
 "Create a new local snippet template" = "Create a new local snippet template";
 "Create a saved stack" = "Create a saved stack";
 "Create a saved stack or snippet" = "Create a saved stack or snippet";
@@ -272,6 +274,7 @@
 "Exact preview paste request sent. Consumption is unconfirmed." = "Exact preview paste request sent. Consumption is unconfirmed.";
 "Examples added" = "Examples added";
 "Exclude" = "Exclude";
+"Excluded app bundle identifier" = "Excluded app bundle identifier";
 "Existing content is preserved. Try again." = "Existing content is preserved. Try again.";
 "Export" = "Export";
 "Export %lld selected items and %lld image assets into a new folder." = "Export %lld selected items and %lld image assets into a new folder.";
@@ -294,13 +297,16 @@
 "Filter by content type" = "Filter by content type";
 "Filter by source app" = "Filter by source app";
 "Filter by tag" = "Filter by tag";
+"Filter library items" = "Filter library items";
 "Filter or #tag…" = "Filter or #tag…";
+"Filter snippets" = "Filter snippets";
 "Filter snippets…" = "Filter snippets…";
 "Find anything you copied" = "Find anything you copied";
 "Finder uses ⇧⌘C for Computer, and some browsers use it for Developer Tools." = "Finder uses ⇧⌘C for Computer, and some browsers use it for Developer Tools.";
 "Finder uses ⌃⌘N for New Folder with Selection." = "Finder uses ⌃⌘N for New Folder with Selection.";
 "Finder uses ⌥⌘N for New Smart Folder." = "Finder uses ⌥⌘N for New Smart Folder.";
 "Finder uses ⌥⌘V for Move Item Here." = "Finder uses ⌥⌘V for Move Item Here.";
+"Finish Erasing Library…" = "Finish Erasing Library…";
 "Finish Setting Up Winnel…" = "Finish Setting Up Winnel…";
 "First practice copy\nhttps://example.com\nThird practice copy" = "First practice copy\nhttps://example.com\nThird practice copy";
 "Fixture mode uses a named test clipboard and temporary storage." = "Fixture mode uses a named test clipboard and temporary storage.";
@@ -377,6 +383,8 @@
 "Launch at login" = "Launch at login";
 "Launch at login could not be changed. Use a packaged app and review macOS Login Items." = "Launch at login could not be changed. Use a packaged app and review macOS Login Items.";
 "Library" = "Library";
+"Library reset didn’t finish" = "Library reset didn’t finish";
+"Library reset stopped before every encrypted file could be removed. Some earlier data may already have been deleted. Run Erase Library again to finish cleaning up." = "Library reset stopped before every encrypted file could be removed. Some earlier data may already have been deleted. Run Erase Library again to finish cleaning up.";
 "Lines" = "Lines";
 "Link" = "Link";
 "Links" = "Links";
@@ -631,6 +639,7 @@
 "Snippets require a title (up to 120 bytes) and body (up to 16 KiB)." = "Snippets require a title (up to 120 bytes) and body (up to 16 KiB).";
 "Some apps use ⇧⌘N for New Folder or New Private Window." = "Some apps use ⇧⌘N for New Folder or New Private Window.";
 "Some apps use ⇧⌘V for Paste and Match Style." = "Some apps use ⇧⌘V for Paste and Match Style.";
+"Some encrypted files may already have been deleted before reset stopped. Run Erase Library again to finish removing remaining files." = "Some encrypted files may already have been deleted before reset stopped. Run Erase Library again to finish removing remaining files.";
 "Sort Lines" = "Sort Lines";
 "Source link" = "Source link";
 "Space" = "Space";
@@ -794,7 +803,7 @@
 "e.g. Daily Standup Note" = "e.g. Daily Standup Note";
 "kebab-case" = "kebab-case";
 "lowercase" = "lowercase";
-"macOS requires a separate clipboard choice. Capture stays paused until access is available; Winnel does not import copies made while paused." = "macOS requires a separate clipboard choice. Capture stays paused until access is available; Winnel does not import copies made while paused.";
+"macOS requires a separate clipboard choice. Choose Always Allow in Privacy & Security if automatic capture stays paused; Winnel does not import copies made while paused." = "macOS requires a separate clipboard choice. Choose Always Allow in Privacy & Security if automatic capture stays paused; Winnel does not import copies made while paused.";
 "macOS shortcut check was unavailable (error %lld), so %@ was left unregistered. Choose another shortcut or recheck." = "macOS shortcut check was unavailable (error %lld), so %@ was left unregistered. Choose another shortcut or recheck.";
 "macOS shortcut check was unavailable (error %lld), so Winnel left Shift–Command–Space unregistered. Open Winnel from the menu bar, or choose another shortcut in Settings." = "macOS shortcut check was unavailable (error %lld), so Winnel left Shift–Command–Space unregistered. Open Winnel from the menu bar, or choose another shortcut in Settings.";
 "snake_case" = "snake_case";

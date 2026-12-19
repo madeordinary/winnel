@@ -45,6 +45,7 @@ struct ItemAnnotationChipsView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "note.text")
                             .font(.system(size: 9, weight: .semibold))
+                            .accessibilityHidden(true)
                         Text(WinnelStyle.displayText(note))
                             .lineLimit(1)
                     }

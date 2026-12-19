@@ -31,4 +31,25 @@ final class CombinationTests: XCTestCase {
     func testMixedSelectionFailsRatherThanDiscardingImage() {
         XCTAssertThrowsError(try Combination.preview([entry("text"), entry("image", kind: .image)], format: .newline)) { XCTAssertEqual($0 as? CombinationError, .unsupportedSelection) }
     }
+    func testMarkdownLinksUsesExplicitURLForURLClipsAndRejectsMalformedURL() throws {
+        let titledURL = CombinationEntry(
+            item: .init(copiedAt: Date(), kind: .url, textPreview: "Winnel Docs", payloadByteCount: 32, fingerprint: "fp-url-title"),
+            payload: .init(representations: [
+                .init(type: "public.utf8-plain-text", data: Data("Winnel Docs".utf8)),
+                .init(type: "public.url", data: Data("https://example.com/docs".utf8))
+            ])
+        )
+        XCTAssertEqual(try Combination.preview([titledURL], format: .markdownLinks), "- [Winnel Docs](https://example.com/docs)")
+        let paddedURL = CombinationEntry(
+            item: .init(copiedAt: Date(), kind: .url, textPreview: "Padded", payloadByteCount: 32, fingerprint: "fp-url-pad"),
+            payload: .init(representations: [
+                .init(type: "public.utf8-plain-text", data: Data("Padded".utf8)),
+                .init(type: "public.url", data: Data("  https://example.com/trimmed  ".utf8))
+            ])
+        )
+        XCTAssertEqual(try Combination.preview([paddedURL], format: .markdownLinks), "- [Padded](https://example.com/trimmed)")
+        XCTAssertThrowsError(try Combination.preview([entry("https://", kind: .url)], format: .markdownLinks)) {
+            XCTAssertEqual($0 as? CombinationError, .missingLink)
+        }
+    }
 }
