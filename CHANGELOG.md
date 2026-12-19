@@ -2,7 +2,7 @@
 
 All notable changes to Winnel are documented in this file. Release signatures, checksums, and verification bounds are recorded in [docs/verification.md](docs/verification.md).
 
-## [Unreleased] — Phase 1 Reliability, Capture & Vault Speed (`v0.2.1` target)
+## [0.2.1] — 2026-12-19 (Build 6) — Phase 1 Reliability, Capture & Vault Speed
 
 ### Fixed
 - **Data safety (multi-item stack deletion):** Fixed `LibraryState.deleteStack` and `setMemberships` reconciling released items one-by-one, which could purge still-young members before they returned to Recent history.
