@@ -1,6 +1,6 @@
 cask "winnel" do
   version "0.3.0"
-  sha256 "REPLACE_WITH_RELEASE_DMG_SHA256"
+  sha256 "8f716032ec3e25425d3cf8c02681e5aae1a374ad651b2b2d0b657dcd1c620257"
 
   url "https://github.com/madeordinary/winnel/releases/download/v#{version}/Winnel-#{version}.dmg"
   name "Winnel"
