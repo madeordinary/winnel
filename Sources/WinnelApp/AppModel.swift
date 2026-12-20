@@ -6,7 +6,17 @@ import WinnelCore
 import WinnelPlatform
 import WinnelStorage
 
-enum LibraryScope: Hashable { case recent, pinned, all, snippets, stack(UUID) }
+enum LibraryScope: Hashable { case recent, pinned, all, snippets, stack(UUID), smartCollection(UUID) }
+/// Central access-state machine for Full Library Lock, strictly independent of `lifecycleSuspended`
+/// so wake notifications or clicks on Winnel controls can never bypass Touch ID / password unlock.
+enum AccessState: Equatable, Sendable {
+    case starting
+    case locked
+    case authenticating
+    case unlocked
+    case suspended
+    case unreadableRecovery
+}
 /// Precomputed validated link action for the preview panel so SwiftUI body avoids parsing full URLs.
 enum PreviewLinkAction: Equatable, Sendable { case browser, mail }
 /// Why capture stopped. Only an unreadable library, newer schema version or partial reset locks
@@ -47,6 +57,22 @@ private enum ShortcutSettingsError: Error, Equatable {
     case duplicatePair
 }
 
+private enum SettingsValidationError: Error, Equatable {
+    case customRuleLimitExceeded
+    case secretPresetLimitExceeded
+    case collectionLimitExceeded
+    case metadataLimitExceeded
+}
+
+/// Captures the full line-preserving explicit OCR result for an image clip so "Save as Clip"
+/// preserves line breaks and communicates truncation accurately instead of re-saving the 4 KiB excerpt.
+struct ExplicitOCRResult: Equatable, Sendable {
+    let itemID: UUID
+    let fingerprint: String
+    let text: String
+    let truncated: Bool
+}
+
 @MainActor final class AppModel: ObservableObject {
     @Published var state = LibraryState() {
         didSet {
@@ -64,6 +90,10 @@ private enum ShortcutSettingsError: Error, Equatable {
     private(set) var indexCache = LibraryIndexCache()
     private var indexCacheGeneration = 0
     private let fullTextIndex: FullTextSearchIndex
+    private let ocrCache = OCRCache()
+    private let textRecognizer: any TextRecognizing
+    private let deviceAuthenticator: any DeviceAuthenticating
+    private let shouldDeferBackgroundOCR: () -> Bool
     private var paletteSearchWorkerID = UUID()
     private var librarySearchWorkerID = UUID()
     /// Oversized truncated items (> `maxSingleEntryBytes`) that cannot be pinned in LRU.
@@ -72,12 +102,57 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// lock/sleep/recovery/shutdown so no queued read can repopulate the cleared vault key cache).
     private var synthesizedTextHydrationTask: Task<Void, Never>?
     private var attemptedSynthesizedDragOccurrences: Set<ItemOccurrence> = []
+    /// Serialized background OCR task + manual OCR task sharing one concurrency lane,
+    /// each guarded by a unique ownership ID so canceled workers never clear replacement handles.
+    private var backgroundOCRTask: Task<Void, Never>?
+    private var backgroundOCRWorkerID: UUID?
+    private var backgroundOCRNeedsRescan = false
+    private var manualOCRTask: Task<Void, Never>?
+    private var manualOCRWorkerID: UUID?
+    private var smartCollectionRefreshTask: Task<Void, Never>?
+    private var smartCollectionWorkerID = UUID()
+    private var smartCollectionResolvedGeneration = -1
+    private var smartCollectionResolvedOCRRevision: UInt64 = 0
+    private var idleLockTimer: Timer?
+    private var lastUserActivityAt = Date()
+    private var lastAppliedVaultLockEnabled = false
+    private var lastAppliedVaultLockTimeoutMinutes = 15
+    private var resetGeneration = 0
+    private var recoveryGeneration = 0
+    private var captureResumeGeneration = 0
+    private var pendingCaptureStopCount = 0
+    private static let vaultLockHintDefaultsKey = "org.madeordinary.winnel.vaultLockHint"
+    /// Private unpublished authoritative settings used by capture, exclusions, secret rules, and
+    /// retention even while the UI is redacted behind Full Library Lock.
+    private var enforcementSettings = Settings()
+    private var secretPolicyRevision: UInt64 = 0
+    private var lastAppliedSecretPresetIDs: [String] = []
+    private var lastAppliedCustomIgnoreRules: [ContentIgnoreRule] = []
+    private var cachedSecretIgnoreConfig = SecretIgnoreConfiguration(revision: 0, presetIDs: [], customRules: [])
+    private var authGeneration: UInt64 = 0
+    private(set) var accessGeneration: UInt64 = 1
+    @Published private(set) var accessState: AccessState = .starting
+    @Published private(set) var isLibraryLocked = false
+    @Published private(set) var ocrExtractingItemID: UUID?
+    @Published private(set) var previewOCRText: String?
+    @Published private(set) var explicitOCRResult: ExplicitOCRResult?
+    @Published private(set) var paletteOCRMatchedIDs: Set<UUID> = []
+    @Published private(set) var libraryOCRMatchedIDs: Set<UUID> = []
+    @Published private(set) var smartCollectionCounts: [UUID: Int] = [:]
+    private var smartCollectionItemIDsByID: [UUID: [UUID]] = [:]
+    var onLockStateChanged: ((Bool) -> Void)?
 
     private func rebuildIndexCache() {
         indexCacheGeneration += 1
         indexCache = LibraryIndexCache.build(from: state, revision: appliedRevision)
         let liveIDs = Set(indexCache.itemsByID.keys)
         fullTextIndex.prune(retaining: liveIDs)
+        // Do not prune the content-free OCR attempt ledger against the empty redacted lock state;
+        // plaintext OCR text is already wiped by `clearCachedTextOnly()`, and unlock prunes expired items.
+        if !isLibraryLocked {
+            let liveFingerprints = Dictionary(uniqueKeysWithValues: state.items.map { ($0.id, $0.fingerprint) })
+            ocrCache.prune(retaining: liveFingerprints)
+        }
         oversizedTruncatedIDs.formIntersection(liveIDs)
         if !attemptedSynthesizedDragOccurrences.isEmpty {
             let liveOccurrences = Set(state.items.map(\.occurrenceToken))
@@ -87,12 +162,13 @@ private enum ShortcutSettingsError: Error, Equatable {
 
     private func updateSettingsOnly(_ settings: Settings) {
         suppressIndexCacheRebuild = true
-        state.settings = settings
+        state.settings = isLibraryLocked ? Self.redactedPresentationState(from: enforcementSettings).settings : settings
         suppressIndexCacheRebuild = false
     }
     @Published var searchQuery = "" {
         didSet {
             guard searchQuery != oldValue else { return }
+            recordUserActivity()
             reconcileVisibleSelection(allowedIDs: [], reset: true)
             clearDisplayedPaletteSnippets()
             if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -251,7 +327,12 @@ private enum ShortcutSettingsError: Error, Equatable {
     @Published var selectionOrder: [UUID] = []
     @Published var queue: PasteQueue? { didSet { scheduleQueueExpiry() } }
     @Published var status = String(localized: "Capture is off. Enable it when you are ready.", bundle: L10n.bundle)
-    @Published var recoveryMessage: String? { didSet { if recoveryMessage == nil { recoveryKind = nil; recoveryDiagnostic = nil } } }
+    @Published var recoveryMessage: String? {
+        didSet {
+            if recoveryMessage != oldValue { recoveryGeneration += 1 }
+            if recoveryMessage == nil { recoveryKind = nil; recoveryDiagnostic = nil }
+        }
+    }
     @Published private(set) var recoveryKind: RecoveryKind?
     /// Safe operational failure code (vault case / Keychain OSStatus) shown in Recovery Details;
     /// never includes clipboard content, secrets or local paths.
@@ -259,15 +340,25 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// True once a load validated the library or a confirmed reset emptied it.
     @Published private(set) var libraryReady = false
     /// Settings and library edits (and their side effects such as login items) are refused
-    /// until the library is validated, and while it cannot be read or belongs to a newer version.
+    /// until the library is validated, while locked behind Touch ID/password, and while it cannot
+    /// be read or belongs to a newer version.
     var editsLocked: Bool {
+        editsLockedExcludingLock || isLibraryLocked
+    }
+    /// True when the vault requires recovery intervention (unreadable, newer schema, partial reset,
+    /// or any cold-start failure that prevented the library from becoming ready) that must stay
+    /// reachable even if Full Library Lock was active or hinted at startup.
+    var isHardRecovery: Bool {
+        recoveryMessage != nil && (!libraryReady || recoveryKind == .unreadable || recoveryKind == .unsupportedVersion || recoveryKind == .partialReset)
+    }
+    private var editsLockedExcludingLock: Bool {
         recoveryKind == .unreadable || recoveryKind == .unsupportedVersion || recoveryKind == .partialReset || !libraryReady
     }
-    /// Shortcut edits require an open, recovery-free library (including recoverable storage-limit states).
+    /// Shortcut edits require an open, unlocked, recovery-free library (including recoverable storage-limit states).
     var shortcutEditsAllowed: Bool { !editsLocked && recoveryMessage == nil }
-    /// Setup can be reopened from the menu until it finishes. Before the library loads, and during
-    /// recovery, the default state also reads as "not onboarded", so neither counts.
-    var needsSetup: Bool { libraryReady && recoveryMessage == nil && !state.settings.onboardingComplete }
+    /// Setup can be reopened from the menu until it finishes. Before the library loads, while
+    /// locked, and during recovery, the default state also reads as "not onboarded", so none count.
+    var needsSetup: Bool { libraryReady && !isLibraryLocked && recoveryMessage == nil && !enforcementSettings.onboardingComplete }
     @Published var captureState: CaptureState = .disabled
     @Published private(set) var clipboardAccessStatus: ClipboardAccessStatus = .allowed
     @Published var usageBytes = 0
@@ -305,6 +396,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     @Published var librarySearchQuery = "" {
         didSet {
             guard librarySearchQuery != oldValue else { return }
+            recordUserActivity()
             if libraryViewingSnippets {
                 cancelPendingClipboardAction()
                 if let current = librarySelectedSnippetID,
@@ -326,7 +418,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     @Published private(set) var paletteOpenCount = 0
     /// Incremented each time the retained Library window is presented so view state re-syncs.
     @Published private(set) var libraryOpenCount = 0
-    func prepareLibraryPresentation() { libraryOpenCount += 1 }
+    func prepareLibraryPresentation() { recordUserActivity(); libraryOpenCount += 1 }
     let fixtureMode: Bool
     let fixtureRecovery: Bool
     private(set) var fixtureRecoverySeed: FixtureRecoverySeed?
@@ -444,6 +536,9 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var activeCombinationOrderedItemIDs: [UUID] = []
     private var activeExportStackID: UUID?
     private var activeExportItemIDs: Set<UUID> = []
+    private var activeExportModalAlert: NSAlert?
+    private var activeExportModalPreviewView: NSTextView?
+    private weak var lastAbortedModalWindow: NSWindow?
     private var activeQueuePreparationStackID: UUID?
     private var activeQueuePreparationIDs: Set<UUID> = []
     private var exportGeneration = 0
@@ -463,8 +558,15 @@ private enum ShortcutSettingsError: Error, Equatable {
             lifecycleSuspended = true
             suspensionGeneration += 1
             captureControlGeneration += 1
-            invalidateOpenEditorsForLifecycle()
-            invalidateContentOperations()
+            if enforcementSettings.effectiveVaultLockEnabled && !isLibraryLocked {
+                enterLockedState(pausingCapture: false)
+            } else {
+                deviceAuthenticator.cancelActiveAuthentication()
+                authGeneration &+= 1
+                invalidateOpenEditorsForLifecycle()
+                invalidateContentOperations()
+            }
+            if !isLibraryLocked { accessState = .suspended }
             status = String(localized: "Capture paused while locked or asleep.", bundle: L10n.bundle)
             let repo = repository
             Task {
@@ -498,10 +600,25 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
         return m
     }()
-    init(fixtureMode: Bool = false, repository: LibraryRepository? = nil, pasteboard: NSPasteboard? = nil, performanceFixture: PerformanceFixtureSeed? = nil, fixtureRecovery: Bool = false, monitorPermissionStatus: (() -> ClipboardAccessStatus)? = nil, monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))? = nil, fullTextIndex: FullTextSearchIndex = FullTextSearchIndex()) {
+    init(
+        fixtureMode: Bool = false,
+        repository: LibraryRepository? = nil,
+        pasteboard: NSPasteboard? = nil,
+        performanceFixture: PerformanceFixtureSeed? = nil,
+        fixtureRecovery: Bool = false,
+        monitorPermissionStatus: (() -> ClipboardAccessStatus)? = nil,
+        monitorFrontmostApplicationProvider: (() -> (bundleIdentifier: String?, name: String?))? = nil,
+        fullTextIndex: FullTextSearchIndex = FullTextSearchIndex(),
+        textRecognizer: any TextRecognizing = VisionTextRecognizer(),
+        deviceAuthenticator: any DeviceAuthenticating = LAContextDeviceAuthenticator(),
+        shouldDeferBackgroundOCR: @escaping () -> Bool = { VisionTextRecognizer.shouldDeferBackgroundWork() }
+    ) {
         precondition(performanceFixture == nil || (fixtureMode && pasteboard?.name.rawValue.hasPrefix("org.madeordinary.winnel.performance.") == true), "Performance data requires its isolated named pasteboard")
         precondition(!fixtureRecovery || (fixtureMode && repository == nil && pasteboard == nil && performanceFixture == nil), "Recovery testing requires its generated temporary vault and named pasteboard")
         self.fullTextIndex = fullTextIndex
+        self.textRecognizer = textRecognizer
+        self.deviceAuthenticator = deviceAuthenticator
+        self.shouldDeferBackgroundOCR = shouldDeferBackgroundOCR
         self.performanceFixture = performanceFixture
         self.fixtureMode = fixtureMode
         self.fixtureRecovery = fixtureRecovery
@@ -510,11 +627,23 @@ private enum ShortcutSettingsError: Error, Equatable {
         self.monitorFrontmostApplicationProvider = monitorFrontmostApplicationProvider
         self.startupComplete = repository != nil
         self.libraryReady = repository != nil
+        if repository != nil {
+            self.accessState = .unlocked
+            self.isLibraryLocked = false
+        } else if !fixtureMode && UserDefaults.standard.bool(forKey: Self.vaultLockHintDefaultsKey) {
+            self.accessState = .locked
+            self.isLibraryLocked = true
+        } else {
+            self.accessState = .starting
+            self.isLibraryLocked = false
+        }
         let fixtureBoard = fixtureRecovery ? "org.madeordinary.winnel.fixture.recovery." + UUID().uuidString : "org.madeordinary.winnel.fixture"
         pasteboardService = PasteboardService(pasteboard: pasteboard ?? (fixtureMode ? NSPasteboard(name: .init(fixtureBoard)) : .general))
         clipboardAccessStatus = pasteboardService.permissionStatus
+        WinnelItemDragID.AccessGate.shared.update(unlocked: !self.isLibraryLocked, generation: self.accessGeneration)
     }
     var visibleItems: [ClipboardItem] {
+        guard !isLibraryLocked else { return [] }
         if libraryScope == .snippets { return [] }
         var items: [ClipboardItem]
         let hasQuery = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -522,6 +651,10 @@ private enum ShortcutSettingsError: Error, Equatable {
             if case .stack(let stackID) = libraryScope, let stackMembers = indexCache.stackItemsByStackID[stackID] {
                 let matched = Set(searchResults.map(\.id))
                 items = stackMembers.filter { matched.contains($0.id) }
+            } else if case .smartCollection(let colID) = libraryScope {
+                let colItems = itemsForSmartCollection(colID)
+                let matched = Set(searchResults.map(\.id))
+                items = colItems.filter { matched.contains($0.id) }
             } else {
                 items = searchResults
             }
@@ -533,6 +666,8 @@ private enum ShortcutSettingsError: Error, Equatable {
             case .snippets: items = []
             case .stack(let stackID):
                 items = indexCache.stackItemsByStackID[stackID] ?? indexCache.recentSorted
+            case .smartCollection(let colID):
+                items = itemsForSmartCollection(colID)
             }
         }
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
@@ -570,10 +705,17 @@ private enum ShortcutSettingsError: Error, Equatable {
         case .image, .files: return false
         }
     }
-    var lastCapturedItem: ClipboardItem? { state.lastUserCopyID.flatMap { indexCache.itemsByID[$0] } }
+    var lastCapturedItem: ClipboardItem? {
+        guard !isLibraryLocked else { return nil }
+        return state.lastUserCopyID.flatMap { indexCache.itemsByID[$0] }
+    }
     func dragPayload(for item: ClipboardItem) -> WinnelItemDragID {
-        WinnelItemDragID(
+        guard !isLibraryLocked else {
+            return WinnelItemDragID(itemID: item.id, accessGeneration: 0, outboundUTF8: nil, outboundURLData: nil)
+        }
+        return WinnelItemDragID(
             item: item,
+            accessGeneration: accessGeneration,
             fullText: fullTextIndex.searchableTextByID[item.id],
             canonicalPlainText: fullTextIndex.plainTextByID[item.id],
             explicitURL: fullTextIndex.explicitURLByID[item.id]
@@ -654,36 +796,75 @@ private enum ShortcutSettingsError: Error, Equatable {
             repository = repo
             let snapshot = try await repo.load(now: Date())
             libraryReady = true
+            enforcementSettings = snapshot.state.settings
+            explicitPause = afterRecovery || (enforcementSettings.capturePaused == true && enforcementSettings.pauseUntil == nil)
+            if snapshot.state.settings.effectiveVaultLockEnabled {
+                accessState = .locked
+                isLibraryLocked = true
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+            } else {
+                accessState = .unlocked
+                isLibraryLocked = false
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            }
             apply(snapshot)
-            onSettingsChanged?(state.settings)
-            onUpdatePreference?(state.settings.updateChecksEnabled)
+            onSettingsChanged?(enforcementSettings)
+            onUpdatePreference?(enforcementSettings.updateChecksEnabled)
+            if isLibraryLocked {
+                onLockStateChanged?(true)
+            }
             if afterRecovery {
                 // A retry never restarts capture on its own; persist an indefinite pause when
                 // capture was enabled so relaunch cannot silently resume without explicit consent.
-                if state.settings.captureEnabled && (state.settings.capturePaused != true || state.settings.pauseUntil != nil) {
+                if enforcementSettings.captureEnabled && (enforcementSettings.capturePaused != true || enforcementSettings.pauseUntil != nil) {
                     let pausedSnapshot = try await repo.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = true }
                     apply(pausedSnapshot)
                     guard recoveryMessage == nil else { return }
-                    onSettingsChanged?(state.settings)
+                    onSettingsChanged?(enforcementSettings)
                 }
                 explicitPause = true
-                if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
-                status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+                if enforcementSettings.captureEnabled { monitor.pause() } else { monitor.stop() }
+                if !isLibraryLocked {
+                    status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+                }
             } else {
-                explicitPause = state.settings.capturePaused == true && state.settings.pauseUntil == nil
                 resumeIfPermitted()
             }
-            scheduleLegacyURLMetadataBackfillIfNeeded()
+            if !isLibraryLocked {
+                scheduleLegacyURLMetadataBackfillIfNeeded()
+                scheduleBackgroundOCRIfNeeded()
+                resetIdleLockTimer()
+            }
         } catch let transition as RepositoryTransitionError {
             // The disk manifest is authentic and readable, but a startup retention rewrite hit
-            // capacity. Expose the real validated library so the user can free space in Settings
+            // capacity. Expose the real validated library (respecting Library Lock and hiding
+            // expired recent items in memory per PRD §5) so the user can free space in Settings
             // or Saved Stacks instead of deadlocking with edits locked.
             libraryReady = true
-            apply(transition.snapshot)
-            onSettingsChanged?(state.settings)
-            onUpdatePreference?(state.settings.updateChecksEnabled)
+            if afterRecovery { explicitPause = true }
+            enforcementSettings = transition.snapshot.state.settings
+            if transition.snapshot.state.settings.effectiveVaultLockEnabled {
+                accessState = .locked
+                isLibraryLocked = true
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+            } else {
+                accessState = .unlocked
+                isLibraryLocked = false
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            }
+            var presentationSnapshot = transition.snapshot
+            _ = presentationSnapshot.state.enforceRetention(now: Date(), sessionRetainedIDs: [])
+            apply(presentationSnapshot)
+            onSettingsChanged?(enforcementSettings)
+            onUpdatePreference?(enforcementSettings.updateChecksEnabled)
+            if isLibraryLocked { onLockStateChanged?(true) }
             fail(transition.cause)
         } catch {
+            if Self.makesLibraryUnreadable(error) { accessState = .unreadableRecovery }
             fail(error)
             if fixtureRecovery { status = String(localized: "Synthetic recovery fixture: the in-memory key is temporarily unavailable. Retry releases only this fixture key. Capture is off.", bundle: L10n.bundle) }
         }
@@ -711,7 +892,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     /// A deletion, recovery, lock or shutdown revokes every pending plaintext operation.
-    private func invalidateContentOperations() {
+    /// - `clearOCRCache`: when `false` (ordinary single-clip/recent deletion), surviving session-only
+    ///   images keep their cached OCR and `rebuildIndexCache()` prunes only deleted IDs.
+    /// - `clearOCRAttempts`: when `true` (Reset / Delete All Data / Shutdown), also clears the
+    ///   content-free attempt ledger; lock/sleep/fail preserve it so wake does not re-scan images.
+    private func invalidateContentOperations(clearOCRCache: Bool = true, clearOCRAttempts: Bool = false) {
         contentGeneration += 1; queueGeneration += 1; queueDispatchPending = false
         previewGeneration += 1; combinationGeneration += 1; combinationLoading = false
         exportGeneration += 1
@@ -719,6 +904,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         combinationToken = nil
         activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll()
         activeExportStackID = nil; activeExportItemIDs.removeAll()
+        dismissActiveExportModal()
         for task in contentTasks.values { task.cancel() }
         clipboardCancellationGeneration += 1
         explicitClipboardCancellationGeneration += 1
@@ -734,23 +920,42 @@ private enum ShortcutSettingsError: Error, Equatable {
         queueDispatchGeneration += 1
         queueDispatchPending = false
         queue?.cancel(); queue = nil
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; combinationPreview = ""
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewOCRText = nil; explicitOCRResult = nil; combinationPreview = ""
         clearCardThumbnails()
         copiedBadgeTask?.cancel(); lastCopiedItemID = nil
         copiedSnippetBadgeTask?.cancel(); lastCopiedSnippetID = nil
-        searchTask?.cancel(); searchTask = nil; paletteSearchWorkerID = UUID(); searchResults = []; paletteSearchComplete = true; autoSelectPending = false; previewTargetID = nil
-        librarySearchTask?.cancel(); librarySearchTask = nil; librarySearchWorkerID = UUID(); librarySearchResults = []; librarySearchMatchIDs = []; librarySearchComplete = true
+        searchTask?.cancel(); searchTask = nil; paletteSearchWorkerID = UUID(); searchResults = []; paletteOCRMatchedIDs = []; paletteSearchComplete = true; autoSelectPending = false; previewTargetID = nil
+        librarySearchTask?.cancel(); librarySearchTask = nil; librarySearchWorkerID = UUID(); librarySearchResults = []; librarySearchMatchIDs = []; libraryOCRMatchedIDs = []; librarySearchComplete = true
         oversizedTruncatedIDs.removeAll()
         synthesizedTextHydrationTask?.cancel()
         synthesizedTextHydrationTask = nil
         attemptedSynthesizedDragOccurrences.removeAll()
+        backgroundOCRWorkerID = nil
+        backgroundOCRNeedsRescan = false
+        backgroundOCRTask?.cancel()
+        backgroundOCRTask = nil
+        manualOCRWorkerID = nil
+        manualOCRTask?.cancel()
+        manualOCRTask = nil
+        ocrExtractingItemID = nil
+        smartCollectionWorkerID = UUID()
+        smartCollectionRefreshTask?.cancel()
+        smartCollectionRefreshTask = nil
+        smartCollectionResolvedGeneration = -1
+        smartCollectionCounts = [:]
+        smartCollectionItemIDsByID = [:]
         fullTextIndex.clearAll()
+        if clearOCRAttempts {
+            ocrCache.clearAll()
+        } else if clearOCRCache {
+            ocrCache.clearCachedTextOnly()
+        }
         derivedSearchInvalidated = true
     }
     private func clearPreviewState() {
         previewGeneration += 1
         contentSlots[.preview]?.task.cancel()
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewOCRText = nil; explicitOCRResult = nil; previewTargetID = nil
     }
     private func clearCardThumbnails() {
         contentSlots[.cardThumbnails]?.task.cancel()
@@ -834,26 +1039,90 @@ private enum ShortcutSettingsError: Error, Equatable {
         precondition(fixtureMode, "Simulated failures are for synthetic tests only")
         fail(error)
     }
+    /// Redacted empty presentation state published while `isLibraryLocked == true` so SwiftUI,
+    /// VoiceOver, menu bar counts, and searches see zero user content, notes, rules, or stacks.
+    private static func redactedPresentationState(from authoritative: Settings) -> LibraryState {
+        var safeSettings = Settings()
+        safeSettings.onboardingComplete = authoritative.onboardingComplete
+        safeSettings.vaultLockEnabled = authoritative.vaultLockEnabled
+        safeSettings.vaultLockTimeoutMinutes = authoritative.vaultLockTimeoutMinutes
+        safeSettings.pauseCaptureWhileLocked = authoritative.pauseCaptureWhileLocked
+        safeSettings.interfaceTextSize = authoritative.interfaceTextSize
+        safeSettings.palettePresentation = authoritative.palettePresentation
+        safeSettings.paletteShortcutKeyCode = authoritative.paletteShortcutKeyCode
+        safeSettings.paletteShortcutModifiers = authoritative.paletteShortcutModifiers
+        safeSettings.nextShortcutKeyCode = authoritative.nextShortcutKeyCode
+        safeSettings.nextShortcutModifiers = authoritative.nextShortcutModifiers
+        safeSettings.openPaletteAtPointer = authoritative.openPaletteAtPointer
+        safeSettings.showFloatingQueueCard = authoritative.showFloatingQueueCard
+        return LibraryState(settings: safeSettings)
+    }
+
+    private func syncVaultLockHint(_ enabled: Bool) {
+        guard !fixtureMode else { return }
+        UserDefaults.standard.set(enabled, forKey: Self.vaultLockHintDefaultsKey)
+    }
+
     private func apply(_ snapshot: RepositorySnapshot) {
         guard snapshot.revision >= appliedRevision else { return }
+        // Keep authoritative enforcement settings updated even while UI is locked so background
+        // capture, app exclusions, secret ignore rules, and retention stay exact.
+        enforcementSettings = snapshot.state.settings
+        lastCommittedSettings = snapshot.state.settings
+        syncVaultLockHint(snapshot.state.settings.effectiveVaultLockEnabled)
+
+        if isLibraryLocked {
+            appliedRevision = snapshot.revision
+            usageBytes = 0
+            let redacted = Self.redactedPresentationState(from: enforcementSettings)
+            if state != redacted {
+                inApplySnapshot = true
+                state = redacted
+                inApplySnapshot = false
+            }
+            syncCapturePolicy()
+            if !lifecycleSuspended && !shuttingDown && recoveryMessage == nil && pendingCaptureStopCount == 0 {
+                if enforcementSettings.effectivePauseCaptureWhileLocked {
+                    if monitor.state == .active {
+                        captureControlGeneration += 1
+                        monitor.pause()
+                    }
+                } else {
+                    resumeIfPermitted()
+                }
+            }
+            if pendingSettings == nil && pendingSettingsWriteTasks.isEmpty {
+                reconcileLaunchAtLoginToCommitted()
+            }
+            if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
+            return
+        }
+
+        // During capacity recovery (`recoveryKind == .storageFull`), keep expired recent items
+        // hidden in UI even if a no-op mutation returns the authoritative disk snapshot.
+        var presentationState = snapshot.state
+        if recoveryKind == .storageFull {
+            _ = presentationState.enforceRetention(now: Date(), sessionRetainedIDs: queue?.retainedIDs ?? [])
+        }
+
         // Short-circuit idle no-op snapshots (such as the 30-second retention tick when nothing changed)
         // so mounted SwiftUI views and searches are not invalidated unnecessarily. If derived searches
         // were cleared by lock/recovery invalidation, still refresh them once searches are permitted.
         let canRefreshDerivedSearch = !lifecycleSuspended && !shuttingDown && !editsLocked
         if appliedRevision >= 0, snapshot.revision == appliedRevision, !snapshot.warning,
-           pendingSettings == nil, snapshot.state == state, snapshot.usage == usageBytes {
+           pendingSettings == nil, presentationState == state, snapshot.usage == usageBytes {
             if derivedSearchInvalidated && canRefreshDerivedSearch {
                 derivedSearchInvalidated = false
                 refreshSearch()
                 refreshLibrarySearch()
+                refreshSmartCollections()
             }
             return
         }
         if canRefreshDerivedSearch { derivedSearchInvalidated = false }
         appliedRevision = snapshot.revision
-        lastCommittedSettings = snapshot.state.settings
         inApplySnapshot = true
-        state = snapshot.state
+        state = presentationState
         inApplySnapshot = false
         usageBytes = snapshot.usage
         if let pendingSettings {
@@ -891,6 +1160,13 @@ private enum ShortcutSettingsError: Error, Equatable {
         } else if selectedIDs.isEmpty && libraryInspectedItemID == nil && (previewPayload != nil || previewThumbnailData != nil || previewTargetID != nil) {
             clearPreviewState()
         }
+        if let explicit = explicitOCRResult,
+           indexCache.itemsByID[explicit.itemID]?.fingerprint != explicit.fingerprint {
+            explicitOCRResult = nil
+        }
+        if pendingSettings == nil && pendingSettingsWriteTasks.isEmpty {
+            reconcileLaunchAtLoginToCommitted()
+        }
         let queueStackGone = activeQueuePreparationStackID.map { !liveStackIDs.contains($0) } ?? false
         let queueItemGone = !activeQueuePreparationIDs.isEmpty && !activeQueuePreparationIDs.isSubset(of: liveIDs)
         if queueStackGone || queueItemGone {
@@ -913,6 +1189,10 @@ private enum ShortcutSettingsError: Error, Equatable {
             contentSlots[.exportPreparation]?.task.cancel()
         }
         if case .stack(let stackID) = libraryScope, !liveStackIDs.contains(stackID) {
+            libraryScope = .recent
+        }
+        if case .smartCollection(let colID) = libraryScope,
+           !state.effectiveSmartCollections.contains(where: { $0.id == colID }) {
             libraryScope = .recent
         }
         if let appID = sourceAppFilter, !indexCache.availableSourceApps.contains(where: { $0.id == appID }) {
@@ -941,8 +1221,16 @@ private enum ShortcutSettingsError: Error, Equatable {
             librarySelectedSnippetID = nil
         }
         if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
+        if enforcementSettings.effectiveVaultLockEnabled != lastAppliedVaultLockEnabled
+            || enforcementSettings.effectiveVaultLockTimeoutMinutes != lastAppliedVaultLockTimeoutMinutes {
+            lastAppliedVaultLockEnabled = enforcementSettings.effectiveVaultLockEnabled
+            lastAppliedVaultLockTimeoutMinutes = enforcementSettings.effectiveVaultLockTimeoutMinutes
+            resetIdleLockTimer()
+        }
         refreshSearch()
         refreshLibrarySearch()
+        refreshSmartCollections()
+        scheduleBackgroundOCRIfNeeded()
     }
     /// Clears selection and pending selection-dependent work if an item was hidden by a view filter.
     func reconcilePaletteSelectionToVisible() {
@@ -958,16 +1246,33 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard selectedIDs == [id] else { return }
         reconcileVisibleSelection(allowedIDs: [], reset: true)
     }
+    func currentSecretIgnoreConfiguration() -> SecretIgnoreConfiguration {
+        let effective = isLibraryLocked ? enforcementSettings : state.settings
+        let presets = effective.effectiveEnabledSecretIgnorePresetIDs
+        let rules = effective.effectiveCustomIgnoreRules
+        if presets != lastAppliedSecretPresetIDs || rules != lastAppliedCustomIgnoreRules {
+            lastAppliedSecretPresetIDs = presets
+            lastAppliedCustomIgnoreRules = rules
+            secretPolicyRevision &+= 1
+            cachedSecretIgnoreConfig = SecretIgnoreConfiguration(revision: secretPolicyRevision, presetIDs: presets, customRules: rules)
+        }
+        return cachedSecretIgnoreConfig
+    }
+
     private func syncCapturePolicy() {
-        pasteboardService.policy.byteLimit = min(max(1, state.settings.captureByteLimit), CapturePolicy.maxByteLimit)
-        pasteboardService.policy.skippedKinds = state.settings.effectiveSkippedCaptureKinds
+        let active = isLibraryLocked ? enforcementSettings : state.settings
+        pasteboardService.policy.byteLimit = min(max(1, active.captureByteLimit), CapturePolicy.maxByteLimit)
+        pasteboardService.policy.skippedKinds = active.effectiveSkippedCaptureKinds
+        monitor.exclusions = active.excludedBundleIdentifiers
+        monitor.secretIgnore = currentSecretIgnoreConfiguration()
+        let allowlist = active.effectiveDirectPasteAllowlist.filter { !PasteTargetLists.isHardDenied($0) }
         targetService.configure(
-            enabled: state.settings.directPasteEnabled,
-            mode: state.settings.effectiveDirectPasteMode,
-            allowlist: effectiveDirectPasteAllowlist,
-            denylist: state.settings.effectiveDirectPasteDenylist
+            enabled: active.directPasteEnabled && !isLibraryLocked,
+            mode: active.effectiveDirectPasteMode,
+            allowlist: allowlist,
+            denylist: active.effectiveDirectPasteDenylist
         )
-        if !state.settings.directPasteEnabled {
+        if !active.directPasteEnabled || isLibraryLocked {
             clearPaletteTarget(invalidate: true)
         }
     }
@@ -986,15 +1291,41 @@ private enum ShortcutSettingsError: Error, Equatable {
     private var effectiveUpdateChecksEnabled: Bool {
         lastCommittedSettings.updateChecksEnabled && (pendingSettings?.updateChecksEnabled ?? true)
     }
-    private func fail(_ error: Error) {
+    /// Background OCR requires BOTH committed consent and no pending opt-out so disabling OCR
+    /// cannot be restarted by another snapshot or power notification while the write commits.
+    private var effectiveAutomaticImageOCREnabledForWork: Bool {
+        lastCommittedSettings.effectiveAutomaticImageOCREnabled
+            && (pendingSettings?.effectiveAutomaticImageOCREnabled ?? true)
+    }
+    /// Cancels all in-flight settings writes and reconciles synchronous external side effects
+    /// (such as Launch at Login registration) back to the authoritative committed settings.
+    @discardableResult
+    private func cancelPendingSettingsAndReconcileExternalEffects() -> Bool {
+        let hadPending = pendingSettings != nil || !pendingSettingsWriteTasks.isEmpty
+        if hadPending {
+            settingsGeneration += 1
+            for task in pendingSettingsWriteTasks.values { task.cancel() }
+            settingsWriteTask?.cancel()
+        }
+        pendingSettings = nil
+        pendingSettingsTouchesCapture = false
+        pendingSettingsPausedMonitor = false
+        reconcileLaunchAtLoginToCommitted()
+        return hadPending
+    }
+
+    private func fail(_ error: Error, incompleteOperation: Bool = false) {
         captureControlGeneration += 1
+        recoveryGeneration += 1
         recoveryDiagnostic = Self.diagnosticText(for: error)
         if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull || (error as? LibraryError) == .manifestTooLarge {
             recoveryKind = .storageFull
             recoveryMessage = String(localized: "The managed storage budget is full, including encrypted metadata and transaction space. Pins and stacks have been preserved. Open Settings to clear recent history or Saved Stacks to remove items you no longer need, then retry capture.", bundle: L10n.bundle)
         } else if (error as? VaultError) == .garbageCollectionFailed {
             recoveryKind = .cleanupFailed
-            recoveryMessage = String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
+            recoveryMessage = incompleteOperation
+                ? String(localized: "Winnel reclaimed space, but couldn't finish removing old encrypted files. Your latest change wasn't saved yet and capture is paused. Retry to finish cleanup.", bundle: L10n.bundle)
+                : String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
         } else if (error as? VaultError) == .unsupportedVersion || (error as? ManifestCodecError) == .unsupportedVersion {
             recoveryKind = .unsupportedVersion
             libraryReady = false
@@ -1012,9 +1343,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             recoveryMessage = unreadable ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
         }
         invalidateContentOperations()
-        pendingSettings = nil
-        pendingSettingsTouchesCapture = false
-        pendingSettingsPausedMonitor = false
+        cancelPendingSettingsAndReconcileExternalEffects()
         shortcutValidationMessage = nil
         lastShortcutErrorMessage = nil
         lastShortcutStatus = nil
@@ -1053,14 +1382,23 @@ private enum ShortcutSettingsError: Error, Equatable {
     private func perform(
         confirmedRemoval: Bool = false,
         allowDuringSuspension: Bool = false,
+        captureStopResumeGeneration: Int? = nil,
+        invalidAnnotationMessage: String? = nil,
+        onComplete: (@MainActor () -> Void)? = nil,
         _ change: @escaping @Sendable (inout LibraryState) throws -> Void,
         success: String? = nil
     ) {
-        if !allowDuringSuspension { guard !shuttingDown else { return } }
-        guard !editsLocked else { status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle); return }
+        if !allowDuringSuspension { guard !shuttingDown else { onComplete?(); return } }
+        let lockedForOp = allowDuringSuspension ? editsLockedExcludingLock : editsLocked
+        guard !lockedForOp else {
+            onComplete?()
+            status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
+            return
+        }
         let mutationGen = mutationAuthorizationGeneration
         let removalGen = nonShutdownLifecycleGeneration
         trackMutationTask(confirmedRemoval: confirmedRemoval || allowDuringSuspension) { [weak self] in
+            defer { onComplete?() }
             guard let self else { return }
             guard let repository = self.repository else { self.status = String(localized: "Storage is not ready.", bundle: L10n.bundle); return }
             do {
@@ -1068,7 +1406,11 @@ private enum ShortcutSettingsError: Error, Equatable {
                     await MainActor.run {
                         guard let self else { return false }
                         if allowDuringSuspension {
-                            return !self.editsLocked
+                            guard !self.editsLockedExcludingLock else { return false }
+                            if let expectedResumeGen = captureStopResumeGeneration {
+                                return self.captureResumeGeneration == expectedResumeGen
+                            }
+                            return true
                         }
                         if confirmedRemoval {
                             return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
@@ -1077,7 +1419,17 @@ private enum ShortcutSettingsError: Error, Equatable {
                     }
                 }, change)
                 self.apply(snapshot)
-                if !snapshot.warning, let success { self.status = success }
+                if !snapshot.warning, let success, !self.isLibraryLocked { self.status = success }
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError) {
+                    let genMatches = allowDuringSuspension || (confirmedRemoval ? (self.nonShutdownLifecycleGeneration == removalGen) : (self.mutationAuthorizationGeneration == mutationGen))
+                    if genMatches || Self.makesLibraryUnreadable(transition.cause) {
+                        self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                    }
+                }
+            } catch LibraryError.invalidAnnotation where invalidAnnotationMessage != nil {
+                self.status = invalidAnnotationMessage!
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
             } catch is CancellationError {
@@ -1091,7 +1443,9 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     private func capture(_ payload: ClipPayload, source: SourceApplication) {
-        guard state.settings.captureEnabled, recoveryMessage == nil, captureState == .active, !shuttingDown else { return }
+        let effectiveCaptureSettings = isLibraryLocked ? enforcementSettings : state.settings
+        guard effectiveCaptureSettings.captureEnabled, recoveryMessage == nil, captureState == .active, !shuttingDown else { return }
+        if isLibraryLocked && effectiveCaptureSettings.effectivePauseCaptureWhileLocked { return }
         guard captureTask == nil else {
             status = String(localized: "Skipped a clipboard change while the previous capture is saving.", bundle: L10n.bundle)
             return
@@ -1103,15 +1457,21 @@ private enum ShortcutSettingsError: Error, Equatable {
             guard generation == captureControlGeneration, captureState == .active, let repository else { return }
             do {
                 let snapshot = try await repository.ingest(payload, source: source, now: Date(), sessionIDs: ids, isStillAuthorized: { [weak self] in
-                    await MainActor.run { guard let self else { return false }; return generation == self.captureControlGeneration && self.captureState == .active && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil }
+                    await MainActor.run {
+                        guard let self else { return false }
+                        let pauseLocked = self.isLibraryLocked && self.enforcementSettings.effectivePauseCaptureWhileLocked
+                        return generation == self.captureControlGeneration && self.captureState == .active && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil && !pauseLocked
+                    }
                 })
                 apply(snapshot)
-                if !snapshot.warning, generation == captureControlGeneration, captureState == .active { status = String(localized: "Capture active.", bundle: L10n.bundle) }
+                if !snapshot.warning, generation == captureControlGeneration, captureState == .active, !isLibraryLocked {
+                    status = String(localized: "Capture active.", bundle: L10n.bundle)
+                }
             } catch let transition as RepositoryTransitionError {
                 apply(transition.snapshot)
-                if !(transition.cause is CancellationError) { fail(transition.cause) }
+                if !(transition.cause is CancellationError) { fail(transition.cause, incompleteOperation: transition.incompleteOperation) }
             } catch LibraryError.captureKindFiltered {
-                if generation == captureControlGeneration, captureState == .active {
+                if generation == captureControlGeneration, captureState == .active, !isLibraryLocked {
                     status = String(localized: "Last copy skipped by your capture type rules.", bundle: L10n.bundle)
                 }
             } catch is CancellationError {
@@ -1151,6 +1511,8 @@ private enum ShortcutSettingsError: Error, Equatable {
         let savedIDs = indexCache.savedIDs
         let truncatedIDs = indexCache.truncatedItemIDs
         let cachedTextSnapshot = fullTextIndex.searchableTextByID
+        let cachedOCRSnapshot = ocrCache.textByID
+        let ocrRev = ocrCache.revision
         let uncachedIDs = fullTextIndex.uncachedIDs(from: truncatedIDs)
         let shouldDebounceOversizedOnly = !uncachedIDs.isEmpty
             && !oversizedTruncatedIDs.isEmpty
@@ -1174,7 +1536,8 @@ private enum ShortcutSettingsError: Error, Equatable {
                 guard !Task.isCancelled,
                       self.contentOperationIsCurrent(startContentGen),
                       self.indexCacheGeneration == startCacheGen,
-                      self.fullTextIndex.generation == indexGen else { return false }
+                      self.fullTextIndex.generation == indexGen,
+                      self.ocrCache.revision == ocrRev else { return false }
                 switch surface {
                 case .palette:
                     return self.paletteSearchWorkerID == workerID
@@ -1196,14 +1559,15 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
 
             let prepared = SearchEngine.prepare(parsed: parsed)
-            // Step 1: Score all metadata + already-cached full texts OFF the MainActor.
+            // Step 1: Score all metadata + already-cached full texts + OCR text OFF the MainActor.
             let initialResult: ([UUID: SearchEngine.RankedMatch], [UUID]) = await Task.detached(priority: .userInitiated) {
                 let matches = SearchEngine.rank(
                     prepared: prepared,
                     items: itemsSnapshot,
                     stackNamesByItemID: stackNames,
                     savedIDs: savedIDs,
-                    fullTextByID: cachedTextSnapshot
+                    fullTextByID: cachedTextSnapshot,
+                    ocrTextByID: cachedOCRSnapshot
                 )
                 var byID: [UUID: SearchEngine.RankedMatch] = [:]
                 byID.reserveCapacity(matches.count)
@@ -1222,10 +1586,13 @@ private enum ShortcutSettingsError: Error, Equatable {
             }
 
             @MainActor func publish(complete: Bool) {
-                let sorted = SearchEngine.sortRanked(Array(rankedByID.values))
+                let detailed = SearchEngine.sortRankedDetailed(Array(rankedByID.values))
+                let sorted = detailed.map(\.item)
+                let ocrHitIDs = Set(detailed.filter(\.matchedInOCR).map(\.item.id))
                 switch surface {
                 case .palette:
                     self.searchResults = sorted
+                    self.paletteOCRMatchedIDs = ocrHitIDs
                     if complete {
                         self.paletteSearchComplete = true
                         self.autoSelectFirstIfPending()
@@ -1233,6 +1600,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 case .library:
                     self.librarySearchResults = sorted
                     self.librarySearchMatchIDs = Set(sorted.map(\.id))
+                    self.libraryOCRMatchedIDs = ocrHitIDs
                     if complete {
                         self.librarySearchComplete = true
                     }
@@ -1283,19 +1651,25 @@ private enum ShortcutSettingsError: Error, Equatable {
 
                 if let hydratedText = textForItem, !hydratedText.isEmpty {
                     let itemStacks = stackNames[id] ?? []
+                    let itemOCR = cachedOCRSnapshot[id] ?? item.ocrText
                     let match: SearchEngine.RankedMatch? = await Task.detached(priority: .userInitiated) {
                         SearchEngine.rankItem(
                             item,
                             prepared: prepared,
                             itemStacks: itemStacks,
                             savedIDs: savedIDs,
-                            hydratedText: hydratedText
+                            hydratedText: hydratedText,
+                            ocrText: itemOCR
                         )
                     }.value
                     guard isCurrentWorker() else { return }
                     if let match {
                         let existing = rankedByID[id]
-                        if existing == nil || match.minTier > existing!.minTier || (match.minTier == existing!.minTier && match.totalTier > existing!.totalTier) {
+                        let shouldReplace = existing == nil
+                            || match.minTier > existing!.minTier
+                            || (match.minTier == existing!.minTier && match.totalTier > existing!.totalTier)
+                            || (match.minTier == existing!.minTier && match.totalTier == existing!.totalTier && match.matchedInOCR != existing!.matchedInOCR)
+                        if shouldReplace {
                             rankedByID[id] = match
                             dirty = true
                         }
@@ -1325,12 +1699,13 @@ private enum ShortcutSettingsError: Error, Equatable {
         searchTask = nil
         paletteSearchWorkerID = UUID()
         paletteSearchGeneration += 1
-        guard libraryScope != .snippets else { searchResults = []; paletteSearchComplete = true; autoSelectPending = false; return }
+        guard libraryScope != .snippets else { searchResults = []; paletteOCRMatchedIDs = []; paletteSearchComplete = true; autoSelectPending = false; return }
         let query = searchQuery
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; paletteSearchComplete = true; autoSelectPending = false; return }
+        guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; paletteOCRMatchedIDs = []; paletteSearchComplete = true; autoSelectPending = false; return }
         if trimmed.isEmpty {
             searchResults = indexCache.recentSorted
+            paletteOCRMatchedIDs = []
             paletteSearchComplete = true
             autoSelectFirstIfPending()
             return
@@ -1338,13 +1713,15 @@ private enum ShortcutSettingsError: Error, Equatable {
         let parsed = SearchQuery.parse(trimmed)
         let needsFullText = parsed.needsFullPayloadText && !indexCache.truncatedItemIDs.isEmpty
         if !needsFullText {
-            let immediate = SearchEngine.search(
+            let detailed = SearchEngine.searchDetailed(
                 parsed: parsed,
                 items: indexCache.allSorted,
                 stackNamesByItemID: indexCache.stackNamesByItemID,
-                savedIDs: indexCache.savedIDs
+                savedIDs: indexCache.savedIDs,
+                ocrTextByID: ocrCache.textByID
             )
-            searchResults = immediate
+            searchResults = detailed.map(\.item)
+            paletteOCRMatchedIDs = Set(detailed.filter(\.matchedInOCR).map(\.item.id))
             paletteSearchComplete = true
             let workerID = UUID()
             paletteSearchWorkerID = workerID
@@ -1360,12 +1737,15 @@ private enum ShortcutSettingsError: Error, Equatable {
             return
         }
         // Fast metadata-only provisional preview while off-MainActor full-text scoring + hydration runs.
-        searchResults = SearchEngine.search(
+        let provisional = SearchEngine.searchDetailed(
             parsed: parsed,
             items: indexCache.allSorted,
             stackNamesByItemID: indexCache.stackNamesByItemID,
-            savedIDs: indexCache.savedIDs
+            savedIDs: indexCache.savedIDs,
+            ocrTextByID: ocrCache.textByID
         )
+        searchResults = provisional.map(\.item)
+        paletteOCRMatchedIDs = Set(provisional.filter(\.matchedInOCR).map(\.item.id))
         launchSurfaceSearch(surface: .palette, trimmedQuery: trimmed, parsed: parsed)
     }
 
@@ -1374,36 +1754,43 @@ private enum ShortcutSettingsError: Error, Equatable {
         librarySearchTask = nil
         librarySearchWorkerID = UUID()
         librarySearchGeneration += 1
-        guard !libraryViewingSnippets else { librarySearchResults = []; librarySearchMatchIDs = []; librarySearchComplete = true; return }
+        guard !libraryViewingSnippets else { librarySearchResults = []; librarySearchMatchIDs = []; libraryOCRMatchedIDs = []; librarySearchComplete = true; return }
         let trimmed = librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !lifecycleSuspended, !shuttingDown, !editsLocked else {
             librarySearchResults = []
             librarySearchMatchIDs = []
+            libraryOCRMatchedIDs = []
             librarySearchComplete = true
             return
         }
         let parsed = SearchQuery.parse(trimmed)
         let needsFullText = parsed.needsFullPayloadText && !indexCache.truncatedItemIDs.isEmpty
         if !needsFullText {
-            let immediate = SearchEngine.search(
+            let detailed = SearchEngine.searchDetailed(
                 parsed: parsed,
                 items: indexCache.allSorted,
                 stackNamesByItemID: indexCache.stackNamesByItemID,
-                savedIDs: indexCache.savedIDs
+                savedIDs: indexCache.savedIDs,
+                ocrTextByID: ocrCache.textByID
             )
+            let immediate = detailed.map(\.item)
             librarySearchResults = immediate
             librarySearchMatchIDs = Set(immediate.map(\.id))
+            libraryOCRMatchedIDs = Set(detailed.filter(\.matchedInOCR).map(\.item.id))
             librarySearchComplete = true
             return
         }
-        let provisional = SearchEngine.search(
+        let provisional = SearchEngine.searchDetailed(
             parsed: parsed,
             items: indexCache.allSorted,
             stackNamesByItemID: indexCache.stackNamesByItemID,
-            savedIDs: indexCache.savedIDs
+            savedIDs: indexCache.savedIDs,
+            ocrTextByID: ocrCache.textByID
         )
-        librarySearchResults = provisional
-        librarySearchMatchIDs = Set(provisional.map(\.id))
+        let items = provisional.map(\.item)
+        librarySearchResults = items
+        librarySearchMatchIDs = Set(items.map(\.id))
+        libraryOCRMatchedIDs = Set(provisional.filter(\.matchedInOCR).map(\.item.id))
         launchSurfaceSearch(surface: .library, trimmedQuery: trimmed, parsed: parsed)
     }
     private var previewDemandActive: Bool {
@@ -1427,6 +1814,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     /// work from the previous session is revoked even when the query is already empty;
     /// an established queue keeps its approved snapshot.
     func prepareForPaletteOpen() {
+        recordUserActivity()
         palettePreviewVisible = false
         selectionCursorID = nil
         reconcileVisibleSelection(allowedIDs: [], reset: true)
@@ -1439,11 +1827,13 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     /// Brings an already open palette forward without touching its query or selection.
     func requestPaletteFocus() {
+        recordUserActivity()
         if palettePreviewDemandActive, let first = selectedItems.first?.id, first != previewTargetID { loadPreview(first) }
         paletteOpenCount += 1
     }
     /// Arrow keys from the search field move a single selection through the visible results.
     func moveVisibleSelection(by offset: Int, extend: Bool = false) {
+        recordUserActivity()
         if libraryScope == .snippets {
             let snippets = visibleSnippets
             guard !snippets.isEmpty else { selectedSnippetID = nil; return }
@@ -1478,6 +1868,7 @@ private enum ShortcutSettingsError: Error, Equatable {
         if keepPreview { loadPreview(id) }
     }
     func jumpVisibleSelection(toEnd: Bool, extend: Bool = false) {
+        recordUserActivity()
         if libraryScope == .snippets {
             let snippets = visibleSnippets
             guard !snippets.isEmpty else { selectedSnippetID = nil; return }
@@ -1672,7 +2063,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     _ = state.deleteIfUnchanged(occurrence)
                 }
                 let removed = !snapshot.state.items.contains(where: { $0.id == occurrence.id })
-                if removed { self.invalidateContentOperations() }
+                if removed { self.invalidateContentOperations(clearOCRCache: false) }
                 self.apply(snapshot)
                 if !snapshot.warning {
                     self.status = removed
@@ -1718,7 +2109,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     _ = state.deleteIfUnchanged(approval.occurrence)
                 }
                 let removed = !snapshot.state.items.contains(where: { $0.id == approval.id })
-                if removed { self.invalidateContentOperations() }
+                if removed { self.invalidateContentOperations(clearOCRCache: false) }
                 self.apply(snapshot)
                 if !snapshot.warning {
                     self.status = removed
@@ -1778,9 +2169,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         contentSlots[.combination]?.task.cancel()
     }
     func enableCapture() {
+        guard !isLibraryLocked else { return }
         guard libraryReady, recoveryMessage == nil else { status = String(localized: "Resolve storage recovery before enabling capture.", bundle: L10n.bundle); return }
         acknowledgeUserPresence()
         captureControlGeneration += 1
+        captureResumeGeneration += 1
         let generation = captureControlGeneration
         Task {
             guard let repository else { return }
@@ -1798,23 +2191,51 @@ private enum ShortcutSettingsError: Error, Equatable {
             catch { fail(error) }
         }
     }
-    func disableCapture() { captureControlGeneration += 1; monitor.stop(); perform(allowDuringSuspension: true, { $0.settings.captureEnabled = false; $0.settings.capturePaused = false; $0.settings.pauseUntil = nil }, success: String(localized: "Capture is off.", bundle: L10n.bundle)) }
+    func disableCapture() {
+        guard !isLibraryLocked else { return }
+        captureControlGeneration += 1
+        let expectedResumeGen = captureResumeGeneration
+        pendingCaptureStopCount += 1
+        monitor.stop()
+        perform(
+            allowDuringSuspension: true,
+            captureStopResumeGeneration: expectedResumeGen,
+            onComplete: { [weak self] in self?.pendingCaptureStopCount = max(0, (self?.pendingCaptureStopCount ?? 1) - 1) },
+            { $0.settings.captureEnabled = false; $0.settings.capturePaused = false; $0.settings.pauseUntil = nil },
+            success: String(localized: "Capture is off.", bundle: L10n.bundle)
+        )
+    }
     func pause(until: Date? = nil) {
-        captureControlGeneration += 1; explicitPause = (until == nil); monitor.pause()
-        perform(allowDuringSuspension: true, { $0.settings.pauseUntil = until; $0.settings.capturePaused = true }, success: until.map { String(localized: "Paused until \($0.formatted(date: .abbreviated, time: .shortened)).", bundle: L10n.bundle) } ?? String(localized: "Paused until you resume.", bundle: L10n.bundle))
+        guard !isLibraryLocked else { return }
+        captureControlGeneration += 1
+        let expectedResumeGen = captureResumeGeneration
+        explicitPause = (until == nil)
+        pendingCaptureStopCount += 1
+        monitor.pause()
+        perform(
+            allowDuringSuspension: true,
+            captureStopResumeGeneration: expectedResumeGen,
+            onComplete: { [weak self] in self?.pendingCaptureStopCount = max(0, (self?.pendingCaptureStopCount ?? 1) - 1) },
+            { $0.settings.pauseUntil = until; $0.settings.capturePaused = true },
+            success: until.map { String(localized: "Paused until \($0.formatted(date: .abbreviated, time: .shortened)).", bundle: L10n.bundle) } ?? String(localized: "Paused until you resume.", bundle: L10n.bundle)
+        )
     }
     func resumeCapture() {
-        guard recoveryMessage == nil, state.settings.captureEnabled else { return }
-        captureControlGeneration += 1; let generation = captureControlGeneration
+        let active = isLibraryLocked ? enforcementSettings : state.settings
+        guard recoveryMessage == nil, active.captureEnabled else { return }
+        captureControlGeneration += 1; captureResumeGeneration += 1; let generation = captureControlGeneration
         explicitPause = false
-        Task {
-            guard let repository else { return }
-            do { apply(try await repository.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = false }); if generation == captureControlGeneration { resumeIfPermitted() } }
-            catch { fail(error) }
+        trackMutationTask { [weak self] in
+            guard let self, let repository = self.repository else { return }
+            do {
+                self.apply(try await repository.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = false })
+                if generation == self.captureControlGeneration { self.resumeIfPermitted() }
+            } catch { self.fail(error) }
         }
     }
     /// Only explicit controls call this. Timers and notifications use resumeCapture().
     func resumeCaptureFromUser() {
+        guard !isLibraryLocked else { return }
         guard recoveryMessage == nil, state.settings.captureEnabled else { return }
         acknowledgeUserPresence()
         resumeCapture()
@@ -1825,13 +2246,19 @@ private enum ShortcutSettingsError: Error, Equatable {
         guard recoveryMessage == nil, lifecycleSuspended || screenLocked else { return }
         screenLocked = false
         lifecycleSuspended = false
+        // Never let a user click clear Full Library Lock without Touch ID / password authentication.
+        if isLibraryLocked {
+            resumeIfPermitted()
+            return
+        }
+        accessState = .unlocked
         let generation = captureControlGeneration
         let ids = queue?.retainedIDs ?? []
         Task {
             do {
                 guard let repository else { return }
                 let snapshot = try await repository.mutate { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
-                guard generation == captureControlGeneration, !screenLocked, !lifecycleSuspended, !shuttingDown else { return }
+                guard generation == captureControlGeneration, !screenLocked, !lifecycleSuspended, !isLibraryLocked, !shuttingDown else { return }
                 apply(snapshot)
                 resumeIfPermitted()
                 scheduleLegacyURLMetadataBackfillIfNeeded()
@@ -1842,36 +2269,55 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     var isLifecycleSuspended: Bool { lifecycleSuspended }
-    /// A click on a Winnel control proves an active, unlocked session, so it may clear a
-    /// suspension whose wake or unlock notification was missed.
+    /// A click on a Winnel control proves an active, unlocked macOS session, so it may clear a
+    /// missed wake/unlock suspension, but NEVER bypasses Winnel's Full Library Lock.
     private func acknowledgeUserPresence() {
+        recordUserActivity()
         guard lifecycleSuspended || screenLocked else { return }
         screenLocked = false; lifecycleSuspended = false
+        if !isLibraryLocked { accessState = .unlocked }
     }
     func captureSkipped(_ reason: CaptureSkipReason) {
         guard captureState == .active, recoveryMessage == nil else { return }
+        guard !isLibraryLocked else { return }
         switch reason {
-        case .oversized: status = String(localized: "Last copy wasn't saved: together, its formats exceed Winnel's per-copy limit (\(WinnelStyle.captureLimitLabel(state.settings.captureByteLimit)) of data).", bundle: L10n.bundle)
+        case .oversized: status = String(localized: "Last copy wasn't saved: together, its formats exceed Winnel's per-copy limit (\(WinnelStyle.captureLimitLabel(enforcementSettings.captureByteLimit)) of data).", bundle: L10n.bundle)
         case .invalidImage:
             let policy = pasteboardService.policy
             status = String(localized: "Last copy wasn't saved: the image is unreadable, has several frames, or is larger than \(policy.dimensionLimit) pixels per side or \(policy.pixelLimit / 1_000_000) megapixels.", bundle: L10n.bundle)
         case .unsupported: status = String(localized: "Last copy wasn't saved: Winnel keeps one text, link or PNG, TIFF or JPEG image per copy, or file references.", bundle: L10n.bundle)
         case .filteredKind: status = String(localized: "Last copy skipped by your capture type rules.", bundle: L10n.bundle)
+        case .secretRule: status = String(localized: "Last copy skipped by your privacy rules.", bundle: L10n.bundle)
         default: break
         }
     }
     private func resumeIfPermitted() {
         syncCapturePolicy()
-        monitor.exclusions = state.settings.excludedBundleIdentifiers
+        let active = isLibraryLocked ? enforcementSettings : state.settings
+        monitor.exclusions = active.excludedBundleIdentifiers
         guard !lifecycleSuspended else {
             if monitor.state != .suspended { monitor.suspend() }
             return
         }
-        guard state.settings.captureEnabled, recoveryMessage == nil, !shuttingDown else { monitor.stop(); return }
+        // Preserve already-requested Pause / Turn Off intent while its commit is still in flight.
+        guard pendingCaptureStopCount == 0 else { return }
+        guard active.captureEnabled, recoveryMessage == nil, !shuttingDown else { monitor.stop(); return }
+        if isLibraryLocked && active.effectivePauseCaptureWhileLocked {
+            monitor.pause()
+            return
+        }
         guard !explicitPause else { monitor.pause(); return }
-        if state.settings.capturePaused == true && state.settings.pauseUntil == nil { monitor.pause(); status = String(localized: "Capture paused until you resume.", bundle: L10n.bundle) }
-        else if let deadline = state.settings.pauseUntil, deadline > Date() { monitor.pause() }
-        else { monitor.resume(); refreshClipboardAccessStatus(); if captureState == .active { status = String(localized: "Capture active.", bundle: L10n.bundle) } }
+        if active.capturePaused == true && active.pauseUntil == nil { monitor.pause(); if !isLibraryLocked { status = String(localized: "Capture paused until you resume.", bundle: L10n.bundle) } }
+        else if let deadline = active.pauseUntil, deadline > Date() { monitor.pause() }
+        else {
+            // Keep an already-active monitor running across presentation-only lock transitions so
+            // armed Ignore Next Copy state and unsettled clipboard reads are never silently dropped.
+            if monitor.state != .active {
+                monitor.resume()
+            }
+            refreshClipboardAccessStatus()
+            if captureState == .active && !isLibraryLocked { status = String(localized: "Capture active.", bundle: L10n.bundle) }
+        }
     }
     func refreshClipboardAccessStatus() { clipboardAccessStatus = pasteboardService.permissionStatus }
     /// Called only by the visible Request clipboard access button. The probe is discarded.
@@ -1931,7 +2377,16 @@ private enum ShortcutSettingsError: Error, Equatable {
             settings.effectiveDeduplicationMode != baseline.effectiveDeduplicationMode ||
             settings.excludedBundleIdentifiers != baseline.excludedBundleIdentifiers ||
             settings.captureByteLimit != baseline.captureByteLimit ||
-            settings.effectiveSkippedCaptureKinds != baseline.effectiveSkippedCaptureKinds
+            settings.effectiveSkippedCaptureKinds != baseline.effectiveSkippedCaptureKinds ||
+            settings.effectiveEnabledSecretIgnorePresetIDs != baseline.effectiveEnabledSecretIgnorePresetIDs ||
+            settings.effectiveCustomIgnoreRules != baseline.effectiveCustomIgnoreRules
+        // Withdrawing background OCR takes effect immediately; enabling activates only post-commit.
+        if !settings.effectiveAutomaticImageOCREnabled {
+            backgroundOCRWorkerID = nil
+            backgroundOCRNeedsRescan = false
+            backgroundOCRTask?.cancel()
+            backgroundOCRTask = nil
+        }
         let pauseMonitor = (!isShortcutEdit && affectsCaptureBehavior) || pendingSettingsPausedMonitor
         var generation: Int?
         if pauseMonitor {
@@ -1941,17 +2396,23 @@ private enum ShortcutSettingsError: Error, Equatable {
             if lifecycleSuspended { monitor.suspend() } else { monitor.pause() }
         }
         let retainedQueueIDs = queue?.retainedIDs ?? []
+        let startResetGen = resetGeneration
         let settingsTaskID = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.pendingSettingsWriteTasks.removeValue(forKey: settingsTaskID) }
+            defer {
+                self.pendingSettingsWriteTasks.removeValue(forKey: settingsTaskID)
+                if self.pendingSettings == nil && self.pendingSettingsWriteTasks.isEmpty {
+                    self.reconcileLaunchAtLoginToCommitted()
+                }
+            }
             guard let repository = self.repository else { return }
             do {
                 let snapshot = try await repository.mutate(
                     isStillAuthorized: { [weak self] in
                         await MainActor.run {
                             guard let self else { return false }
-                            guard !self.editsLocked else { return false }
+                            guard !self.editsLocked, self.resetGeneration == startResetGen else { return false }
                             if promotesRAM {
                                 return !self.shuttingDown && !self.lifecycleSuspended && self.editorInvalidationGeneration == lifecycleGen
                             }
@@ -1961,7 +2422,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     isCommitAuthorized: { [weak self] previousState, nextState in
                         await MainActor.run {
                             guard let self else { return false }
-                            guard !self.editsLocked else { return false }
+                            guard !self.editsLocked, self.resetGeneration == startResetGen else { return false }
                             // Classify RAM-to-disk promotion against the authoritative FIFO state so
                             // queued retention sequences (e.g. .oneDay -> .ramOnly -> .oneDay -> .sevenDays)
                             // cannot bypass shutdown/lock revocation when an earlier .ramOnly commits.
@@ -1975,6 +2436,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     }
                 ) { state in
                     let previous = state.settings.retention
+                    let previousMetadataBytes = state.wave1MetadataBytes
                     let merged = Self.mergeSettings(requested: committedSettings, baseline: baseline, current: state.settings)
                     let shortcutsChanged = merged.paletteShortcutKeyCode != state.settings.paletteShortcutKeyCode
                         || merged.paletteShortcutModifiers != state.settings.paletteShortcutModifiers
@@ -1985,7 +2447,22 @@ private enum ShortcutSettingsError: Error, Equatable {
                        merged.paletteShortcutModifiers == merged.nextShortcutModifiers {
                         throw ShortcutSettingsError.duplicatePair
                     }
+                    if merged.effectiveCustomIgnoreRules.count > ContentIgnoreRule.maxRules {
+                        throw SettingsValidationError.customRuleLimitExceeded
+                    }
+                    if merged.effectiveEnabledSecretIgnorePresetIDs.count > 64 {
+                        throw SettingsValidationError.secretPresetLimitExceeded
+                    }
+                    if merged.excludedBundleIdentifiers.count > 4_096
+                        || merged.effectiveDirectPasteAllowlist.count > 4_096
+                        || merged.effectiveDirectPasteDenylist.count > 4_096 {
+                        throw SettingsValidationError.collectionLimitExceeded
+                    }
                     state.settings = merged
+                    if state.wave1MetadataBytes > previousMetadataBytes,
+                       state.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+                        throw SettingsValidationError.metadataLimitExceeded
+                    }
                     if previous != .ramOnly && state.settings.retention == .ramOnly { _ = state.clearRecent() }
                     _ = state.enforceRetention(now: Date(), sessionRetainedIDs: retainedQueueIDs)
                 }
@@ -2026,6 +2503,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 updateSettingsOnly(lastCommittedSettings)
                 syncCapturePolicy()
                 if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
+                if let generation, generation == captureControlGeneration { resumeIfPermitted() }
             } catch is ShortcutSettingsError {
                 guard settingsWrite == settingsGeneration else { return }
                 reconcileLaunchAtLoginToCommitted()
@@ -2039,6 +2517,55 @@ private enum ShortcutSettingsError: Error, Equatable {
                 let conflictMessage = String(localized: "Open and Queue Next must use different shortcuts. Your previous shortcuts were kept.", bundle: L10n.bundle)
                 recordShortcutStatus(conflictMessage)
                 shortcutValidationMessage = conflictMessage
+            } catch let validationError as SettingsValidationError {
+                guard settingsWrite == settingsGeneration else { return }
+                reconcileLaunchAtLoginToCommitted()
+                pendingSettings = nil
+                pendingSettingsTouchesCapture = false
+                pendingSettingsPausedMonitor = false
+                updateSettingsOnly(lastCommittedSettings)
+                syncCapturePolicy()
+                if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
+                if let generation, generation == captureControlGeneration { resumeIfPermitted() }
+                switch validationError {
+                case .customRuleLimitExceeded:
+                    status = String(localized: "You can save up to 32 custom privacy ignore rules.", bundle: L10n.bundle)
+                case .secretPresetLimitExceeded:
+                    status = String(localized: "Too many secret ignore presets are configured.", bundle: L10n.bundle)
+                case .collectionLimitExceeded:
+                    status = String(localized: "That app list has reached Winnel's maximum limit of 4,096 entries.", bundle: L10n.bundle)
+                case .metadataLimitExceeded:
+                    status = String(localized: "That setting exceeds Winnel's encrypted metadata limit. Shorten notes, snippets, or custom rules first.", bundle: L10n.bundle)
+                }
+            } catch LibraryError.manifestTooLarge {
+                guard settingsWrite == settingsGeneration else { return }
+                reconcileLaunchAtLoginToCommitted()
+                pendingSettings = nil
+                pendingSettingsTouchesCapture = false
+                pendingSettingsPausedMonitor = false
+                updateSettingsOnly(lastCommittedSettings)
+                syncCapturePolicy()
+                if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
+                if let generation, generation == captureControlGeneration { resumeIfPermitted() }
+                status = String(localized: "That setting exceeds Winnel's encrypted metadata limit. Shorten notes, snippets, or custom rules first.", bundle: L10n.bundle)
+            } catch let transition as RepositoryTransitionError {
+                if settingsWrite == settingsGeneration {
+                    pendingSettings = nil
+                    pendingSettingsTouchesCapture = false
+                    pendingSettingsPausedMonitor = false
+                    reconcileLaunchAtLoginToCommitted()
+                }
+                apply(transition.snapshot)
+                if transition.cause is CancellationError {
+                    if settingsWrite == settingsGeneration {
+                        updateSettingsOnly(lastCommittedSettings)
+                        syncCapturePolicy()
+                        if let onSettingsRollback { onSettingsRollback(state.settings) } else { onSettingsChanged?(state.settings) }
+                        if let generation, generation == captureControlGeneration { resumeIfPermitted() }
+                    }
+                } else if settingsWrite == settingsGeneration || Self.makesLibraryUnreadable(transition.cause) {
+                    fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
             } catch {
                 if settingsWrite == settingsGeneration { reconcileLaunchAtLoginToCommitted() }
                 // A superseded request's failure only matters if it shows the library is unreadable.
@@ -2050,9 +2577,12 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     private func reconcileLaunchAtLoginToCommitted() {
         guard let applied = launchAtLoginAppliedValue else { return }
-        launchAtLoginAppliedValue = nil
+        let settled = pendingSettings == nil && pendingSettingsWriteTasks.isEmpty
         if applied != lastCommittedSettings.launchAtLogin {
-            _ = loginChoice(lastCommittedSettings.launchAtLogin, previous: applied)
+            let reconciled = loginChoice(lastCommittedSettings.launchAtLogin, previous: applied)
+            launchAtLoginAppliedValue = settled ? nil : reconciled
+        } else if settled {
+            launchAtLoginAppliedValue = nil
         }
     }
     nonisolated static func mergeSettings(requested: Settings, baseline: Settings, current: Settings) -> Settings {
@@ -2108,10 +2638,40 @@ private enum ShortcutSettingsError: Error, Equatable {
         if requested.plainTextByDefault != baseline.plainTextByDefault { result.plainTextByDefault = requested.plainTextByDefault }
         if requested.interfaceTextSize != baseline.interfaceTextSize { result.interfaceTextSize = requested.interfaceTextSize }
         if requested.palettePresentation != baseline.palettePresentation { result.palettePresentation = requested.palettePresentation }
+        if requested.automaticImageOCREnabled != baseline.automaticImageOCREnabled { result.automaticImageOCREnabled = requested.automaticImageOCREnabled }
+        if requested.vaultLockEnabled != baseline.vaultLockEnabled { result.vaultLockEnabled = requested.vaultLockEnabled }
+        if requested.vaultLockTimeoutMinutes != baseline.vaultLockTimeoutMinutes { result.vaultLockTimeoutMinutes = requested.vaultLockTimeoutMinutes }
+        if requested.pauseCaptureWhileLocked != baseline.pauseCaptureWhileLocked { result.pauseCaptureWhileLocked = requested.pauseCaptureWhileLocked }
+        if requested.effectiveEnabledSecretIgnorePresetIDs != baseline.effectiveEnabledSecretIgnorePresetIDs {
+            let reqSet = Set(requested.effectiveEnabledSecretIgnorePresetIDs)
+            let baseSet = Set(baseline.effectiveEnabledSecretIgnorePresetIDs)
+            let added = requested.effectiveEnabledSecretIgnorePresetIDs.filter { !baseSet.contains($0) }
+            let removed = baseSet.subtracting(reqSet)
+            var merged = result.effectiveEnabledSecretIgnorePresetIDs.filter { !removed.contains($0) }
+            for id in added where !merged.contains(id) { merged.append(id) }
+            result.enabledSecretIgnorePresets = merged.isEmpty ? nil : merged
+        }
+        if requested.effectiveCustomIgnoreRules != baseline.effectiveCustomIgnoreRules {
+            let baseByID = Dictionary(uniqueKeysWithValues: baseline.effectiveCustomIgnoreRules.map { ($0.id, $0) })
+            let reqByID = Dictionary(uniqueKeysWithValues: requested.effectiveCustomIgnoreRules.map { ($0.id, $0) })
+            var merged = result.effectiveCustomIgnoreRules
+            // Remove rules deleted relative to baseline.
+            merged.removeAll { baseByID[$0.id] != nil && reqByID[$0.id] == nil }
+            // Update modified rules or append newly added rules. Preserve all concurrent additions
+            // so the FIFO validator can explicitly reject limit overflow instead of silently dropping rules.
+            for rule in requested.effectiveCustomIgnoreRules {
+                if let idx = merged.firstIndex(where: { $0.id == rule.id }) {
+                    if baseByID[rule.id] != rule { merged[idx] = rule }
+                } else if baseByID[rule.id] == nil {
+                    merged.append(rule)
+                }
+            }
+            result.customIgnoreRules = merged.isEmpty ? nil : merged
+        }
         return result
     }
     func finishOnboarding(capture: Bool? = nil, directPaste: Bool, launchAtLogin: Bool, updates: Bool) {
-        guard !editsLocked else { status = String(localized: "Resolve storage recovery before finishing onboarding.", bundle: L10n.bundle); return }
+        guard !editsLocked, !isLibraryLocked else { status = String(localized: "Resolve storage recovery before finishing onboarding.", bundle: L10n.bundle); return }
         captureControlGeneration += 1; let generation = captureControlGeneration
         monitor.stop()
         let login = loginChoice(launchAtLogin, previous: state.settings.launchAtLogin)
@@ -2207,10 +2767,11 @@ private enum ShortcutSettingsError: Error, Equatable {
         }
     }
     func loadPreview(_ id: UUID) {
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewGeneration += 1
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewOCRText = nil; previewGeneration += 1
         previewTargetID = nil
         let generation = previewGeneration
-        let itemKind = state.items.first { $0.id == id }?.kind
+        let targetItem = indexCache.itemsByID[id] ?? state.items.first { $0.id == id }
+        let itemKind = targetItem?.kind
         let isImage = itemKind == .image
         let isURL = itemKind == .url
         let scheduledBefore = contentSlots[.preview]?.id
@@ -2240,9 +2801,17 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation,
                       self.selectedItems.first?.id == id || self.libraryInspectedItemID == id else { return }
+                let currentItem = self.indexCache.itemsByID[id] ?? self.state.items.first { $0.id == id }
+                let resolvedOCR: String?
+                if let currentItem, let explicit = self.explicitOCRResult,
+                   explicit.itemID == id, explicit.fingerprint == currentItem.fingerprint {
+                    resolvedOCR = explicit.text
+                } else {
+                    resolvedOCR = currentItem.flatMap { self.recognizedText(for: $0) }
+                }
                 self.previewThumbnailData = thumbnail
                 self.previewThumbnailImage = thumbnail.flatMap { NSImage(data: $0) }
-                self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewPayload = preview
+                self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewOCRText = resolvedOCR; self.previewPayload = preview
             }
             catch { if self.contentOperationIsCurrent(operation) { self.fail(error) } }
         }
@@ -2460,6 +3029,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
             return
         }
+        recordUserActivity()
         guard let item = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }) else {
             status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
             return
@@ -2669,15 +3239,23 @@ private enum ShortcutSettingsError: Error, Equatable {
         case transformFailed(TextTransformError)
         case outboundTooLarge
     }
-    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool?, transform: TextTransform?, requireSelectionMatch: Bool, dismissPalette: Bool) {
+    func copyWithTransformChain(_ itemID: UUID, chainID: UUID, dismissPalette: Bool = true) {
+        guard !isLibraryLocked,
+              let chain = state.effectiveTransformChains.first(where: { $0.id == chainID }),
+              chain.resolvedSteps != nil else { return }
+        useItem(itemID, paste: false, plainText: true, transform: nil, transformChain: chain, requireSelectionMatch: false, dismissPalette: dismissPalette)
+    }
+    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool?, transform: TextTransform?, transformChain: SavedTransformChain? = nil, requireSelectionMatch: Bool, dismissPalette: Bool) {
+        recordUserActivity()
         cancelPendingClipboardAction()
         let token = claimClipboard()
-        guard let item = state.items.first(where: { $0.id == itemID }) else { return }
+        guard !isLibraryLocked, let item = state.items.first(where: { $0.id == itemID }) else { return }
         // Distinguish explicit user Plain Text request from automatic Plain Text by Default.
-        let automaticPlainText = (plainText == nil) && (transform == nil) && effectivePlainTextByDefault && canCopyPlainText(item)
+        let hasTransform = (transform != nil || transformChain != nil)
+        let automaticPlainText = (plainText == nil) && !hasTransform && effectivePlainTextByDefault && canCopyPlainText(item)
         let explicitPlainText = (plainText == true)
-        let needsText = explicitPlainText || automaticPlainText || transform != nil
-        guard !explicitPlainText && transform == nil || canCopyPlainText(item) else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
+        let needsText = explicitPlainText || automaticPlainText || hasTransform
+        guard !explicitPlainText && !hasTransform || canCopyPlainText(item) else { status = String(localized: "Copy as Plain Text supports text and links.", bundle: L10n.bundle); return }
         let itemKind = item.kind
         let selection = selectionRevision
         let expected = paletteTarget
@@ -2701,7 +3279,21 @@ private enum ShortcutSettingsError: Error, Equatable {
                         let baseText = original.plainText
                         let explicitURL = original.explicitURLString
                         let finalText: String
-                        if let transform {
+                        if let transformChain {
+                            let sourceText: String
+                            if let baseText {
+                                sourceText = baseText
+                            } else if itemKind == .url, let explicitURL {
+                                sourceText = explicitURL
+                            } else {
+                                return .noPlainText
+                            }
+                            do {
+                                finalText = try transformChain.applyStrict(sourceText, explicitURL: explicitURL, isURLClip: itemKind == .url)
+                            } catch let err as TextTransformError {
+                                return .transformFailed(err)
+                            }
+                        } else if let transform {
                             let sourceText: String
                             if let baseText {
                                 sourceText = baseText
@@ -2749,6 +3341,8 @@ private enum ShortcutSettingsError: Error, Equatable {
                                 status = String(localized: "This item is not a valid JSON object or array.", bundle: L10n.bundle)
                             case .invalidURL:
                                 status = String(localized: "This item is not a valid HTTP or HTTPS URL.", bundle: L10n.bundle)
+                            case .unsupportedTransformStep:
+                                status = String(localized: "This transform chain contains a step from a newer version of Winnel.", bundle: L10n.bundle)
                             }
                         }
                         return
@@ -2823,6 +3417,7 @@ private enum ShortcutSettingsError: Error, Equatable {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
             return
         }
+        recordUserActivity()
         cancelPendingClipboardAction()
         let token = claimClipboard()
         guard state.items.contains(where: { $0.id == id }) else {
@@ -2865,6 +3460,12 @@ private enum ShortcutSettingsError: Error, Equatable {
                 if !result.snapshot.warning {
                     self.status = String(localized: "Copied and pinned.", bundle: L10n.bundle)
                     self.onFeedback?(.copied)
+                }
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError),
+                   (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
+                    self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
                 }
             } catch LibraryError.missingItem {
                 if self.mutationAuthorizationGeneration == mutationGen {
@@ -2951,6 +3552,13 @@ private enum ShortcutSettingsError: Error, Equatable {
                     self.status = String(localized: "Details saved.", bundle: L10n.bundle)
                 }
                 onResult?(.success(()))
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError),
+                   (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
+                    self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
+                onResult?(.failure(transition.cause))
             } catch LibraryError.missingItem {
                 self.status = String(localized: "This item expired or was deleted before your changes were saved.", bundle: L10n.bundle)
                 onResult?(.failure(LibraryError.missingItem))
@@ -3225,6 +3833,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 var readChangeCount: Int? = nil
                 var clipboardText: String? = nil
+                var secretPolicyRevAtRead: UInt64 = secretPolicyRevision
                 if needsClipboard, let expectedCount = invocationChangeCount {
                     if monitor.hasPendingRead && monitor.state == .active {
                         await monitor.waitForSettledProvenance(changeCount: expectedCount)
@@ -3241,7 +3850,7 @@ private enum ShortcutSettingsError: Error, Equatable {
                     guard monitor.permitsSnippetClipboard(changeCount: expectedCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
                         status = monitor.isIgnoredChangeCount(expectedCount)
                             ? String(localized: "Current clipboard was skipped by Ignore Next Copy and cannot be inserted into {{clipboard}}.", bundle: L10n.bundle)
-                            : String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
+                            : String(localized: "Current clipboard cannot be inserted into {{clipboard}} under your active privacy rules.", bundle: L10n.bundle)
                         return
                     }
                     let readResult = await monitor.readPlainTextForSnippet(
@@ -3255,6 +3864,18 @@ private enum ShortcutSettingsError: Error, Equatable {
                     }
                     switch readResult {
                     case let .text(text, changeCount):
+                        // Always evaluate active Secret Ignore Rules directly on the actual clipboard text
+                        // (covering paused, disabled, or not-yet-polled capture generations).
+                        let secretConfig = currentSecretIgnoreConfiguration()
+                        secretPolicyRevAtRead = secretConfig.revision
+                        if secretConfig.isActive {
+                            let matchedSecret = try await detachedContent { secretConfig.matches(text) }
+                            guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                            if matchedSecret {
+                                status = String(localized: "Current clipboard matched a privacy rule and was not inserted into {{clipboard}}.", bundle: L10n.bundle)
+                                return
+                            }
+                        }
                         clipboardText = text
                         readChangeCount = changeCount
                     case .blockedMarker:
@@ -3322,10 +3943,17 @@ private enum ShortcutSettingsError: Error, Equatable {
                     return
                 }
                 if let expectedWriteCount = readChangeCount {
+                    let currentSecret = currentSecretIgnoreConfiguration()
+                    if currentSecret.revision != secretPolicyRevAtRead {
+                        if currentSecret.isActive, let text = clipboardText, currentSecret.matches(text) {
+                            status = String(localized: "Current clipboard matched a privacy rule and was not inserted into {{clipboard}}.", bundle: L10n.bundle)
+                            return
+                        }
+                    }
                     guard monitor.permitsSnippetClipboard(changeCount: expectedWriteCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
                         status = monitor.isIgnoredChangeCount(expectedWriteCount)
                             ? String(localized: "Current clipboard was skipped by Ignore Next Copy and cannot be inserted into {{clipboard}}.", bundle: L10n.bundle)
-                            : String(localized: "Current clipboard cannot be inserted into {{clipboard}} while app exclusions are active without verified capture.", bundle: L10n.bundle)
+                            : String(localized: "Current clipboard cannot be inserted into {{clipboard}} under your active privacy rules.", bundle: L10n.bundle)
                         return
                     }
                     switch pasteboardService.writeIfUnchanged(payload, expectedChangeCount: expectedWriteCount, permissionOverride: monitor.currentPermissionStatus()) {
@@ -3396,6 +4024,12 @@ private enum ShortcutSettingsError: Error, Equatable {
                 if !snapshot.warning, snapshot.state.items.first(where: { $0.id == id })?.isPinned == true {
                     self.status = String(localized: "Item pinned.", bundle: L10n.bundle)
                 }
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError),
+                   (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
+                    self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
             } catch LibraryError.missingItem {
                 self.status = String(localized: "This item expired or was deleted before it could be pinned.", bundle: L10n.bundle)
             } catch LibraryError.manifestTooLarge {
@@ -3443,6 +4077,14 @@ private enum ShortcutSettingsError: Error, Equatable {
                     _ = try state.setPinned(id, desiredPinned, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
                 self.apply(snapshot)
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError) {
+                    let genMatches = confirmedRemoval ? (self.nonShutdownLifecycleGeneration == removalGen) : (self.mutationAuthorizationGeneration == mutationGen)
+                    if genMatches || Self.makesLibraryUnreadable(transition.cause) {
+                        self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                    }
+                }
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
             } catch is CancellationError {
@@ -3477,8 +4119,16 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 self.apply(snapshot)
                 if !snapshot.warning { self.status = String(localized: "Stack saved.", bundle: L10n.bundle) }
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError),
+                   (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
+                    self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
             } catch StaleSelectionError.expired {
                 self.status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            } catch LibraryError.invalidAnnotation {
+                self.status = String(localized: "You have reached Winnel's maximum saved stack limit.", bundle: L10n.bundle)
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
             } catch is CancellationError {
@@ -3547,6 +4197,12 @@ private enum ShortcutSettingsError: Error, Equatable {
                 }
                 self.apply(snapshot)
                 if !snapshot.warning { self.status = String(localized: "Added to stack.", bundle: L10n.bundle) }
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError),
+                   (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
+                    self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
             } catch is CancellationError {
@@ -3570,7 +4226,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     func deleteEverywhere(_ id: UUID) { deleteEverywhere([id]) }
     func deleteEverywhere(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        invalidateContentOperations()
+        invalidateContentOperations(clearOCRCache: false)
         perform(confirmedRemoval: true, { state in for id in ids { state.deleteEverywhere(id) } }, success: ids.count == 1 ? String(localized: "Deleted from all app locations.", bundle: L10n.bundle) : String(localized: "Deleted \(ids.count) items from all app locations.", bundle: L10n.bundle))
     }
     /// Runs the real library mutation on a copy so confirmations name exactly what would be removed.
@@ -3611,7 +4267,7 @@ private enum ShortcutSettingsError: Error, Equatable {
     func itemsRemovedByRecentLimit(_ limit: Int) -> Int {
         itemsRemovedByPolicyChange(recentLimit: limit)
     }
-    func clearRecent() { invalidateContentOperations(); perform(confirmedRemoval: true, { _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
+    func clearRecent() { invalidateContentOperations(clearOCRCache: false); perform(confirmedRemoval: true, { _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
     func makeClearRecentWindow(since cutoff: Date, title: String) -> ClearRecentWindow {
         let occurrences = Set(state.items.filter { $0.isRecent && $0.copiedAt >= cutoff }.map(\.occurrenceToken))
         return ClearRecentWindow(title: title, approvedOccurrences: occurrences)
@@ -3621,34 +4277,120 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func clearRecent(_ window: ClearRecentWindow) {
         guard !window.approvedOccurrences.isEmpty else { return }
-        invalidateContentOperations()
+        invalidateContentOperations(clearOCRCache: false)
         let occurrences = window.approvedOccurrences
         perform(confirmedRemoval: true, { _ = $0.clearRecent(matching: occurrences) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
     }
-    func resetStorageAfterConfirmation() { deleteAllData() }
+    func resetStorageAfterConfirmation() {
+        let requiresAuth = isLibraryLocked || (enforcementSettings.effectiveVaultLockEnabled && !libraryReady)
+        if requiresAuth {
+            guard deviceAuthenticator.canAuthenticate() else {
+                status = String(localized: "macOS authentication is required to erase a locked library, but authentication is unavailable. Check Touch ID & Password settings.", bundle: L10n.bundle)
+                return
+            }
+            authGeneration &+= 1
+            let expectedAuth = authGeneration
+            let expectedRecovery = recoveryGeneration
+            Task { [weak self] in
+                guard let self, !self.shuttingDown else { return }
+                let reason = String(localized: "Authenticate to erase the encrypted Winnel library", bundle: L10n.bundle)
+                let result = await self.deviceAuthenticator.authenticate(reason: reason)
+                guard !self.shuttingDown else { return }
+                guard result == .authenticated else {
+                    switch result {
+                    case .unavailable:
+                        self.status = String(localized: "macOS authentication is unavailable. Library was not erased.", bundle: L10n.bundle)
+                    case .failed:
+                        self.status = String(localized: "Authentication failed. Library was not erased.", bundle: L10n.bundle)
+                    case .canceled, .authenticated:
+                        self.status = String(localized: "Authentication canceled. Library was not erased.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard self.authGeneration == expectedAuth,
+                      self.recoveryGeneration == expectedRecovery,
+                      !self.screenLocked else {
+                    self.status = String(localized: "Authentication expired before erase began. Library was not erased.", bundle: L10n.bundle)
+                    return
+                }
+                self.performDeleteAllData(expectedAuth: expectedAuth, expectedRecovery: expectedRecovery)
+            }
+            return
+        }
+        performDeleteAllData(expectedAuth: nil, expectedRecovery: nil)
+    }
     func deleteAllData() {
-        captureControlGeneration += 1; explicitPause = true; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.pause()
+        guard !isLibraryLocked else { return }
+        performDeleteAllData(expectedAuth: nil, expectedRecovery: nil)
+    }
+    private func performDeleteAllData(expectedAuth: UInt64?, expectedRecovery: Int?) {
+        resetGeneration += 1
+        let startResetGen = resetGeneration
+        let startSuspensionGen = suspensionGeneration
+        let startAccessGen = accessGeneration
+        let startAuthGen = expectedAuth ?? authGeneration
+        let startRecoveryGen = expectedRecovery ?? recoveryGeneration
+        cancelPendingSettingsAndReconcileExternalEffects()
+        captureControlGeneration += 1; explicitPause = true; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(clearOCRAttempts: true); monitor.pause()
         let recoverySeed = fixtureRecoverySeed
         trackMutationTask(confirmedRemoval: true) { [weak self] in
             guard let self else { return }
             do {
                 guard let repository = self.repository else { self.status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
-                let resetSnapshot = try await repository.reset(pausingCapture: true, onBeforeCommit: {
-                    // Only an explicit reset of the generated fixture releases its RAM key,
-                    // right after vault files are removed and before the paused manifest saves.
-                    if let recoverySeed { await recoverySeed.keys.release() }
-                })
+                let resetSnapshot = try await repository.reset(
+                    pausingCapture: true,
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            // Confirmed Delete All Data drains across shutdown (matching other confirmed
+                            // removals), while still revoking on screen lock, manual lock, suspension,
+                            // or a newer recovery/reset transition.
+                            guard !self.screenLocked,
+                                  self.resetGeneration == startResetGen,
+                                  self.suspensionGeneration == startSuspensionGen,
+                                  self.accessGeneration == startAccessGen,
+                                  self.authGeneration == startAuthGen,
+                                  self.recoveryGeneration == startRecoveryGen else { return false }
+                            return true
+                        }
+                    },
+                    onBeforeCommit: {
+                        // Only an explicit reset of the generated fixture releases its RAM key,
+                        // right after vault files are removed and before the paused manifest saves.
+                        if let recoverySeed { await recoverySeed.keys.release() }
+                    }
+                )
                 self.libraryReady = true
                 self.recoveryMessage = nil; self.explicitPause = true
+                let preserveNewerLock = self.screenLocked
+                    || self.lifecycleSuspended
+                    || self.suspensionGeneration != startSuspensionGen
+                    || self.accessGeneration != startAccessGen
+                    || self.authGeneration != startAuthGen
+                let wasLocked = self.isLibraryLocked
+                if !preserveNewerLock {
+                    self.isLibraryLocked = false
+                    self.accessState = .unlocked
+                    self.accessGeneration &+= 1
+                    WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: self.accessGeneration)
+                }
                 self.apply(resetSnapshot)
+                if wasLocked && !self.isLibraryLocked { self.onLockStateChanged?(false) }
                 self.onSettingsChanged?(self.state.settings)
                 self.onUpdatePreference?(self.effectiveUpdateChecksEnabled)
-                self.status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
+                if !self.isLibraryLocked {
+                    self.status = String(localized: "All app content deleted. Capture is paused; resume when ready.", bundle: L10n.bundle)
+                }
+            } catch is CancellationError {
+                if !self.isLibraryLocked && !self.shuttingDown {
+                    self.status = String(localized: "Library erase was canceled before completion. Existing content remains.", bundle: L10n.bundle)
+                }
+                return
             } catch let transition as RepositoryTransitionError {
                 // Files were already deleted; immediately show the authoritative empty state so
                 // UI never lists deleted clips, then enter partialReset recovery truthfully.
                 self.apply(transition.snapshot)
-                self.fail(transition.cause)
+                self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
             } catch { self.fail(error) }
         }
     }
@@ -4042,7 +4784,13 @@ private enum ShortcutSettingsError: Error, Equatable {
                 let text = NSTextView(frame: scroll.bounds); text.isEditable = false; text.string = document.preview; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular); text.isVerticallyResizable = true; text.textContainer?.widthTracksTextView = true
                 scroll.documentView = text; confirmation.accessoryView = scroll
                 confirmation.addButton(withTitle: String(localized: "Export", bundle: L10n.bundle)); confirmation.addButton(withTitle: String(localized: "Cancel", bundle: L10n.bundle))
-                guard confirmation.runModal() == .alertFirstButtonReturn, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+                activeExportModalAlert = confirmation
+                activeExportModalPreviewView = text
+                let response = confirmation.runModal()
+                text.string = ""
+                if activeExportModalAlert === confirmation { activeExportModalAlert = nil }
+                if activeExportModalPreviewView === text { activeExportModalPreviewView = nil }
+                guard response == .alertFirstButtonReturn, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
             }
             try await detachedContent { try ExportWriter.write(document: document, to: url) }
             guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }; status = String(localized: "Selected content exported.", bundle: L10n.bundle)
@@ -4139,28 +4887,82 @@ private enum ShortcutSettingsError: Error, Equatable {
             let snapshot = try await repository.load(now: Date(), allowInteractiveKey: true)
             libraryReady = true
             recoveryMessage = nil
+            explicitPause = true
+            enforcementSettings = snapshot.state.settings
+            if snapshot.state.settings.effectiveVaultLockEnabled {
+                isLibraryLocked = true
+                accessState = .locked
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+            } else {
+                isLibraryLocked = false
+                accessState = lifecycleSuspended ? .suspended : .unlocked
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            }
             apply(snapshot)
+            if isLibraryLocked { onLockStateChanged?(true) }
             guard recoveryMessage == nil else { return }
             // Same callbacks as a successful startup: saved shortcuts return, capture stays paused
             // indefinitely until the user explicitly resumes (persisting pause and clearing any stale timed deadline).
-            if state.settings.captureEnabled && (state.settings.capturePaused != true || state.settings.pauseUntil != nil) {
+            if enforcementSettings.captureEnabled && (enforcementSettings.capturePaused != true || enforcementSettings.pauseUntil != nil) {
                 let pausedSnapshot = try await repository.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = true }
                 apply(pausedSnapshot)
                 guard recoveryMessage == nil else { return }
             }
-            onSettingsChanged?(state.settings)
+            onSettingsChanged?(enforcementSettings)
             onUpdatePreference?(effectiveUpdateChecksEnabled)
             explicitPause = true
-            if state.settings.captureEnabled { monitor.pause() } else { monitor.stop() }
-            status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
-            scheduleLegacyURLMetadataBackfillIfNeeded()
+            if enforcementSettings.captureEnabled { monitor.pause() } else { monitor.stop() }
+            if !isLibraryLocked {
+                status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+                scheduleLegacyURLMetadataBackfillIfNeeded()
+                scheduleBackgroundOCRIfNeeded()
+            }
         } catch let transition as RepositoryTransitionError {
             libraryReady = true
-            apply(transition.snapshot)
-            onSettingsChanged?(state.settings)
+            explicitPause = true
+            enforcementSettings = transition.snapshot.state.settings
+            if transition.snapshot.state.settings.effectiveVaultLockEnabled {
+                isLibraryLocked = true
+                accessState = .locked
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+            } else {
+                isLibraryLocked = false
+                accessState = lifecycleSuspended ? .suspended : .unlocked
+                accessGeneration &+= 1
+                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            }
+            var presentationSnapshot = transition.snapshot
+            _ = presentationSnapshot.state.enforceRetention(now: Date(), sessionRetainedIDs: [])
+            apply(presentationSnapshot)
+            onSettingsChanged?(enforcementSettings)
             onUpdatePreference?(effectiveUpdateChecksEnabled)
-            fail(transition.cause)
+            if isLibraryLocked { onLockStateChanged?(true) }
+            fail(transition.cause, incompleteOperation: transition.incompleteOperation)
         } catch { fail(error) } }
+    }
+    /// Clears and aborts any active application-modal export preview alert (and optionally any
+    /// other active AppKit modal panel on lock) at most once per modal window so plaintext previews
+    /// can never remain visible behind Full Library Lock, sleep, or recovery.
+    func dismissActiveExportModal(includeAnyActiveModal: Bool = false) {
+        activeExportModalPreviewView?.string = ""
+        activeExportModalPreviewView = nil
+        if let alert = activeExportModalAlert {
+            activeExportModalAlert = nil
+            alert.window.orderOut(nil)
+            if let modal = NSApp.modalWindow, modal !== lastAbortedModalWindow {
+                lastAbortedModalWindow = modal
+                NSApp.abortModal()
+            }
+            return
+        }
+        if includeAnyActiveModal, let modal = NSApp.modalWindow, modal !== lastAbortedModalWindow {
+            lastAbortedModalWindow = modal
+            modal.orderOut(nil)
+            NSApp.abortModal()
+        }
     }
     private func prepareExportModal() {
         cancelPendingClipboardAction()
@@ -4181,22 +4983,37 @@ private enum ShortcutSettingsError: Error, Equatable {
     func handleLifecycleSuspension(screenLocked locked: Bool = false) {
         if locked { screenLocked = true }
         let inFlightHydration = synthesizedTextHydrationTask
-        lifecycleSuspended = true; suspensionGeneration += 1; captureControlGeneration += 1; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(); monitor.suspend()
+        let inFlightBGOCR = backgroundOCRTask
+        let inFlightManualOCR = manualOCRTask
+        lifecycleSuspended = true; suspensionGeneration += 1; captureControlGeneration += 1
+        if enforcementSettings.effectiveVaultLockEnabled && !isLibraryLocked {
+            enterLockedState(pausingCapture: false)
+        } else {
+            deviceAuthenticator.cancelActiveAuthentication()
+            authGeneration &+= 1
+            invalidateOpenEditorsForLifecycle()
+            invalidateContentOperations()
+        }
+        if !isLibraryLocked { accessState = .suspended }
+        monitor.suspend()
         status = String(localized: "Capture paused while locked or asleep.", bundle: L10n.bundle)
         let repo = repository
         Task {
             await inFlightHydration?.value
+            await inFlightBGOCR?.value
+            await inFlightManualOCR?.value
             await repo?.clearCachedKey()
         }
     }
     func handleScreenUnlocked() { screenLocked = false; resumeAfterWake() }
     /// Wake and session activation never end a suspension while the screen is known to be locked,
-    /// and never expose results until retention enforcement has completed.
+    /// NEVER bypass Full Library Lock without authentication, and never expose results until
+    /// retention enforcement has completed.
     func resumeAfterWake() {
         guard !screenLocked, !screenLockProbe() else { return }
         let generation = captureControlGeneration
         let wakeSuspension = suspensionGeneration
-        guard !editsLocked else { lifecycleSuspended = false; return }
+        guard !editsLockedExcludingLock else { lifecycleSuspended = false; return }
         let ids = queue?.retainedIDs ?? []
         Task {
             do {
@@ -4204,10 +5021,15 @@ private enum ShortcutSettingsError: Error, Equatable {
                 let snapshot = try await repository.mutate { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
                 guard wakeSuspension == suspensionGeneration, !screenLocked, !screenLockProbe(), !shuttingDown else { return }
                 lifecycleSuspended = false
+                if !isLibraryLocked { accessState = .unlocked }
                 apply(snapshot)
                 if generation == captureControlGeneration { resumeIfPermitted() }
-                scheduleLegacyURLMetadataBackfillIfNeeded()
-                hydrateSynthesizedTextDragMetadataIfNeeded()
+                if !isLibraryLocked {
+                    scheduleLegacyURLMetadataBackfillIfNeeded()
+                    hydrateSynthesizedTextDragMetadataIfNeeded()
+                    scheduleBackgroundOCRIfNeeded()
+                    resetIdleLockTimer()
+                }
             } catch {
                 if wakeSuspension == suspensionGeneration { lifecycleSuspended = false }
                 fail(error)
@@ -4216,17 +5038,37 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     private func tick() {
         expireQueue()
-        // Maintenance and timed-pause expiry never touch the vault while unreadable, storage-full
-        // recovery is active (so selection/settings stay stable while the user frees space),
-        // locked/asleep, or shutting down.
-        guard !editsLocked, recoveryMessage == nil, !lifecycleSuspended, !shuttingDown else { return }
+        // Maintenance continues expiring old recent items even while Full Library Lock is active
+        // (PRD §5), while keeping UI redacted via `apply(_:)`. Never touches the vault during
+        // unreadable/storage-full recovery, macOS sleep/screen-lock, or shutdown.
+        guard !editsLockedExcludingLock, recoveryMessage == nil, !lifecycleSuspended, !shuttingDown else { return }
         expireTimedPause()
         let ids = queue?.retainedIDs ?? []
-        perform { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
+        let repo = repository
+        let mutGen = mutationAuthorizationGeneration
+        trackMutationTask { [weak self] in
+            guard let self, let repo else { return }
+            do {
+                let snapshot = try await repo.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.editsLockedExcludingLock && !self.lifecycleSuspended && !self.shuttingDown && self.mutationAuthorizationGeneration == mutGen
+                    }
+                }) { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
+                self.apply(snapshot)
+                if !self.isLibraryLocked { self.scheduleBackgroundOCRIfNeeded() }
+            } catch is CancellationError {
+                return
+            } catch {
+                if self.mutationAuthorizationGeneration == mutGen || Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                }
+            }
+        }
     }
     func expireTimedPause(now: Date = Date()) {
-        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !explicitPause, recoveryMessage == nil,
-              let until = state.settings.pauseUntil, until <= now else { return }
+        guard !editsLockedExcludingLock, !lifecycleSuspended, !shuttingDown, !explicitPause, recoveryMessage == nil,
+              let until = enforcementSettings.pauseUntil, until <= now else { return }
         captureControlGeneration += 1; let generation = captureControlGeneration
         let expectedDeadline = until
         Task {
@@ -4244,16 +5086,1042 @@ private enum ShortcutSettingsError: Error, Equatable {
     }
     func shutdown() async {
         let inFlightHydration = synthesizedTextHydrationTask
-        captureControlGeneration += 1; shuttingDown = true; invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
+        let inFlightBGOCR = backgroundOCRTask
+        let inFlightManualOCR = manualOCRTask
+        deviceAuthenticator.cancelActiveAuthentication()
+        idleLockTimer?.invalidate(); idleLockTimer = nil
+        captureControlGeneration += 1; shuttingDown = true; invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(clearOCRAttempts: true); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
         await inFlightHydration?.value
+        await inFlightBGOCR?.value
+        await inFlightManualOCR?.value
         // Allow any already-confirmed non-RAM-promoting settings write (such as switching to
         // RAM-only retention to clear recent history) and confirmed removals (snippet deletes,
         // annotation clears, confirmed deletes) to complete before shutdown maintenance.
         await waitForSettingsWrite()
         let removals = Array(pendingConfirmedRemovalTasks.values)
         for task in removals { await task.value }
-        do { if let repository, !editsLocked { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
+        do { if let repository, !editsLockedExcludingLock { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
         await repository?.clearCachedKey()
         if fixtureMode, let vaultDirectory { try? FileManager.default.removeItem(at: vaultDirectory) }
+    }
+
+    // MARK: - Wave 2: Full Library Lock (LocalAuthentication)
+
+    var canAuthenticateWithDevice: Bool { deviceAuthenticator.canAuthenticate() }
+
+    /// Records explicit user interaction with unlocked Winnel UI to defer idle auto-lock.
+    /// Uses an O(1) timestamp update rather than reallocating timers on high-frequency scroll/key events.
+    func recordUserActivity() {
+        guard !isLibraryLocked, enforcementSettings.effectiveVaultLockEnabled else { return }
+        lastUserActivityAt = Date()
+        if idleLockTimer == nil && enforcementSettings.effectiveVaultLockTimeoutMinutes > 0 {
+            resetIdleLockTimer()
+        }
+    }
+
+    private func resetIdleLockTimer() {
+        idleLockTimer?.invalidate()
+        idleLockTimer = nil
+        guard !isLibraryLocked, !shuttingDown, enforcementSettings.effectiveVaultLockEnabled else { return }
+        let minutes = enforcementSettings.effectiveVaultLockTimeoutMinutes
+        guard minutes > 0 else { return }
+        lastUserActivityAt = Date()
+        scheduleIdleLockTimer(after: TimeInterval(minutes * 60))
+    }
+
+    private func scheduleIdleLockTimer(after interval: TimeInterval) {
+        idleLockTimer?.invalidate()
+        idleLockTimer = nil
+        guard !isLibraryLocked, !shuttingDown, enforcementSettings.effectiveVaultLockEnabled else { return }
+        let clamped = max(1, interval)
+        let timer = Timer(timeInterval: clamped, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,
+                      !self.isLibraryLocked,
+                      !self.shuttingDown,
+                      self.enforcementSettings.effectiveVaultLockEnabled else { return }
+                let minutes = self.enforcementSettings.effectiveVaultLockTimeoutMinutes
+                guard minutes > 0 else { return }
+                let timeout = TimeInterval(minutes * 60)
+                let elapsed = Date().timeIntervalSince(self.lastUserActivityAt)
+                if elapsed >= timeout - 0.5 {
+                    self.lockLibrary()
+                } else {
+                    self.scheduleIdleLockTimer(after: max(1, timeout - elapsed))
+                }
+            }
+        }
+        timer.tolerance = min(10, clamped * 0.05)
+        // Add in `.common` RunLoop mode so idle auto-lock still fires while an export modal or menu is open.
+        RunLoop.main.add(timer, forMode: .common)
+        idleLockTimer = timer
+    }
+
+    private func enterLockedState(pausingCapture: Bool) {
+        let hadPendingOverlay = pendingSettings != nil
+        deviceAuthenticator.cancelActiveAuthentication()
+        authGeneration &+= 1
+        idleLockTimer?.invalidate()
+        idleLockTimer = nil
+        isLibraryLocked = true
+        accessState = .locked
+        accessGeneration &+= 1
+        WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+        invalidateOpenEditorsForLifecycle()
+        invalidateContentOperations()
+        let canceledPendingSettings = cancelPendingSettingsAndReconcileExternalEffects()
+        inApplySnapshot = true
+        state = Self.redactedPresentationState(from: enforcementSettings)
+        inApplySnapshot = false
+        usageBytes = 0
+        syncCapturePolicy()
+        if canceledPendingSettings {
+            if let onSettingsRollback { onSettingsRollback(enforcementSettings) } else { onSettingsChanged?(enforcementSettings) }
+        }
+        if pausingCapture && enforcementSettings.effectivePauseCaptureWhileLocked {
+            captureControlGeneration += 1
+            monitor.pause()
+        } else if !enforcementSettings.effectivePauseCaptureWhileLocked {
+            resumeIfPermitted()
+        }
+        if hadPendingOverlay {
+            status = String(localized: "Winnel is locked. Unsaved settings changes were discarded.", bundle: L10n.bundle)
+        }
+        onLockStateChanged?(true)
+    }
+
+    /// Manually locks Winnel's UI behind Touch ID / Mac password (available whenever Library Lock is enabled).
+    func lockLibrary() {
+        guard libraryReady, enforcementSettings.effectiveVaultLockEnabled, !isLibraryLocked else { return }
+        let hadPendingSettings = pendingSettings != nil
+        enterLockedState(pausingCapture: true)
+        if !hadPendingSettings {
+            status = String(localized: "Winnel is locked. Authenticate to view your library.", bundle: L10n.bundle)
+        }
+    }
+
+    /// Prompts Touch ID / Apple Watch / Mac password to unlock Winnel, enforcing retention BEFORE
+    /// publishing any content back to SwiftUI. If macOS missed a screen-unlock notification while
+    /// Winnel was locked, clicking Unlock checks live session state and still requires fresh device
+    /// authentication. If the vault became unreadable or write-refused while locked, unlock exposes
+    /// RecoveryView (with expired items trimmed in memory) rather than stranding the user.
+    func unlockLibrary() async {
+        guard libraryReady, isLibraryLocked, !shuttingDown else { return }
+        if screenLocked {
+            // Recover cleanly from a missed macOS unlock notification when the live session is unlocked;
+            // still requires fresh Touch ID / Mac password evaluation below.
+            guard !screenLockProbe() else { return }
+            screenLocked = false
+            lifecycleSuspended = false
+        }
+        guard accessState != .authenticating else { return }
+        accessState = .authenticating
+        authGeneration &+= 1
+        let expectedAuth = authGeneration
+        let expectedSuspension = suspensionGeneration
+        let reason = String(localized: "Unlock your Winnel clipboard library", bundle: L10n.bundle)
+        let result = await deviceAuthenticator.authenticate(reason: reason)
+        guard authGeneration == expectedAuth, suspensionGeneration == expectedSuspension, !shuttingDown, !screenLocked else {
+            if isLibraryLocked { accessState = .locked }
+            return
+        }
+        guard result == .authenticated else {
+            accessState = .locked
+            if result == .unavailable {
+                status = String(localized: "macOS authentication is unavailable. Check Touch ID & Password settings.", bundle: L10n.bundle)
+            } else if result == .failed {
+                status = String(localized: "Authentication failed. Winnel remains locked.", bundle: L10n.bundle)
+            }
+            return
+        }
+        guard let repository else {
+            accessState = .locked
+            return
+        }
+        do {
+            // If the vault already revoked writes while locked, surface RecoveryView immediately
+            // (with expired items trimmed in memory) rather than unlocking a write-refused UI.
+            guard await repository.isWritable else { throw RepositoryWriteRefused() }
+            // Enforce retention before showing any content after unlock (PRD §5).
+            let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.authGeneration == expectedAuth
+                        && self.suspensionGeneration == expectedSuspension
+                        && !self.shuttingDown
+                        && !self.screenLocked
+                }
+            }) { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: []) }
+            guard authGeneration == expectedAuth, suspensionGeneration == expectedSuspension, !shuttingDown, !screenLocked else {
+                accessState = .locked
+                return
+            }
+            isLibraryLocked = false
+            accessState = lifecycleSuspended ? .suspended : .unlocked
+            accessGeneration &+= 1
+            WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            apply(snapshot)
+            onLockStateChanged?(false)
+            resumeIfPermitted()
+            scheduleLegacyURLMetadataBackfillIfNeeded()
+            hydrateSynthesizedTextDragMetadataIfNeeded()
+            scheduleBackgroundOCRIfNeeded()
+            resetIdleLockTimer()
+        } catch is CancellationError {
+            if isLibraryLocked { accessState = .locked }
+            return
+        } catch {
+            guard authGeneration == expectedAuth, suspensionGeneration == expectedSuspension, !shuttingDown, !screenLocked else {
+                accessState = .locked
+                return
+            }
+            var fallback = await repository.currentSnapshot()
+            // Revalidate authentication and lifecycle state AFTER `currentSnapshot()` suspension!
+            guard authGeneration == expectedAuth, suspensionGeneration == expectedSuspension, !shuttingDown, !screenLocked else {
+                accessState = .locked
+                return
+            }
+            _ = fallback.state.enforceRetention(now: Date(), sessionRetainedIDs: [])
+            isLibraryLocked = false
+            apply(fallback)
+            onLockStateChanged?(false)
+            fail(error)
+            // Classify readable (e.g. `.storageFull`) vs hard unreadable recovery consistently with `fail(_:)`.
+            let hard = isHardRecovery || !libraryReady
+            accessState = hard ? .unreadableRecovery : (lifecycleSuspended ? .suspended : .unlocked)
+            accessGeneration &+= 1
+            WinnelItemDragID.AccessGate.shared.update(unlocked: !hard, generation: accessGeneration)
+            if !hard { resetIdleLockTimer() }
+        }
+    }
+
+    /// Enables or disables Full Library Lock only after live device-owner authentication succeeds.
+    /// Refuses enabling when `canAuthenticateWithDevice` is false so a passwordless account can
+    /// never lock itself out of Winnel. Binds the repository mutation to auth & lifecycle generations.
+    @discardableResult
+    func setVaultLockEnabled(_ enabled: Bool) async -> Bool {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, let repository else { return false }
+        if enabled && !deviceAuthenticator.canAuthenticate() {
+            status = String(localized: "Library Lock requires Touch ID or a macOS login password.", bundle: L10n.bundle)
+            return false
+        }
+        authGeneration &+= 1
+        let expectedAuth = authGeneration
+        let startAccessGen = accessGeneration
+        let startSuspensionGen = suspensionGeneration
+        let reason = enabled
+            ? String(localized: "Enable Library Lock for Winnel", bundle: L10n.bundle)
+            : String(localized: "Disable Library Lock for Winnel", bundle: L10n.bundle)
+        let authResult = await deviceAuthenticator.authenticate(reason: reason)
+        guard authResult == .authenticated,
+              authGeneration == expectedAuth,
+              accessGeneration == startAccessGen,
+              suspensionGeneration == startSuspensionGen,
+              !editsLocked, !lifecycleSuspended, !screenLocked, !shuttingDown else {
+            if !shuttingDown && !isLibraryLocked {
+                status = String(localized: "Authentication canceled. Library Lock setting was not changed.", bundle: L10n.bundle)
+            }
+            return false
+        }
+        do {
+            let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.authGeneration == expectedAuth
+                        && self.accessGeneration == startAccessGen
+                        && self.suspensionGeneration == startSuspensionGen
+                        && !self.editsLocked
+                        && !self.lifecycleSuspended
+                        && !self.screenLocked
+                        && !self.shuttingDown
+                }
+            }) { state in
+                state.settings.vaultLockEnabled = enabled ? true : nil
+                if enabled && state.settings.vaultLockTimeoutMinutes == nil {
+                    state.settings.vaultLockTimeoutMinutes = 15
+                }
+            }
+            let suspendedDuringCommit = lifecycleSuspended || screenLocked || suspensionGeneration != startSuspensionGen
+            apply(snapshot)
+            if suspendedDuringCommit {
+                // If sleep/screen-lock landed after the enable committed on disk but before this
+                // snapshot reached MainActor, engage locked state immediately so wake never exposes content.
+                if snapshot.state.settings.effectiveVaultLockEnabled && !isLibraryLocked {
+                    enterLockedState(pausingCapture: false)
+                }
+                return false
+            }
+            guard authGeneration == expectedAuth, accessGeneration == startAccessGen, !shuttingDown else {
+                return false
+            }
+            if enabled {
+                resetIdleLockTimer()
+                status = String(localized: "Library Lock enabled.", bundle: L10n.bundle)
+            } else {
+                idleLockTimer?.invalidate()
+                idleLockTimer = nil
+                status = String(localized: "Library Lock disabled.", bundle: L10n.bundle)
+            }
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            fail(error)
+            return false
+        }
+    }
+
+    // MARK: - Wave 2: On-Device Vision OCR
+
+    func recognizedText(for item: ClipboardItem) -> String? {
+        guard !isLibraryLocked else { return nil }
+        return ocrCache.text(for: item.id, fingerprint: item.fingerprint) ?? item.ocrText
+    }
+
+    func waitForBackgroundOCR() async {
+        while let task = manualOCRTask ?? backgroundOCRTask {
+            await task.value
+        }
+    }
+
+    /// On-demand Vision OCR for a single image item (optionally copying the extracted text directly
+    /// to the clipboard without mutating the original image clip). Participates in explicit clipboard
+    /// cancellation, separates line-preserving bounded explicit output (up to 64 KiB) from the
+    /// compact 4 KiB search excerpt, and routes unreadable storage errors through recovery.
+    func extractTextFromImage(_ itemID: UUID, copyToClipboard: Bool = false) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown,
+              let item = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+              item.canRunOCR else { return }
+        recordUserActivity()
+        let fingerprint = item.fingerprint
+        let startAccessGen = accessGeneration
+        let startContentGen = contentGeneration
+        let startSuspGen = suspensionGeneration
+        let startMutGen = mutationAuthorizationGeneration
+        let token: Int
+        let explicitCancelGen: Int
+        if copyToClipboard {
+            cancelPendingClipboardAction()
+            token = claimClipboard()
+            explicitCancelGen = explicitClipboardCancellationGeneration
+        } else {
+            token = 0
+            explicitCancelGen = 0
+        }
+        let workerID = UUID()
+        let prevTask = manualOCRTask
+        manualOCRWorkerID = workerID
+        prevTask?.cancel()
+        backgroundOCRWorkerID = nil
+        backgroundOCRTask?.cancel()
+        backgroundOCRTask = nil
+        ocrExtractingItemID = itemID
+
+        let recognizer = textRecognizer
+        let repo = repository
+        let task = Task { [weak self] in
+            await prevTask?.value
+            guard let self else { return }
+            defer {
+                if self.manualOCRWorkerID == workerID {
+                    self.manualOCRWorkerID = nil
+                    self.manualOCRTask = nil
+                    if self.ocrExtractingItemID == itemID { self.ocrExtractingItemID = nil }
+                    self.scheduleBackgroundOCRIfNeeded()
+                }
+            }
+            guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                  self.accessGeneration == startAccessGen,
+                  self.suspensionGeneration == startSuspGen,
+                  self.mutationAuthorizationGeneration == startMutGen,
+                  self.contentOperationIsCurrent(startContentGen),
+                  let repo else { return }
+            do {
+                guard let imageData = try await repo.imageDataForOCR(itemID, expectedFingerprint: fingerprint) else { return }
+                guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.mutationAuthorizationGeneration == startMutGen,
+                      self.contentOperationIsCurrent(startContentGen) else { return }
+                let rawText = try await recognizer.recognizeText(from: imageData)
+                guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.mutationAuthorizationGeneration == startMutGen,
+                      self.contentOperationIsCurrent(startContentGen) else { return }
+                let explicitExtracted = ClipboardAnnotationPolicy.normalizeExplicitOCRText(rawText)
+                let normalizedSearch = ClipboardAnnotationPolicy.normalizeOCRText(rawText)
+                let secretConfig = self.currentSecretIgnoreConfiguration()
+                let flushPolicyRev = secretConfig.revision
+                let matchesSecret = secretConfig.isActive && (
+                    (rawText.map { secretConfig.matches($0) } ?? false)
+                    || (explicitExtracted.map { secretConfig.matches($0.text) } ?? false)
+                    || (normalizedSearch.map { secretConfig.matches($0) } ?? false)
+                )
+                if matchesSecret {
+                    self.ocrCache.markAttempted(id: itemID, fingerprint: fingerprint)
+                    self.status = String(localized: "Recognized text matched a privacy rule and was not saved.", bundle: L10n.bundle)
+                    return
+                }
+                let update = OCRBatchUpdate(
+                    itemID: itemID,
+                    fingerprint: fingerprint,
+                    text: normalizedSearch,
+                    status: normalizedSearch != nil ? .completedWithText : .verifiedNoText
+                )
+                guard let result = try await repo.applyOCRBatch([update], isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.isLibraryLocked
+                            && !self.lifecycleSuspended
+                            && !self.shuttingDown
+                            && self.accessGeneration == startAccessGen
+                            && self.suspensionGeneration == startSuspGen
+                            && self.mutationAuthorizationGeneration == startMutGen
+                            && self.currentSecretIgnoreConfiguration().revision == flushPolicyRev
+                    }
+                }) else {
+                    // Item expired, changed, deleted, or privacy rules changed before commit; never publish stale text.
+                    return
+                }
+                self.apply(result.snapshot)
+                guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                      !self.isLibraryLocked, !self.lifecycleSuspended, !self.shuttingDown,
+                      self.accessGeneration == startAccessGen,
+                      self.contentOperationIsCurrent(startContentGen) else {
+                    return
+                }
+                let latestSecretConfig = self.currentSecretIgnoreConfiguration()
+                let latestMatchesSecret = latestSecretConfig.isActive && (
+                    (rawText.map { latestSecretConfig.matches($0) } ?? false)
+                    || (explicitExtracted.map { latestSecretConfig.matches($0.text) } ?? false)
+                    || (normalizedSearch.map { latestSecretConfig.matches($0) } ?? false)
+                )
+                if latestMatchesSecret {
+                    self.ocrCache.markAttempted(id: itemID, fingerprint: fingerprint)
+                    self.status = String(localized: "Recognized text matched a privacy rule and was not saved.", bundle: L10n.bundle)
+                    return
+                }
+                guard let liveItem = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                      liveItem.fingerprint == fingerprint,
+                      liveItem.canRunOCR else {
+                    return
+                }
+                var ocrCacheChanged = false
+                if result.persistedIDs.contains(itemID) {
+                    if self.ocrCache.removeCachedText(itemID) { ocrCacheChanged = true }
+                } else if result.sessionOnlyIDs.contains(itemID) {
+                    if self.ocrCache.store(normalizedSearch, for: itemID, fingerprint: fingerprint) {
+                        ocrCacheChanged = true
+                    }
+                }
+                if ocrCacheChanged {
+                    self.refreshSearch()
+                    self.refreshLibrarySearch()
+                    self.refreshSmartCollections()
+                }
+                if let extracted = explicitExtracted {
+                    self.explicitOCRResult = ExplicitOCRResult(
+                        itemID: itemID,
+                        fingerprint: fingerprint,
+                        text: extracted.text,
+                        truncated: extracted.truncated
+                    )
+                    if self.previewTargetID == itemID {
+                        self.previewOCRText = extracted.text
+                    }
+                    if copyToClipboard {
+                        guard self.ownsClipboard(token),
+                              self.explicitClipboardCancellationGeneration == explicitCancelGen,
+                              self.manualOCRWorkerID == workerID,
+                              self.accessGeneration == startAccessGen,
+                              self.contentOperationIsCurrent(startContentGen) else { return }
+                        let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(extracted.text.utf8))])
+                        if self.pasteboardService.write(payload) {
+                            self.status = extracted.truncated
+                                ? String(localized: "Copied text from image (truncated to 64 KiB).", bundle: L10n.bundle)
+                                : String(localized: "Copied text from image.", bundle: L10n.bundle)
+                            self.onFeedback?(.copiedPlain)
+                        } else {
+                            self.status = String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                        }
+                    } else {
+                        self.status = extracted.truncated
+                            ? String(localized: "Extracted text from image (truncated to 64 KiB).", bundle: L10n.bundle)
+                            : String(localized: "Extracted text from image.", bundle: L10n.bundle)
+                    }
+                } else {
+                    if self.explicitOCRResult?.itemID == itemID { self.explicitOCRResult = nil }
+                    if self.previewTargetID == itemID { self.previewOCRText = nil }
+                    self.status = String(localized: "No text was recognized in this image.", bundle: L10n.bundle)
+                }
+            } catch is CancellationError {
+                return
+            } catch is VisionOCRError {
+                if self.contentOperationIsCurrent(startContentGen) {
+                    self.status = String(localized: "Could not extract text from this image.", bundle: L10n.bundle)
+                }
+            } catch {
+                if Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                } else if self.contentOperationIsCurrent(startContentGen) {
+                    self.status = String(localized: "Could not extract text from this image.", bundle: L10n.bundle)
+                }
+            }
+        }
+        manualOCRTask = task
+    }
+
+    /// Saves full line-preserving explicit OCR text for an image clip. Reuses the cached
+    /// `explicitOCRResult` when it matches `(itemID, fingerprint)`; otherwise runs fresh on-demand
+    /// explicit extraction so "Save as Clip" never silently saves a flattened 4 KiB search excerpt.
+    func saveExtractedOCRTextFromImage(_ itemID: UUID, intoStackID: UUID? = nil) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown,
+              let item = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+              item.canRunOCR else { return }
+        if let explicit = explicitOCRResult, explicit.itemID == itemID, explicit.fingerprint == item.fingerprint {
+            saveExtractedOCRTextAsClip(
+                explicit.text,
+                intoStackID: intoStackID,
+                alreadyTruncated: explicit.truncated,
+                requiringLiveSource: (itemID, item.fingerprint)
+            )
+            return
+        }
+        recordUserActivity()
+        let fingerprint = item.fingerprint
+        let startAccessGen = accessGeneration
+        let startContentGen = contentGeneration
+        let startSuspGen = suspensionGeneration
+        let startMutGen = mutationAuthorizationGeneration
+        let workerID = UUID()
+        let prevTask = manualOCRTask
+        manualOCRWorkerID = workerID
+        prevTask?.cancel()
+        backgroundOCRWorkerID = nil
+        backgroundOCRTask?.cancel()
+        backgroundOCRTask = nil
+        ocrExtractingItemID = itemID
+        let recognizer = textRecognizer
+        let repo = repository
+        let task = Task { [weak self] in
+            await prevTask?.value
+            guard let self else { return }
+            defer {
+                if self.manualOCRWorkerID == workerID {
+                    self.manualOCRWorkerID = nil
+                    self.manualOCRTask = nil
+                    if self.ocrExtractingItemID == itemID { self.ocrExtractingItemID = nil }
+                    self.scheduleBackgroundOCRIfNeeded()
+                }
+            }
+            guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                  self.accessGeneration == startAccessGen,
+                  self.suspensionGeneration == startSuspGen,
+                  self.mutationAuthorizationGeneration == startMutGen,
+                  self.contentOperationIsCurrent(startContentGen),
+                  let repo else { return }
+            do {
+                guard let imageData = try await repo.imageDataForOCR(itemID, expectedFingerprint: fingerprint) else { return }
+                guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.mutationAuthorizationGeneration == startMutGen,
+                      self.contentOperationIsCurrent(startContentGen) else { return }
+                let rawText = try await recognizer.recognizeText(from: imageData)
+                guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.mutationAuthorizationGeneration == startMutGen,
+                      self.contentOperationIsCurrent(startContentGen) else { return }
+                guard let extracted = ClipboardAnnotationPolicy.normalizeExplicitOCRText(rawText) else {
+                    self.status = String(localized: "No text was recognized in this image.", bundle: L10n.bundle)
+                    return
+                }
+                let secretConfig = self.currentSecretIgnoreConfiguration()
+                if secretConfig.isActive && ((rawText.map { secretConfig.matches($0) } ?? false) || secretConfig.matches(extracted.text)) {
+                    self.ocrCache.markAttempted(id: itemID, fingerprint: fingerprint)
+                    self.status = String(localized: "Recognized text matched a privacy rule and was not saved.", bundle: L10n.bundle)
+                    return
+                }
+                guard let liveAfterOCR = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                      liveAfterOCR.fingerprint == fingerprint,
+                      liveAfterOCR.canRunOCR else {
+                    self.status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+                    return
+                }
+                self.explicitOCRResult = ExplicitOCRResult(itemID: itemID, fingerprint: fingerprint, text: extracted.text, truncated: extracted.truncated)
+                if self.previewTargetID == itemID { self.previewOCRText = extracted.text }
+                self.saveExtractedOCRTextAsClip(
+                    extracted.text,
+                    intoStackID: intoStackID,
+                    alreadyTruncated: extracted.truncated,
+                    requiringLiveSource: (itemID, fingerprint)
+                )
+            } catch is CancellationError {
+                return
+            } catch is VisionOCRError {
+                if self.contentOperationIsCurrent(startContentGen) {
+                    self.status = String(localized: "Could not extract text from this image.", bundle: L10n.bundle)
+                }
+            } catch {
+                if Self.makesLibraryUnreadable(error) {
+                    self.fail(error)
+                } else if self.contentOperationIsCurrent(startContentGen) {
+                    self.status = String(localized: "Could not extract text from this image.", bundle: L10n.bundle)
+                }
+            }
+        }
+        manualOCRTask = task
+    }
+
+    /// Saves extracted OCR text as a new explicit `.text` clip via `insertExplicit` (NEVER updating
+    /// `lastUserCopyID` and NEVER deduplicating against user copies). Rechecks the privacy-policy
+    /// revision inside the repository FIFO authorization boundary before persisting.
+    func saveExtractedOCRTextAsClip(
+        _ rawText: String,
+        intoStackID: UUID? = nil,
+        alreadyTruncated: Bool = false,
+        requiringLiveSource: (id: UUID, fingerprint: String)? = nil
+    ) {
+        guard !editsLocked, let normalized = ClipboardAnnotationPolicy.normalizeExplicitOCRText(rawText), let repository else { return }
+        recordUserActivity()
+        let secretConfig = currentSecretIgnoreConfiguration()
+        let expectedPolicyRev = secretConfig.revision
+        if secretConfig.isActive && (secretConfig.matches(rawText) || secretConfig.matches(normalized.text)) {
+            status = String(localized: "Recognized text matched a privacy rule and was not saved.", bundle: L10n.bundle)
+            return
+        }
+        let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(normalized.text.utf8))])
+        let ids = queue?.retainedIDs ?? []
+        let startAccessGen = accessGeneration
+        let startSuspGen = suspensionGeneration
+        let startMutGen = mutationAuthorizationGeneration
+        let wasTruncated = alreadyTruncated || normalized.truncated
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await repository.insertExplicit(
+                    payload,
+                    intoStackID: intoStackID,
+                    requiringLiveSource: requiringLiveSource,
+                    now: Date(),
+                    sessionIDs: ids,
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            return !self.editsLocked
+                                && !self.lifecycleSuspended
+                                && !self.shuttingDown
+                                && self.accessGeneration == startAccessGen
+                                && self.suspensionGeneration == startSuspGen
+                                && self.mutationAuthorizationGeneration == startMutGen
+                                && self.currentSecretIgnoreConfiguration().revision == expectedPolicyRev
+                        }
+                    }
+                )
+                self.apply(result.snapshot)
+                if result.snapshot.state.items.contains(where: { $0.id == result.itemID }) && !result.snapshot.warning {
+                    self.status = wasTruncated
+                        ? String(localized: "Saved extracted text as a new clip (truncated to 64 KiB).", bundle: L10n.bundle)
+                        : String(localized: "Saved extracted text as a new clip.", bundle: L10n.bundle)
+                }
+            } catch LibraryError.missingItem {
+                self.status = String(localized: "That image is no longer available.", bundle: L10n.bundle)
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if !(transition.cause is CancellationError) { self.fail(transition.cause, incompleteOperation: transition.incompleteOperation) }
+            } catch is CancellationError {
+                return
+            } catch {
+                self.fail(error)
+            }
+        }
+    }
+
+    /// Serialized, batched background Vision OCR worker (opt-in only; OFF by default).
+    /// Coalesces up to 16 results or 3 seconds of idle into ONE manifest commit, pauses when locked,
+    /// suspended, in Low Power Mode, or thermally constrained, revalidates privacy rules against
+    /// raw recognized text before commit/cache publication, rescans newly arriving captures after
+    /// finishing a pass, and routes unreadable storage failures through recovery.
+    func scheduleBackgroundOCRIfNeeded() {
+        guard !isLibraryLocked, !lifecycleSuspended, !shuttingDown, !editsLocked, recoveryMessage == nil,
+              effectiveAutomaticImageOCREnabledForWork,
+              manualOCRTask == nil,
+              !shouldDeferBackgroundOCR(),
+              let repo = repository else {
+            return
+        }
+        if backgroundOCRTask != nil {
+            backgroundOCRNeedsRescan = true
+            return
+        }
+        let candidates = indexCache.allSorted.filter {
+            $0.canRunOCR && $0.ocrStatus == nil && !ocrCache.hasAttempted(id: $0.id, fingerprint: $0.fingerprint)
+        }
+        guard !candidates.isEmpty else { return }
+        let workerID = UUID()
+        backgroundOCRWorkerID = workerID
+        backgroundOCRNeedsRescan = false
+        let startAccessGen = accessGeneration
+        let startSuspensionGen = suspensionGeneration
+        let recognizer = textRecognizer
+
+        backgroundOCRTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.backgroundOCRWorkerID == workerID {
+                    self.backgroundOCRWorkerID = nil
+                    self.backgroundOCRTask = nil
+                    let shouldRescan = self.backgroundOCRNeedsRescan
+                    self.backgroundOCRNeedsRescan = false
+                    if shouldRescan {
+                        self.scheduleBackgroundOCRIfNeeded()
+                    }
+                }
+            }
+
+            var pendingBatch: [OCRBatchUpdate] = []
+            var pendingRawTextByID: [UUID: (fingerprint: String, rawText: String?, normalizedText: String?)] = [:]
+            var lastFlushTime = ContinuousClock.now
+
+            @MainActor func flushBatch() async {
+                guard !pendingBatch.isEmpty else { return }
+                let initialBatch = pendingBatch
+                let rawMap = pendingRawTextByID
+                pendingBatch.removeAll(keepingCapacity: true)
+                pendingRawTextByID.removeAll(keepingCapacity: true)
+                lastFlushTime = ContinuousClock.now
+
+                // Re-evaluate privacy rules across the entire batch immediately before persistence
+                // so a rule added mid-batch can never leak previously buffered OCR results.
+                let flushConfig = self.currentSecretIgnoreConfiguration()
+                let flushPolicyRev = flushConfig.revision
+                var filteredBatch: [OCRBatchUpdate] = []
+                filteredBatch.reserveCapacity(initialBatch.count)
+                for entry in initialBatch {
+                    let info = rawMap[entry.itemID]
+                    let matchesSecret = flushConfig.isActive && (
+                        (info?.rawText.map { flushConfig.matches($0) } ?? false)
+                        || (info?.normalizedText.map { flushConfig.matches($0) } ?? false)
+                    )
+                    if matchesSecret {
+                        self.ocrCache.markAttempted(id: entry.itemID, fingerprint: entry.fingerprint)
+                    } else {
+                        filteredBatch.append(entry)
+                    }
+                }
+                guard !filteredBatch.isEmpty else { return }
+
+                do {
+                    if let result = try await repo.applyOCRBatch(filteredBatch, isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            return !self.isLibraryLocked
+                                && !self.lifecycleSuspended
+                                && !self.shuttingDown
+                                && self.accessGeneration == startAccessGen
+                                && self.suspensionGeneration == startSuspensionGen
+                                && self.effectiveAutomaticImageOCREnabledForWork
+                                && self.currentSecretIgnoreConfiguration().revision == flushPolicyRev
+                        }
+                    }) {
+                        self.apply(result.snapshot)
+                        guard !Task.isCancelled,
+                              self.backgroundOCRWorkerID == workerID,
+                              !self.isLibraryLocked,
+                              !self.lifecycleSuspended,
+                              !self.shuttingDown,
+                              self.accessGeneration == startAccessGen,
+                              self.suspensionGeneration == startSuspensionGen else {
+                            return
+                        }
+                        var ocrCacheChanged = false
+                        for id in result.persistedIDs {
+                            if self.ocrCache.removeCachedText(id) { ocrCacheChanged = true }
+                        }
+                        let postConfig = self.currentSecretIgnoreConfiguration()
+                        for id in result.sessionOnlyIDs {
+                            guard let info = rawMap[id],
+                                  let live = self.indexCache.itemsByID[id] ?? self.state.items.first(where: { $0.id == id }),
+                                  live.fingerprint == info.fingerprint,
+                                  live.canRunOCR else { continue }
+                            let secretBlocked = postConfig.isActive && (
+                                (info.rawText.map { postConfig.matches($0) } ?? false)
+                                || (info.normalizedText.map { postConfig.matches($0) } ?? false)
+                            )
+                            if secretBlocked {
+                                self.ocrCache.markAttempted(id: id, fingerprint: info.fingerprint)
+                            } else if self.ocrCache.store(info.normalizedText, for: id, fingerprint: info.fingerprint) {
+                                ocrCacheChanged = true
+                            }
+                        }
+                        if ocrCacheChanged {
+                            self.refreshSearch()
+                            self.refreshLibrarySearch()
+                            self.refreshSmartCollections()
+                        }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Mark attempted on non-cancellation failures so failing commits don't retry every 30s.
+                    for entry in filteredBatch {
+                        self.ocrCache.markAttempted(id: entry.itemID, fingerprint: entry.fingerprint)
+                    }
+                    if Self.makesLibraryUnreadable(error) { self.fail(error) }
+                }
+            }
+
+            for item in candidates {
+                guard !Task.isCancelled,
+                      self.backgroundOCRWorkerID == workerID,
+                      !self.isLibraryLocked,
+                      !self.lifecycleSuspended,
+                      !self.shuttingDown,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspensionGen,
+                      self.effectiveAutomaticImageOCREnabledForWork,
+                      !self.shouldDeferBackgroundOCR() else {
+                    break
+                }
+                let imageData: Data?
+                do {
+                    imageData = try await repo.imageDataForOCR(item.id, expectedFingerprint: item.fingerprint)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    if Self.makesLibraryUnreadable(error) {
+                        self.fail(error)
+                        break
+                    }
+                    self.ocrCache.markAttempted(id: item.id, fingerprint: item.fingerprint)
+                    continue
+                }
+                guard let imageData else { continue }
+                guard !Task.isCancelled, self.backgroundOCRWorkerID == workerID,
+                      self.accessGeneration == startAccessGen, !self.isLibraryLocked else { break }
+                let recognized: String?
+                do {
+                    recognized = try await recognizer.recognizeText(from: imageData)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    self.ocrCache.markAttempted(id: item.id, fingerprint: item.fingerprint)
+                    continue
+                }
+                guard !Task.isCancelled, self.backgroundOCRWorkerID == workerID,
+                      self.accessGeneration == startAccessGen, !self.isLibraryLocked else { break }
+                let normalized = ClipboardAnnotationPolicy.normalizeOCRText(recognized)
+                let secretConfig = self.currentSecretIgnoreConfiguration()
+                let secretMatched = secretConfig.isActive && (
+                    (recognized.map { secretConfig.matches($0) } ?? false)
+                    || (normalized.map { secretConfig.matches($0) } ?? false)
+                )
+                if secretMatched {
+                    // Secret match in screenshot: mark attempted in session RAM only; never persist secret text.
+                    self.ocrCache.markAttempted(id: item.id, fingerprint: item.fingerprint)
+                    continue
+                }
+                pendingBatch.append(OCRBatchUpdate(
+                    itemID: item.id,
+                    fingerprint: item.fingerprint,
+                    text: normalized,
+                    status: normalized != nil ? .completedWithText : .verifiedNoText
+                ))
+                pendingRawTextByID[item.id] = (item.fingerprint, recognized, normalized)
+
+                let elapsed = ContinuousClock.now - lastFlushTime
+                if pendingBatch.count >= 16 || elapsed >= .seconds(3) {
+                    await flushBatch()
+                }
+            }
+            await flushBatch()
+        }
+    }
+
+    // MARK: - Wave 2: Secret Ignore Rules, Transform Chains & Smart Collections
+
+    func testSecretIgnoreRules(sampleText: String) -> [String] {
+        currentSecretIgnoreConfiguration().testMatchSummary(for: sampleText)
+    }
+
+    func toggleSecretIgnorePreset(_ preset: SecretIgnorePreset, enabled: Bool) {
+        updateSettings { settings in
+            var current = settings.effectiveEnabledSecretIgnorePresetIDs
+            if enabled {
+                if !current.contains(preset.rawValue) { current.append(preset.rawValue) }
+            } else {
+                current.removeAll { $0 == preset.rawValue }
+            }
+            settings.enabledSecretIgnorePresets = current.isEmpty ? nil : current
+        }
+    }
+
+    @discardableResult
+    func addCustomIgnoreRule(name: String, pattern: String) -> Bool {
+        guard let normalized = ContentIgnoreRule.normalize(name: name, pattern: pattern) else {
+            status = String(localized: "Enter a non-empty ignore pattern up to 256 bytes.", bundle: L10n.bundle)
+            return false
+        }
+        guard state.settings.effectiveCustomIgnoreRules.count < ContentIgnoreRule.maxRules else {
+            status = String(localized: "You can save up to 32 custom privacy ignore rules.", bundle: L10n.bundle)
+            return false
+        }
+        let rule = ContentIgnoreRule(name: normalized.name, pattern: normalized.pattern, isEnabled: true)
+        updateSettings { settings in
+            var list = settings.effectiveCustomIgnoreRules
+            list.append(rule)
+            settings.customIgnoreRules = list
+        }
+        return true
+    }
+
+    func toggleCustomIgnoreRule(_ id: UUID, isEnabled: Bool) {
+        updateSettings { settings in
+            var list = settings.effectiveCustomIgnoreRules
+            guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+            list[index].isEnabled = isEnabled
+            settings.customIgnoreRules = list
+        }
+    }
+
+    func deleteCustomIgnoreRule(_ id: UUID) {
+        updateSettings { settings in
+            var list = settings.effectiveCustomIgnoreRules
+            list.removeAll { $0.id == id }
+            settings.customIgnoreRules = list.isEmpty ? nil : list
+        }
+    }
+
+    func saveTransformChain(id: UUID = UUID(), name: String, steps: [TextTransform]) {
+        let stepIDs = steps.map(\.rawValue)
+        perform(
+            invalidAnnotationMessage: String(localized: "Enter a valid transform chain name and steps (up to 50 saved chains).", bundle: L10n.bundle),
+            { try _ = $0.saveTransformChain(id: id, name: name, stepIDs: stepIDs, now: Date()) },
+            success: String(localized: "Transform chain saved.", bundle: L10n.bundle)
+        )
+    }
+
+    func deleteTransformChain(_ id: UUID) {
+        perform(confirmedRemoval: true, { $0.deleteTransformChain(id) },
+                success: String(localized: "Transform chain deleted.", bundle: L10n.bundle))
+    }
+
+    func saveSmartCollection(id: UUID = UUID(), name: String, query: String) {
+        perform(
+            invalidAnnotationMessage: String(localized: "Enter a valid collection name and search query (up to 50 saved collections).", bundle: L10n.bundle),
+            { try _ = $0.saveSmartCollection(id: id, name: name, query: query, now: Date()) },
+            success: String(localized: "Smart Collection saved.", bundle: L10n.bundle)
+        )
+    }
+
+    func deleteSmartCollection(_ id: UUID) {
+        perform(confirmedRemoval: true, { $0.deleteSmartCollection(id) },
+                success: String(localized: "Smart Collection deleted.", bundle: L10n.bundle))
+    }
+
+    func itemsForSmartCollection(_ id: UUID) -> [ClipboardItem] {
+        guard !isLibraryLocked, let orderedIDs = smartCollectionItemIDsByID[id] else { return [] }
+        let liveItems = orderedIDs.compactMap { indexCache.itemsByID[$0] }
+        if smartCollectionResolvedGeneration == indexCacheGeneration && smartCollectionResolvedOCRRevision == ocrCache.revision {
+            return liveItems
+        }
+        // While an asynchronous refresh is in flight after a state/OCR change, keep already-matching
+        // items visible (avoiding selection flicker) while immediately filtering out any item that
+        // no longer matches live metadata/OCR (e.g. unpinned item in an `is:pinned` collection).
+        guard let collection = state.effectiveSmartCollections.first(where: { $0.id == id }) else { return [] }
+        let parsed = SearchQuery.parse(collection.query)
+        guard !parsed.isEmpty, !parsed.hasImpossibleFilter else { return [] }
+        let prepared = SearchEngine.prepare(parsed: parsed)
+        let stackNames = indexCache.stackNamesByItemID
+        let savedIDs = indexCache.savedIDs
+        return liveItems.filter { item in
+            SearchEngine.rankItem(
+                item,
+                prepared: prepared,
+                itemStacks: stackNames[item.id] ?? [],
+                savedIDs: savedIDs,
+                hydratedText: nil,
+                ocrText: ocrCache.textByID[item.id] ?? item.ocrText
+            ) != nil
+        }
+    }
+
+    /// Recomputes Smart Collection membership IDs and counts deterministically off MainActor using
+    /// consistent metadata + recognized OCR indexes (independent of transient full-text search cache
+    /// state and never launching background payload decryption scans).
+    func refreshSmartCollections() {
+        smartCollectionRefreshTask?.cancel()
+        smartCollectionRefreshTask = nil
+        let workerID = UUID()
+        smartCollectionWorkerID = workerID
+        let collections = state.effectiveSmartCollections
+        guard !isLibraryLocked, !lifecycleSuspended, !shuttingDown, !editsLocked, !collections.isEmpty else {
+            smartCollectionResolvedGeneration = -1
+            smartCollectionCounts = [:]
+            smartCollectionItemIDsByID = [:]
+            return
+        }
+        let validIDs = Set(collections.map(\.id))
+        smartCollectionItemIDsByID = smartCollectionItemIDsByID.filter { validIDs.contains($0.key) }
+        smartCollectionCounts = smartCollectionCounts.filter { validIDs.contains($0.key) }
+        let startCacheGen = indexCacheGeneration
+        let startAccessGen = accessGeneration
+        let ocrRev = ocrCache.revision
+        let itemsSnapshot = indexCache.allSorted
+        let stackNames = indexCache.stackNamesByItemID
+        let savedIDs = indexCache.savedIDs
+        let ocrSnapshot = ocrCache.textByID
+
+        smartCollectionRefreshTask = Task { [weak self] in
+            defer {
+                if let self, self.smartCollectionWorkerID == workerID {
+                    self.smartCollectionRefreshTask = nil
+                }
+            }
+            let detached = Task.detached(priority: .utility) { () -> ([UUID: [UUID]], [UUID: Int]) in
+                var byID: [UUID: [UUID]] = [:]
+                var counts: [UUID: Int] = [:]
+                for col in collections {
+                    if Task.isCancelled { return ([:], [:]) }
+                    let parsed = SearchQuery.parse(col.query)
+                    guard !parsed.isEmpty, !parsed.hasImpossibleFilter else {
+                        byID[col.id] = []
+                        counts[col.id] = 0
+                        continue
+                    }
+                    let matched = SearchEngine.search(
+                        parsed: parsed,
+                        items: itemsSnapshot,
+                        stackNamesByItemID: stackNames,
+                        savedIDs: savedIDs,
+                        fullTextByID: [:],
+                        ocrTextByID: ocrSnapshot
+                    )
+                    byID[col.id] = matched.map(\.id)
+                    counts[col.id] = matched.count
+                }
+                return (byID, counts)
+            }
+            let computed = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
+            guard let self, !Task.isCancelled,
+                  self.smartCollectionWorkerID == workerID,
+                  !self.isLibraryLocked,
+                  self.indexCacheGeneration == startCacheGen,
+                  self.accessGeneration == startAccessGen,
+                  self.ocrCache.revision == ocrRev else { return }
+            self.smartCollectionItemIDsByID = computed.0
+            self.smartCollectionCounts = computed.1
+            self.smartCollectionResolvedGeneration = startCacheGen
+            self.smartCollectionResolvedOCRRevision = ocrRev
+            if case .smartCollection = self.libraryScope {
+                self.reconcilePaletteSelectionToVisible()
+            }
+        }
     }
 }

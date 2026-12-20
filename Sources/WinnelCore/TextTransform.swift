@@ -11,6 +11,7 @@ public enum TextTransformError: Error, Equatable, Sendable {
     case outputTooLarge
     case invalidJSON
     case invalidURL
+    case unsupportedTransformStep
 }
 
 /// Deterministic, non-destructive plain-text transforms applied on copy. Stored originals remain untouched.
@@ -122,6 +123,48 @@ public enum TextTransform: String, CaseIterable, Sendable {
         }
         return output
     }
+}
+
+public extension SavedTransformChain {
+    /// Applies every transform step sequentially with strict input (4 MiB), output (8 MiB),
+    /// and cancellation checks at every step. Passes `explicitURL` and `isURLClip` ONLY to step 1;
+    /// subsequent steps operate strictly on the prior step's transformed output.
+    func applyStrict(
+        _ text: String,
+        explicitURL: String? = nil,
+        isURLClip: Bool = false,
+        maxOutputUTF8Bytes: Int = TextTransform.maxOutputUTF8Bytes
+    ) throws -> String {
+        guard let steps = resolvedSteps, !steps.isEmpty else {
+            throw TextTransformError.unsupportedTransformStep
+        }
+        var current = text
+        for (index, step) in steps.enumerated() {
+            try Task.checkCancellation()
+            guard current.utf8.count <= TextTransform.maxInputUTF8Bytes else {
+                throw TextTransformError.inputTooLarge
+            }
+            if index == 0 {
+                current = try step.applyStrict(
+                    current,
+                    explicitURL: explicitURL,
+                    isURLClip: isURLClip,
+                    maxOutputUTF8Bytes: maxOutputUTF8Bytes
+                )
+            } else {
+                current = try step.applyStrict(
+                    current,
+                    explicitURL: nil,
+                    isURLClip: false,
+                    maxOutputUTF8Bytes: maxOutputUTF8Bytes
+                )
+            }
+        }
+        return current
+    }
+}
+
+extension TextTransform {
 
     private static func toSingleLine(_ text: String) -> String {
         var result = ""

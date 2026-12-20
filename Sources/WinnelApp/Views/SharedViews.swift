@@ -510,6 +510,7 @@ struct ItemRow: View {
     var shortcutNumber: Int? = nil
     var textScale: CGFloat = 1.0
     var thumbnail: NSImage? = nil
+    var matchedInOCR = false
     var body: some View {
         HStack(spacing: 10) {
             leadingVisual
@@ -530,6 +531,12 @@ struct ItemRow: View {
                     TimelineView(.everyMinute) { context in Text(WinnelStyle.age(item.copiedAt, now: context.date)).lineLimit(1) }
                     if item.hasAnnotations {
                         ItemAnnotationChipsView(item: item, maxTags: 2)
+                    }
+                    if matchedInOCR {
+                        Label(String(localized: "Matched in image text", bundle: L10n.bundle), systemImage: "text.viewfinder")
+                            .font(.system(size: 10 * textScale, weight: .semibold))
+                            .foregroundStyle(WinnelStyle.accent)
+                            .lineLimit(1)
                     }
                 }.font(.system(size: 11 * textScale)).foregroundStyle(.secondary)
             }
@@ -682,6 +689,67 @@ extension FileAvailability {
     }
 }
 
+extension SecretIgnorePreset {
+    var label: String {
+        switch self {
+        case .awsAccessKeys: String(localized: "AWS access key IDs (AKIA / ASIA)", bundle: L10n.bundle)
+        case .jwtTokens: String(localized: "JSON Web Tokens (JWT)", bundle: L10n.bundle)
+        case .privateKeys: String(localized: "PEM & PGP private key blocks", bundle: L10n.bundle)
+        case .apiTokens: String(localized: "Common API tokens (GitHub, Stripe, Slack, Google)", bundle: L10n.bundle)
+        case .paymentCards: String(localized: "Payment card numbers (Luhn check)", bundle: L10n.bundle)
+        }
+    }
+}
+
+/// Zero-content lock screen shown across Palette, Library, and Settings while Full Library Lock is active.
+/// Exposes zero clipboard items, counts, search results, or rules to SwiftUI or VoiceOver.
+struct LockedLibraryView: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 36, weight: .semibold))
+                .foregroundStyle(WinnelStyle.accent)
+                .accessibilityHidden(true)
+            Text(String(localized: "Winnel is locked", bundle: L10n.bundle))
+                .font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            Text(String(localized: "Authenticate with Touch ID or your Mac password to view your clipboard history and saved stacks.", bundle: L10n.bundle))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 340)
+            Button {
+                Task { await model.unlockLibrary() }
+            } label: {
+                Label(
+                    !model.libraryReady
+                        ? String(localized: "Opening Library…", bundle: L10n.bundle)
+                        : (model.accessState == .authenticating
+                            ? String(localized: "Authenticating…", bundle: L10n.bundle)
+                            : String(localized: "Unlock Winnel", bundle: L10n.bundle)),
+                    systemImage: "touchid"
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!model.libraryReady || model.accessState == .authenticating)
+            .keyboardShortcut(.defaultAction)
+            if model.libraryReady && !model.canAuthenticateWithDevice {
+                Text(String(localized: "macOS authentication is currently unavailable. Configure Touch ID or a login password in System Settings to unlock.", bundle: L10n.bundle))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
+            }
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(String(localized: "Winnel is locked", bundle: L10n.bundle))
+    }
+}
+
 struct PayloadPreviewView: View {
     let item: ClipboardItem
     let payload: ClipPayload?
@@ -690,13 +758,18 @@ struct PayloadPreviewView: View {
     let thumbnailFinished: Bool
     var linkAction: PreviewLinkAction? = nil
     var textScale: CGFloat = 1.0
+    var recognizedOCRText: String? = nil
+    var isExtractingOCR: Bool = false
+    var onExtractOCR: (() -> Void)? = nil
+    var onCopyOCRText: (() -> Void)? = nil
+    var onSaveOCRAsClip: ((String) -> Void)? = nil
     var onCopyColorFormat: ((ColorFormat) -> Void)? = nil
     var onOpenLink: (() -> Void)? = nil
 
     var body: some View {
         if let payload {
-            if item.kind == .image {
-                Group {
+            VStack(alignment: .leading, spacing: 10) {
+                if item.kind == .image {
                     if let image = thumbnailImage ?? thumbnailData.flatMap(NSImage.init(data:)) {
                         Image(nsImage: image).resizable().scaledToFit()
                             .frame(maxWidth: .infinity, maxHeight: 260)
@@ -707,83 +780,134 @@ struct PayloadPreviewView: View {
                     } else {
                         ProgressView(String(localized: "Preparing bounded image preview…", bundle: L10n.bundle))
                     }
-                }
-            } else if item.kind == .files {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(payload.fileReferences.enumerated()), id: \.offset) { _, file in
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(nsImage: LocalIconCache.shared.fileIcon(displayName: file.displayName))
-                                .resizable().interpolation(.high).scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(WinnelStyle.displayText(file.displayName)).font(.system(size: 13 * textScale, weight: .semibold))
-                                Text(WinnelStyle.displayText(file.urlString)).font(.system(size: 11 * textScale)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                Text(file.availability.label).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Text(String(localized: "File references only. Winnel does not copy the file contents.", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
-                }
-            } else if item.kind == .url {
-                let excerpt = payload.boundedURLText()
-                let displayRaw = excerpt?.text ?? item.textPreview
-                let isTruncated = excerpt?.isTruncated == true
-                let info = LocalLinkInfo(rawString: displayRaw)
-                VStack(alignment: .leading, spacing: 10) {
-                    if let info {
-                        HStack(spacing: 10) {
-                            Text(info.monogram).font(.system(size: 14 * textScale, weight: .bold)).foregroundStyle(.white)
-                                .frame(width: 32, height: 32)
-                                .background(WinnelStyle.linkTint(index: info.tintIndex), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(info.displayHost).font(.system(size: 14 * textScale, weight: .semibold))
-                                Text(info.scheme.uppercased()).font(.system(size: 10 * textScale, weight: .semibold)).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Text(WinnelStyle.displayText(displayRaw)).font(.system(size: 12 * textScale, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    if isTruncated {
-                        Text(String(localized: "Showing a bounded URL excerpt. Copy and Open use the complete captured URL.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
-                    }
-                    if let linkAction, let onOpenLink {
-                        Button { onOpenLink() } label: {
-                            Label(linkAction == .mail ? String(localized: "Open in Mail", bundle: L10n.bundle) : String(localized: "Open in Browser", bundle: L10n.bundle), systemImage: "arrow.up.right")
-                        }.controlSize(.small)
-                    }
-                }
-            } else {
-                let excerpt = payload.boundedPlainText()
-                if let text = excerpt?.text, excerpt?.isTruncated == false, let literal = ColorLiteral(hexLiteral: text) {
+                } else if item.kind == .files {
                     VStack(alignment: .leading, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(.sRGB, red: literal.red, green: literal.green, blue: literal.blue, opacity: literal.alpha))
-                            .frame(maxWidth: .infinity).frame(height: 76)
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.secondary.opacity(0.3), lineWidth: 0.5))
-                            .accessibilityLabel(String(localized: "Color swatch for \(literal.hexString)", bundle: L10n.bundle))
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(ColorFormat.allCases, id: \.self) { format in
-                                let value = literal.formatted(format)
-                                HStack(spacing: 8) {
-                                    Text(format.label).font(.system(size: 10.5 * textScale, weight: .semibold)).foregroundStyle(.secondary).frame(width: 38, alignment: .leading)
-                                    Text(value).font(.system(size: 11.5 * textScale, design: .monospaced)).textSelection(.enabled).lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    if let onCopyColorFormat {
-                                        Button { onCopyColorFormat(format) } label: {
-                                            Image(systemName: "doc.on.doc").font(.system(size: 11))
+                        ForEach(Array(payload.fileReferences.enumerated()), id: \.offset) { _, file in
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(nsImage: LocalIconCache.shared.fileIcon(displayName: file.displayName))
+                                    .resizable().interpolation(.high).scaledToFit().frame(width: 28, height: 28).accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(WinnelStyle.displayText(file.displayName)).font(.system(size: 13 * textScale, weight: .semibold))
+                                    Text(WinnelStyle.displayText(file.urlString)).font(.system(size: 11 * textScale)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    Text(file.availability.label).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Text(String(localized: "File references only. Winnel does not copy the file contents.", bundle: L10n.bundle)).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if item.kind == .url {
+                    let excerpt = payload.boundedURLText()
+                    let displayRaw = excerpt?.text ?? item.textPreview
+                    let isTruncated = excerpt?.isTruncated == true
+                    let info = LocalLinkInfo(rawString: displayRaw)
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let info {
+                            HStack(spacing: 10) {
+                                Text(info.monogram).font(.system(size: 14 * textScale, weight: .bold)).foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(WinnelStyle.linkTint(index: info.tintIndex), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(info.displayHost).font(.system(size: 14 * textScale, weight: .semibold))
+                                    Text(info.scheme.uppercased()).font(.system(size: 10 * textScale, weight: .semibold)).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Text(WinnelStyle.displayText(displayRaw)).font(.system(size: 12 * textScale, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        if isTruncated {
+                            Text(String(localized: "Showing a bounded URL excerpt. Copy and Open use the complete captured URL.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
+                        }
+                        if let linkAction, let onOpenLink {
+                            Button { onOpenLink() } label: {
+                                Label(linkAction == .mail ? String(localized: "Open in Mail", bundle: L10n.bundle) : String(localized: "Open in Browser", bundle: L10n.bundle), systemImage: "arrow.up.right")
+                            }.controlSize(.small)
+                        }
+                    }
+                } else {
+                    let excerpt = payload.boundedPlainText()
+                    if let text = excerpt?.text, excerpt?.isTruncated == false, let literal = ColorLiteral(hexLiteral: text) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(.sRGB, red: literal.red, green: literal.green, blue: literal.blue, opacity: literal.alpha))
+                                .frame(maxWidth: .infinity).frame(height: 76)
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.secondary.opacity(0.3), lineWidth: 0.5))
+                                .accessibilityLabel(String(localized: "Color swatch for \(literal.hexString)", bundle: L10n.bundle))
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(ColorFormat.allCases, id: \.self) { format in
+                                    let value = literal.formatted(format)
+                                    HStack(spacing: 8) {
+                                        Text(format.label).font(.system(size: 10.5 * textScale, weight: .semibold)).foregroundStyle(.secondary).frame(width: 38, alignment: .leading)
+                                        Text(value).font(.system(size: 11.5 * textScale, design: .monospaced)).textSelection(.enabled).lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if let onCopyColorFormat {
+                                            Button { onCopyColorFormat(format) } label: {
+                                                Image(systemName: "doc.on.doc").font(.system(size: 11))
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .help(String(localized: "Copy \(format.label)", bundle: L10n.bundle))
+                                            .accessibilityLabel(String(localized: "Copy \(format.label) \(value)", bundle: L10n.bundle))
                                         }
-                                        .buttonStyle(.borderless)
-                                        .help(String(localized: "Copy \(format.label)", bundle: L10n.bundle))
-                                        .accessibilityLabel(String(localized: "Copy \(format.label) \(value)", bundle: L10n.bundle))
                                     }
                                 }
                             }
                         }
+                    } else {
+                        Text(WinnelStyle.displayText(excerpt?.text ?? item.textPreview)).font(.system(size: 13 * textScale)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        if excerpt?.isTruncated == true { Text(String(localized: "Showing a bounded text excerpt. Copy and Export still use the complete captured content.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary) }
                     }
-                } else {
-                    Text(WinnelStyle.displayText(excerpt?.text ?? item.textPreview)).font(.system(size: 13 * textScale)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    if excerpt?.isTruncated == true { Text(String(localized: "Showing a bounded text excerpt. Copy and Export still use the complete captured content.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary) }
+                }
+                if item.canRunOCR {
+                    ocrControlsSection
                 }
             }
         } else { ProgressView(String(localized: "Loading preview…", bundle: L10n.bundle)) }
+    }
+
+    @ViewBuilder private var ocrControlsSection: some View {
+        if onExtractOCR != nil || onCopyOCRText != nil || (recognizedOCRText?.isEmpty == false) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    if let onExtractOCR {
+                        Button { onExtractOCR() } label: {
+                            Label(
+                                isExtractingOCR
+                                    ? String(localized: "Extracting Text…", bundle: L10n.bundle)
+                                    : String(localized: "Extract Text", bundle: L10n.bundle),
+                                systemImage: "text.viewfinder"
+                            )
+                        }
+                        .controlSize(.small)
+                        .disabled(isExtractingOCR)
+                    }
+                    if let onCopyOCRText {
+                        Button { onCopyOCRText() } label: {
+                            Label(String(localized: "Copy Text from Image", bundle: L10n.bundle), systemImage: "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                        .disabled(isExtractingOCR)
+                    }
+                    if let ocr = recognizedOCRText, !ocr.isEmpty, let onSaveOCRAsClip {
+                        Button { onSaveOCRAsClip(ocr) } label: {
+                            Label(String(localized: "Save as Clip", bundle: L10n.bundle), systemImage: "plus.rectangle.on.rectangle")
+                        }
+                        .controlSize(.small)
+                        .disabled(isExtractingOCR)
+                    }
+                }
+                if let ocr = recognizedOCRText, !ocr.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(localized: "Recognized text (on-device)", bundle: L10n.bundle))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(WinnelStyle.displayText(ocr))
+                            .font(.system(size: 12 * textScale))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .background(WinnelStyle.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+        }
     }
 }

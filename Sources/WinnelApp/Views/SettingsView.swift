@@ -27,6 +27,10 @@ struct SettingsView: View {
     @State private var exclusion = ""
     @State private var directPasteAllowEntry = ""
     @State private var directPasteDenyEntry = ""
+    @State private var customRuleName = ""
+    @State private var customRulePattern = ""
+    @State private var revealCustomRulePatterns = false
+    @State private var secretTestInput = ""
     @State private var clearing: ClearAction?
     @State private var pendingClearWindow: ClearRecentWindow?
     @State private var pendingRetention: Retention?
@@ -58,6 +62,22 @@ struct SettingsView: View {
         section = initialSection
     }
     var body: some View {
+        Group {
+            if model.isHardRecovery {
+                ScrollView {
+                    RecoveryView(model: model)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minWidth: 580, idealWidth: 640, minHeight: 480, idealHeight: 580)
+            } else if model.isLibraryLocked {
+                LockedLibraryView(model: model)
+                    .frame(minWidth: 580, idealWidth: 640, minHeight: 480, idealHeight: 580)
+            } else {
+                settingsForm
+            }
+        }
+    }
+    private var settingsForm: some View {
         Form {
             if model.recoveryMessage != nil {
                 Section { RecoveryView(model: model, isPrimarySurface: false, embedded: true) } header: { Text(String(localized: "Storage recovery", bundle: L10n.bundle)) }
@@ -359,6 +379,115 @@ struct SettingsView: View {
             }
         case .privacy:
             Section {
+                Toggle(isOn: Binding(
+                    get: { model.state.settings.effectiveVaultLockEnabled },
+                    set: { enabled in Task { _ = await model.setVaultLockEnabled(enabled) } }
+                )) {
+                    Text(String(localized: "Require Touch ID or Mac password to view library", bundle: L10n.bundle))
+                    Text(String(localized: "Hides all clipboard history, previews and rules behind macOS authentication.", bundle: L10n.bundle))
+                }
+                .disabled(!model.canAuthenticateWithDevice && !model.state.settings.effectiveVaultLockEnabled)
+                if model.state.settings.effectiveVaultLockEnabled {
+                    Picker(String(localized: "Auto-lock after inactivity", bundle: L10n.bundle), selection: Binding(
+                        get: { model.state.settings.effectiveVaultLockTimeoutMinutes },
+                        set: { minutes in model.updateSettings { $0.vaultLockTimeoutMinutes = minutes } }
+                    )) {
+                        Text(String(localized: "On screen lock, sleep or manual lock only", bundle: L10n.bundle)).tag(0)
+                        Text(String(localized: "5 minutes", bundle: L10n.bundle)).tag(5)
+                        Text(String(localized: "15 minutes", bundle: L10n.bundle)).tag(15)
+                        Text(String(localized: "30 minutes", bundle: L10n.bundle)).tag(30)
+                    }
+                    Toggle(isOn: Binding(
+                        get: { model.state.settings.effectivePauseCaptureWhileLocked },
+                        set: { pause in model.updateSettings { $0.pauseCaptureWhileLocked = pause ? true : nil } }
+                    )) {
+                        Text(String(localized: "Pause capture while locked", bundle: L10n.bundle))
+                        Text(String(localized: "Off by default so copies you make while Winnel is locked are still encrypted into your vault. Screen lock and sleep always pause capture.", bundle: L10n.bundle))
+                    }
+                    Button(String(localized: "Lock Winnel Now", bundle: L10n.bundle)) { model.lockLibrary() }
+                }
+            } header: {
+                Text(String(localized: "Library Lock", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "Library Lock is an app-level privacy screen against casual access to an unlocked Mac. It does not isolate the Keychain key from other software running under your macOS user account.", bundle: L10n.bundle))
+            }
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.state.settings.effectiveAutomaticImageOCREnabled },
+                    set: { enabled in model.updateSettings { $0.automaticImageOCREnabled = enabled ? true : nil } }
+                )) {
+                    Text(String(localized: "Automatically recognize text in captured images", bundle: L10n.bundle))
+                    Text(String(localized: "Off by default. Uses Apple Vision strictly on this Mac so screenshots become searchable. You can always extract text on demand from any image preview.", bundle: L10n.bundle))
+                }
+            } header: {
+                Text(String(localized: "On-Device Image OCR", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "Recognized text stays encrypted inside Winnel’s local vault and is deleted atomically when its image expires or is deleted.", bundle: L10n.bundle))
+            }
+            Section {
+                ForEach(SecretIgnorePreset.allCases, id: \.self) { preset in
+                    Toggle(preset.label, isOn: Binding(
+                        get: { model.state.settings.effectiveEnabledSecretIgnorePresetIDs.contains(preset.rawValue) },
+                        set: { enabled in model.toggleSecretIgnorePreset(preset, enabled: enabled) }
+                    ))
+                }
+                if !model.state.settings.effectiveCustomIgnoreRules.isEmpty {
+                    Toggle(String(localized: "Reveal custom rule patterns", bundle: L10n.bundle), isOn: $revealCustomRulePatterns)
+                    ForEach(model.state.settings.effectiveCustomIgnoreRules) { rule in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { rule.isEnabled },
+                                set: { model.toggleCustomIgnoreRule(rule.id, isEnabled: $0) }
+                            ))
+                            .labelsHidden()
+                            .accessibilityLabel(String(localized: "Enable privacy rule \(rule.name)", bundle: L10n.bundle))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.name).font(.callout.weight(.medium))
+                                Text(revealCustomRulePatterns ? rule.pattern : String(repeating: "•", count: min(12, max(4, rule.pattern.count))))
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button { model.deleteCustomIgnoreRule(rule.id) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(String(localized: "Remove privacy rule \(rule.name)", bundle: L10n.bundle))
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField(String(localized: "Rule name", bundle: L10n.bundle), text: $customRuleName)
+                        .frame(width: 130)
+                    TextField(String(localized: "Text to skip (case-insensitive)", bundle: L10n.bundle), text: $customRulePattern)
+                        .onSubmit {
+                            if model.addCustomIgnoreRule(name: customRuleName, pattern: customRulePattern) {
+                                customRuleName = ""; customRulePattern = ""
+                            }
+                        }
+                    Button(String(localized: "Add Rule", bundle: L10n.bundle)) {
+                        if model.addCustomIgnoreRule(name: customRuleName, pattern: customRulePattern) {
+                            customRuleName = ""; customRulePattern = ""
+                        }
+                    }
+                    .disabled(customRulePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField(String(localized: "Test rules against sample text (never saved)", bundle: L10n.bundle), text: $secretTestInput)
+                    if !secretTestInput.isEmpty {
+                        let hits = model.testSecretIgnoreRules(sampleText: secretTestInput)
+                        Text(hits.isEmpty
+                             ? String(localized: "No active privacy rules matched.", bundle: L10n.bundle)
+                             : String(localized: "Would skip copy (matched \(hits.count) active rule(s)).", bundle: L10n.bundle))
+                            .font(.caption)
+                            .foregroundStyle(hits.isEmpty ? Color.secondary : Color.orange)
+                    }
+                }
+            } header: {
+                Text(String(localized: "Best-effort privacy ignore rules", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "Best-effort linear-time pattern filters; use Pause or Ignore Next Copy when handling sensitive secrets. Matched copies are skipped before saving and blocked from {{clipboard}} snippets.", bundle: L10n.bundle))
+            }
+            Section {
                 Text(String(localized: "Your library stays on this Mac. Winnel has no account, cloud sync, analytics, AI or automatic crash uploads. Captured payloads, paths, stack names, item notes, tags, local snippets, metadata, search indexes and previews are encrypted at rest with a Keychain key.", bundle: L10n.bundle))
                 Text(String(localized: "Local snippets expand only when you explicitly copy them from Winnel—never by watching your typing in other apps. When a snippet uses {{clipboard}}, it reads plain text only, skips private markers, and requires verified non-excluded capture whenever app exclusions are configured.", bundle: L10n.bundle))
                 Text(String(localized: "Copy and Paste deliberately replace the system clipboard. Other local apps can observe it. Winnel does not restore an older clipboard later, scrape source pages, fetch remote previews or read arbitrary referenced files. File exports contain references only.", bundle: L10n.bundle))
@@ -481,7 +610,7 @@ struct SettingsView: View {
     }
     private var clearTitle: String { switch clearing { case .recent: String(localized: "Clear Recent?", bundle: L10n.bundle); case .all: String(localized: "Delete all Winnel data?", bundle: L10n.bundle); case .clipboard: String(localized: "Clear the current system clipboard?", bundle: L10n.bundle); case nil: "" } }
     private var clearButton: String { switch clearing { case .recent: String(localized: "Clear Recent", bundle: L10n.bundle); case .all: String(localized: "Delete All Data", bundle: L10n.bundle); case .clipboard: String(localized: "Clear clipboard", bundle: L10n.bundle); case nil: "" } }
-    private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins, saved stacks and saved snippets remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, notes, tags, stacks, saved snippets, indexes, previews and pending queues from Winnel. Settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }
+    private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins, saved stacks and saved snippets remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, notes, tags, stacks, saved snippets, transform chains, smart collections, custom privacy rules, indexes, previews and pending queues from Winnel. Other settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }
 }
 
 

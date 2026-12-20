@@ -7,7 +7,7 @@ public enum CaptureResult: Sendable {
     case captured(ClipPayload, SourceApplication)
     case skipped(CaptureSkipReason)
 }
-public enum CaptureSkipReason: String, Sendable { case excluded, marker, changed, unsupported, oversized, invalidImage, unavailable, permissionDenied, permissionRequired, filteredKind }
+public enum CaptureSkipReason: String, Sendable { case excluded, marker, changed, unsupported, oversized, invalidImage, unavailable, permissionDenied, permissionRequired, filteredKind, secretRule }
 
 public enum ClipboardAccessStatus: String, Sendable { case allowed, required, denied }
 
@@ -224,8 +224,8 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
         return permissionStatus
     }
     public init(pasteboard: NSPasteboard = .general, policy: CapturePolicy = .init()) { self.pasteboard = pasteboard; self.policy = policy }
-    public func readSnapshot(source: SourceApplication = .init(), excluded: Set<String> = [], previousForegroundID: String? = nil) -> CaptureResult {
-        SnapshotRead.read(pasteboard: pasteboard, policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID)
+    public func readSnapshot(source: SourceApplication = .init(), excluded: Set<String> = [], previousForegroundID: String? = nil, secretIgnore: SecretIgnoreConfiguration = .disabled) -> CaptureResult {
+        SnapshotRead.read(pasteboard: pasteboard, policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID, secretIgnore: secretIgnore)
     }
     private func buildOutboundItems(_ payload: ClipPayload, writeToken: UUID? = nil) -> [NSPasteboardItem]? {
         guard let size = policy.serializedSize(payload), size <= Self.maxOutboundBytes else { return nil }
@@ -329,14 +329,14 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
 public actor PasteboardSnapshotReader {
     private let name: String
     public init(name: String) { self.name = name }
-    public func read(policy: CapturePolicy, source: SourceApplication, excluded: Set<String>, previousForegroundID: String?, expectedChangeCount: Int? = nil, preflightPermission: ClipboardAccessStatus? = nil) -> CaptureResult {
-        read(policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID, expectedChangeCount: expectedChangeCount, preflightPermission: preflightPermission, beforeDataRead: nil)
+    public func read(policy: CapturePolicy, source: SourceApplication, excluded: Set<String>, previousForegroundID: String?, expectedChangeCount: Int? = nil, preflightPermission: ClipboardAccessStatus? = nil, secretIgnore: SecretIgnoreConfiguration = .disabled) -> CaptureResult {
+        read(policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID, expectedChangeCount: expectedChangeCount, preflightPermission: preflightPermission, secretIgnore: secretIgnore, beforeDataRead: nil)
     }
     /// Internal test hook allowing deterministic mutation between initial metadata inspection and `data(forType:)`.
-    func read(policy: CapturePolicy, source: SourceApplication, excluded: Set<String>, previousForegroundID: String?, expectedChangeCount: Int? = nil, preflightPermission: ClipboardAccessStatus? = nil, beforeDataRead: (@Sendable () -> Void)?) -> CaptureResult {
+    func read(policy: CapturePolicy, source: SourceApplication, excluded: Set<String>, previousForegroundID: String?, expectedChangeCount: Int? = nil, preflightPermission: ClipboardAccessStatus? = nil, secretIgnore: SecretIgnoreConfiguration = .disabled, beforeDataRead: (@Sendable () -> Void)?) -> CaptureResult {
         guard !Task.isCancelled else { return .skipped(.changed) }
         let board = NSPasteboard(name: NSPasteboard.Name(name))
-        return SnapshotRead.read(pasteboard: board, policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID, expectedChangeCount: expectedChangeCount, preflightPermission: preflightPermission, beforeDataRead: beforeDataRead)
+        return SnapshotRead.read(pasteboard: board, policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID, expectedChangeCount: expectedChangeCount, preflightPermission: preflightPermission, secretIgnore: secretIgnore, beforeDataRead: beforeDataRead)
     }
     /// Reads only an explicitly advertised plain-text representation (`public.utf8-plain-text`
     /// or `public.text`) for snippet `{{clipboard}}` substitution, enforcing capture's exact
@@ -377,7 +377,7 @@ private enum SnapshotRead {
         }
         return .allowed
     }
-    static func read(pasteboard: NSPasteboard, policy: CapturePolicy, source: SourceApplication, excluded: Set<String>, previousForegroundID: String?, expectedChangeCount: Int? = nil, preflightPermission: ClipboardAccessStatus? = nil, beforeDataRead: (@Sendable () -> Void)? = nil) -> CaptureResult {
+    static func read(pasteboard: NSPasteboard, policy: CapturePolicy, source: SourceApplication, excluded: Set<String>, previousForegroundID: String?, expectedChangeCount: Int? = nil, preflightPermission: ClipboardAccessStatus? = nil, secretIgnore: SecretIgnoreConfiguration = .disabled, beforeDataRead: (@Sendable () -> Void)? = nil) -> CaptureResult {
         guard policy.permits(source: source.bundleIdentifier, previous: previousForegroundID, excluded: excluded) else { return .skipped(.excluded) }
         let effectivePermission = preflightPermission ?? permissionStatus(pasteboard)
         switch effectivePermission {
@@ -448,6 +448,7 @@ private enum SnapshotRead {
         // text/file metadata has a separate exact admission gate before publication.
         guard let acquiredSize = policy.serializedSize(acquired), acquiredSize <= limit else { return .skipped(.oversized) }
         var payload = ClipPayload()
+        var derivedRTFTexts: [String] = []
         for representation in acquired.representations {
             let raw = representation.type, data = representation.data
             guard !Task.isCancelled else { return .skipped(.changed) }
@@ -458,6 +459,7 @@ private enum SnapshotRead {
                 payload.fileReferences.append(normalized)
             } else if raw == "public.rtf" {
                 guard let text = policy.plainTextFromSafeRTF(data) else { continue }
+                derivedRTFTexts.append(text)
                 payload.representations.append(.init(type: raw, data: data))
                 if payload.plainText == nil && !policy.skippedKinds.contains(.text) {
                     payload.representations.append(.init(type: "public.utf8-plain-text", data: Data(text.utf8)))
@@ -471,6 +473,9 @@ private enum SnapshotRead {
         guard !payload.containsAnyKind(policy.skippedKinds) else { return .skipped(.filteredKind) }
         guard let size = policy.serializedSize(payload), size <= limit else { return .skipped(.oversized) }
         guard pasteboard.changeCount == count, !CapturePolicy.hasBlockedMarker(on: pasteboard) else { return .skipped(.marker) }
+        if secretIgnore.isActive, secretIgnore.matches(payload: payload, additionalTexts: derivedRTFTexts) {
+            return .skipped(.secretRule)
+        }
         return .captured(payload, source)
     }
     static func readPlainTextForSnippet(pasteboard: NSPasteboard, expectedChangeCount: Int?, maxUTF8Bytes: Int, preflightPermission: ClipboardAccessStatus? = nil, beforeDataRead: (@Sendable () -> Void)? = nil) -> SnippetClipboardReadResult {

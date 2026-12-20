@@ -115,6 +115,16 @@ public struct ClipPayload: Codable, Equatable, Sendable {
         let imageTypes: Set<String> = ["public.png", "public.tiff", "public.jpeg"]
         return representations.contains { imageTypes.contains($0.type) }
     }
+    /// Preferred raw image representation bytes (`public.png`, `public.jpeg`, then `public.tiff`)
+    /// for on-demand/background Vision OCR and previews.
+    public var primaryImageData: Data? {
+        for type in ["public.png", "public.jpeg", "public.tiff"] {
+            if let rep = representations.first(where: { $0.type == type }), !rep.data.isEmpty {
+                return rep.data
+            }
+        }
+        return nil
+    }
     /// Unified searchable plain text used by both ingestion excerpting and full-payload search hydration.
     /// Includes every distinct companion text representation (`public.utf8-plain-text` and `public.text`)
     /// alongside every distinct `public.url` on separate lines so searching finds any of them.
@@ -183,6 +193,123 @@ public enum ClipboardAnnotationPolicy {
     public static let maxSnippetFolderUTF8Bytes = 64
     public static let maxSnippetBodyUTF8Bytes = 16_384
     public static let maxAggregateMetadataUTF8Bytes = 4 * 1024 * 1024
+    public static let maxAggregateOCRUTF8Bytes = 4 * 1024 * 1024
+    public static let maxTransformChains = 50
+    public static let maxTransformChainNameUTF8Bytes = 80
+    public static let maxTransformChainSteps = 8
+    public static let maxSmartCollections = 50
+    public static let maxSmartCollectionNameUTF8Bytes = 80
+    public static let maxSmartCollectionQueryUTF8Bytes = 512
+    public static let maxExplicitOCRCopyUTF8Bytes = 65_536
+
+    public static func normalizeOCRText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = ClipboardItem.normalizedSearchExcerpt(
+            raw,
+            maxUTF8Bytes: ClipboardItem.maxOCRTextUTF8Bytes,
+            maxCharacters: ClipboardItem.maxOCRTextCharacters
+        ).text
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    /// Normalizes explicit user-requested OCR extraction ("Extract Text", "Copy Text from Image",
+    /// "Save as Clip") while preserving line breaks up to `maxExplicitOCRCopyUTF8Bytes` (64 KiB)
+    /// and explicitly reporting truncation so multi-line screenshots are never silently flattened.
+    public static func normalizeExplicitOCRText(_ raw: String?) -> (text: String, truncated: Bool)? {
+        guard let raw else { return nil }
+        let unified = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var cleaned = String()
+        cleaned.reserveCapacity(min(unified.utf8.count, maxExplicitOCRCopyUTF8Bytes))
+        var utf8Count = 0
+        var truncated = false
+        for line in unified.split(separator: "\n", omittingEmptySubsequences: false) {
+            var trimmedLine = String()
+            for scalar in line.unicodeScalars {
+                if scalar == "\t" {
+                    trimmedLine.unicodeScalars.append(scalar)
+                } else if scalar.properties.generalCategory == .control || scalar == "\u{0000}" {
+                    continue
+                } else {
+                    trimmedLine.unicodeScalars.append(scalar)
+                }
+            }
+            let finalLine = trimmedLine.trimmingCharacters(in: .whitespaces)
+            guard !finalLine.isEmpty else { continue }
+            let prefix = cleaned.isEmpty ? "" : "\n"
+            let prefixBytes = prefix.utf8.count
+            let lineBytes = finalLine.utf8.count
+            if utf8Count + prefixBytes + lineBytes <= maxExplicitOCRCopyUTF8Bytes {
+                cleaned.append(prefix)
+                cleaned.append(finalLine)
+                utf8Count += prefixBytes + lineBytes
+            } else {
+                truncated = true
+                if !prefix.isEmpty {
+                    guard let firstScalar = finalLine.unicodeScalars.first else { break }
+                    let firstBytes = String(firstScalar).utf8.count
+                    guard utf8Count + prefixBytes + firstBytes <= maxExplicitOCRCopyUTF8Bytes else { break }
+                    cleaned.append(prefix)
+                    utf8Count += prefixBytes
+                }
+                for scalar in finalLine.unicodeScalars {
+                    let scalarBytes = String(scalar).utf8.count
+                    if utf8Count + scalarBytes > maxExplicitOCRCopyUTF8Bytes { break }
+                    cleaned.unicodeScalars.append(scalar)
+                    utf8Count += scalarBytes
+                }
+                break
+            }
+        }
+        guard !cleaned.isEmpty else { return nil }
+        return (cleaned, truncated)
+    }
+
+    public static func isValidStoredOCR(text: String?, status: OCRStatus?) -> Bool {
+        if let text {
+            guard !text.isEmpty, text.utf8.count <= ClipboardItem.maxOCRTextUTF8Bytes else { return false }
+            guard status == .completedWithText else { return false }
+            return true
+        }
+        if let status {
+            return status == .verifiedNoText
+        }
+        return true
+    }
+
+    public static func normalizeTransformChain(name: String, stepIDs: [String]) throws -> (name: String, stepIDs: [String]) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              trimmedName.utf8.count <= maxTransformChainNameUTF8Bytes,
+              !trimmedName.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || CharacterSet.newlines.contains($0) }) else {
+            throw LibraryError.invalidAnnotation
+        }
+        guard (1...maxTransformChainSteps).contains(stepIDs.count),
+              stepIDs.allSatisfy({ TextTransform(rawValue: $0) != nil }) else {
+            throw LibraryError.invalidAnnotation
+        }
+        return (trimmedName, stepIDs)
+    }
+
+    public static func normalizeSmartCollection(name: String, query: String) throws -> (name: String, query: String) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              trimmedName.utf8.count <= maxSmartCollectionNameUTF8Bytes,
+              !trimmedName.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || CharacterSet.newlines.contains($0) }) else {
+            throw LibraryError.invalidAnnotation
+        }
+        guard !trimmedQuery.isEmpty,
+              trimmedQuery.utf8.count <= maxSmartCollectionQueryUTF8Bytes,
+              !trimmedQuery.unicodeScalars.contains(where: { $0.value == 0 || CharacterSet.newlines.contains($0) }) else {
+            throw LibraryError.invalidAnnotation
+        }
+        let parsed = SearchQuery.parse(trimmedQuery)
+        guard !parsed.isEmpty, !parsed.hasImpossibleFilter,
+              parsed.textTerms.count + parsed.exactTags.count + parsed.tagOrHexTerms.count + parsed.appFilters.count + parsed.kindFilters.count + parsed.stackFilters.count + parsed.hasFilters.count + parsed.stateFilters.count <= 24 else {
+            throw LibraryError.invalidAnnotation
+        }
+        return (trimmedName, trimmedQuery)
+    }
 
     public static func normalizeTitle(_ raw: String?) throws -> String? {
         guard let raw else { return nil }
@@ -518,6 +645,64 @@ public struct SavedSnippet: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// Durable on-device OCR persistence state. Never set to `.completedWithText` unless `ocrText`
+/// is persisted in the same manifest; session-only overflow results stay in RAM `OCRCache`.
+public enum OCRStatus: String, Codable, Equatable, Sendable {
+    case completedWithText
+    case verifiedNoText
+}
+
+/// User-defined pipeline of 1–8 deterministic `TextTransform` steps persisted via stable string IDs.
+public struct SavedTransformChain: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var stepIDs: [String]
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(id: UUID = UUID(), name: String, stepIDs: [String], createdAt: Date, updatedAt: Date? = nil) {
+        self.id = id
+        self.name = name
+        self.stepIDs = stepIDs
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    public init(id: UUID = UUID(), name: String, steps: [TextTransform], createdAt: Date, updatedAt: Date? = nil) {
+        self.init(id: id, name: name, stepIDs: steps.map(\.rawValue), createdAt: createdAt, updatedAt: updatedAt)
+    }
+
+    /// Resolves persisted step IDs to known transforms; returns nil if any step ID is unrecognized
+    /// (for example from a newer release), allowing safe load-time disabling instead of corruption.
+    public var resolvedSteps: [TextTransform]? {
+        guard (1...ClipboardAnnotationPolicy.maxTransformChainSteps).contains(stepIDs.count) else { return nil }
+        var steps: [TextTransform] = []
+        steps.reserveCapacity(stepIDs.count)
+        for raw in stepIDs {
+            guard let step = TextTransform(rawValue: raw) else { return nil }
+            steps.append(step)
+        }
+        return steps
+    }
+}
+
+/// Named dynamic Search v2 query view. Strictly read-only — never extends retention or grants access.
+public struct SmartCollection: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var query: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(id: UUID = UUID(), name: String, query: String, createdAt: Date, updatedAt: Date? = nil) {
+        self.id = id
+        self.name = name
+        self.query = query
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+}
+
 public struct ItemOccurrence: Hashable, Codable, Sendable {
     public let id: UUID
     public let copiedAt: Date
@@ -534,6 +719,8 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     public static let maxTextPreviewUTF8Bytes = 1_024
     public static let maxSearchTextCharacters = 2_048
     public static let maxSearchTextUTF8Bytes = 2_048
+    public static let maxOCRTextCharacters = 4_096
+    public static let maxOCRTextUTF8Bytes = 4_096
 
     public var id: UUID
     public var copiedAt: Date
@@ -565,6 +752,13 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     /// True when `searchText` combines additional distinct text flavors beyond canonical `plainText`
     /// so outbound text drag does not export synthesized multi-flavor text.
     public var searchTextSynthesized: Bool?
+    /// Normalized on-device Vision OCR text excerpt (bounded to 4 KiB UTF-8), encrypted inside
+    /// the manifest and deleted atomically with the image item.
+    public var ocrText: String?
+    /// Durable OCR completion status (`completedWithText` iff `ocrText != nil`; `verifiedNoText`
+    /// prevents repeated background OCR on images containing no text).
+    public var ocrStatus: OCRStatus?
+    public var canRunOCR: Bool { kind == .image || hasEmbeddedImage == true }
     public var effectiveTags: [String] { tags ?? [] }
     public var effectiveCopyCount: Int { max(1, copyCount ?? 1) }
     public var effectiveOccurrenceRevision: Int { occurrenceRevision ?? 0 }
@@ -673,7 +867,7 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         return (out, false)
     }
 
-    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, title: String? = nil, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil, copyCount: Int? = nil, occurrenceRevision: Int? = nil, explicitURL: String? = nil, singleLineDirectPasteEligible: Bool? = nil, plainTextSingleLineDirectPasteEligible: Bool? = nil, hasEmbeddedImage: Bool? = nil, searchTextSynthesized: Bool? = nil) {
+    public init(id: UUID = UUID(), copiedAt: Date, source: SourceApplication = .init(), kind: ClipKind, textPreview: String, searchText: String? = nil, payloadByteCount: Int, fingerprint: String, isPinned: Bool = false, isRecent: Bool = true, title: String? = nil, note: String? = nil, tags: [String]? = nil, searchTextTruncated: Bool? = nil, copyCount: Int? = nil, occurrenceRevision: Int? = nil, explicitURL: String? = nil, singleLineDirectPasteEligible: Bool? = nil, plainTextSingleLineDirectPasteEligible: Bool? = nil, hasEmbeddedImage: Bool? = nil, searchTextSynthesized: Bool? = nil, ocrText: String? = nil, ocrStatus: OCRStatus? = nil) {
         self.id = id
         self.copiedAt = copiedAt
         self.source = source
@@ -696,11 +890,18 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         self.plainTextSingleLineDirectPasteEligible = plainTextSingleLineDirectPasteEligible
         self.hasEmbeddedImage = hasEmbeddedImage
         self.searchTextSynthesized = searchTextSynthesized
+        let normalizedOCR = ClipboardAnnotationPolicy.normalizeOCRText(ocrText)
+        self.ocrText = normalizedOCR
+        if normalizedOCR != nil {
+            self.ocrStatus = .completedWithText
+        } else {
+            self.ocrStatus = (ocrStatus == .verifiedNoText) ? .verifiedNoText : nil
+        }
     }
 
     /// Verbatim internal initializer used by `ManifestCodec` to decode persisted items without
     /// re-running preview/search bounding over thousands of already-stored strings.
-    internal init(verbatimID id: UUID, copiedAt: Date, source: SourceApplication, kind: ClipKind, textPreview: String, searchText: String, payloadByteCount: Int, fingerprint: String, isPinned: Bool, isRecent: Bool, title: String?, note: String?, tags: [String]?, searchTextTruncated: Bool?, copyCount: Int?, occurrenceRevision: Int?, explicitURL: String? = nil, singleLineDirectPasteEligible: Bool? = nil, plainTextSingleLineDirectPasteEligible: Bool? = nil, hasEmbeddedImage: Bool? = nil, searchTextSynthesized: Bool? = nil) {
+    internal init(verbatimID id: UUID, copiedAt: Date, source: SourceApplication, kind: ClipKind, textPreview: String, searchText: String, payloadByteCount: Int, fingerprint: String, isPinned: Bool, isRecent: Bool, title: String?, note: String?, tags: [String]?, searchTextTruncated: Bool?, copyCount: Int?, occurrenceRevision: Int?, explicitURL: String? = nil, singleLineDirectPasteEligible: Bool? = nil, plainTextSingleLineDirectPasteEligible: Bool? = nil, hasEmbeddedImage: Bool? = nil, searchTextSynthesized: Bool? = nil, ocrText: String? = nil, ocrStatus: OCRStatus? = nil) {
         self.id = id
         self.copiedAt = copiedAt
         self.source = source
@@ -722,6 +923,8 @@ public struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
         self.plainTextSingleLineDirectPasteEligible = plainTextSingleLineDirectPasteEligible
         self.hasEmbeddedImage = hasEmbeddedImage
         self.searchTextSynthesized = searchTextSynthesized
+        self.ocrText = ocrText
+        self.ocrStatus = ocrStatus
     }
 }
 public struct StackMembership: Codable, Equatable, Sendable {
@@ -766,6 +969,7 @@ public enum ItemAction: String, Codable, Sendable { case copy, paste }
 public struct Settings: Codable, Equatable, Sendable {
     public static let allowedRecentLimits = [200, 500, 1_000, 5_000]
     public static let maxRecentLimit = 5_000
+    public static let allowedVaultLockTimeoutsMinutes = [0, 5, 15, 30]
 
     public var onboardingComplete = false
     public var pauseUntil: Date?
@@ -796,6 +1000,14 @@ public struct Settings: Codable, Equatable, Sendable {
     public var plainTextByDefault: Bool? = nil
     public var interfaceTextSize: InterfaceTextSize? = nil
     public var palettePresentation: PalettePresentation? = nil
+    // Wave 2 (WNLM\x04 / schema v3) optional privacy & OCR preferences.
+    public var automaticImageOCREnabled: Bool? = nil
+    public var vaultLockEnabled: Bool? = nil
+    public var vaultLockTimeoutMinutes: Int? = nil
+    public var pauseCaptureWhileLocked: Bool? = nil
+    /// Stored as string IDs so unknown future preset IDs round-trip harmlessly without `.corruptData`.
+    public var enabledSecretIgnorePresets: [String]? = nil
+    public var customIgnoreRules: [ContentIgnoreRule]? = nil
     public var effectiveSkippedCaptureKinds: Set<ClipKind> { skippedCaptureKinds ?? [] }
     public var effectiveShowFloatingQueueCard: Bool { showFloatingQueueCard ?? true }
     public var effectiveOpenPaletteAtPointer: Bool { openPaletteAtPointer ?? false }
@@ -806,5 +1018,29 @@ public struct Settings: Codable, Equatable, Sendable {
     public var effectivePlainTextByDefault: Bool { plainTextByDefault ?? false }
     public var effectiveInterfaceTextSize: InterfaceTextSize { interfaceTextSize ?? .standard }
     public var effectivePalettePresentation: PalettePresentation { palettePresentation ?? .cards }
+    public var effectiveAutomaticImageOCREnabled: Bool { automaticImageOCREnabled ?? false }
+    public var effectiveVaultLockEnabled: Bool { vaultLockEnabled ?? false }
+    public var effectiveVaultLockTimeoutMinutes: Int {
+        guard let raw = vaultLockTimeoutMinutes, Self.allowedVaultLockTimeoutsMinutes.contains(raw) else { return 15 }
+        return raw
+    }
+    public var effectivePauseCaptureWhileLocked: Bool { pauseCaptureWhileLocked ?? false }
+    public var effectiveEnabledSecretIgnorePresetIDs: [String] { enabledSecretIgnorePresets ?? [] }
+    public var effectiveCustomIgnoreRules: [ContentIgnoreRule] { customIgnoreRules ?? [] }
+    public func secretIgnoreConfiguration(revision: UInt64 = 0) -> SecretIgnoreConfiguration {
+        SecretIgnoreConfiguration(
+            revision: revision,
+            presetIDs: effectiveEnabledSecretIgnorePresetIDs,
+            customRules: effectiveCustomIgnoreRules
+        )
+    }
+    public var hasWave2Settings: Bool {
+        automaticImageOCREnabled != nil
+            || vaultLockEnabled != nil
+            || vaultLockTimeoutMinutes != nil
+            || pauseCaptureWhileLocked != nil
+            || enabledSecretIgnorePresets != nil
+            || customIgnoreRules != nil
+    }
     public init() {}
 }

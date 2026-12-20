@@ -74,6 +74,8 @@ struct LibraryView: View {
         case .snippets: return []
         case .stack(let id):
             return model.indexCache.stackItemsByStackID[id] ?? []
+        case .smartCollection(let id):
+            return model.itemsForSmartCollection(id)
         }
     }
     private var displayedItems: [ClipboardItem] {
@@ -84,6 +86,9 @@ struct LibraryView: View {
             case .stack(let id):
                 let matched = model.librarySearchMatchIDs
                 items = (model.indexCache.stackItemsByStackID[id] ?? []).filter { matched.contains($0.id) }
+            case .smartCollection(let id):
+                let matched = model.librarySearchMatchIDs
+                items = model.itemsForSmartCollection(id).filter { matched.contains($0.id) }
             case .recent:
                 items = model.librarySearchResults.filter(\.isRecent)
             case .pinned:
@@ -136,6 +141,8 @@ struct LibraryView: View {
         case .all: String(localized: "All Clips", bundle: L10n.bundle)
         case .snippets: String(localized: "Snippets", bundle: L10n.bundle)
         case .stack: stack?.name ?? String(localized: "Library", bundle: L10n.bundle)
+        case .smartCollection(let id):
+            model.state.effectiveSmartCollections.first(where: { $0.id == id })?.name ?? String(localized: "Smart Collection", bundle: L10n.bundle)
         }
     }
 
@@ -147,12 +154,19 @@ struct LibraryView: View {
     }
 
     private var isUnreadableRecovery: Bool {
-        model.editsLocked && model.recoveryMessage != nil
+        model.isHardRecovery || (model.editsLocked && model.recoveryMessage != nil)
     }
 
     private var libraryBase: some View {
         Group {
-            if isUnreadableRecovery {
+            if model.isHardRecovery {
+                ScrollView {
+                    RecoveryView(model: model)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if model.isLibraryLocked {
+                LockedLibraryView(model: model)
+            } else if isUnreadableRecovery {
                 ScrollView {
                     RecoveryView(model: model)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -192,10 +206,10 @@ struct LibraryView: View {
             }
         }
         .background(WinnelStyle.panelSurface(for: scheme))
-        .navigationTitle(isUnreadableRecovery ? String(localized: "Recovery", bundle: L10n.bundle) : headerTitle)
-        .navigationSubtitle(isUnreadableRecovery ? "" : (scope == .snippets ? String(localized: "\(displayedSnippets.count) snippets", bundle: L10n.bundle) : L10n.itemCount(displayedItems.count)))
+        .navigationTitle(isUnreadableRecovery ? String(localized: "Recovery", bundle: L10n.bundle) : (model.isLibraryLocked ? String(localized: "Winnel", bundle: L10n.bundle) : headerTitle))
+        .navigationSubtitle(isUnreadableRecovery || model.isLibraryLocked ? "" : (scope == .snippets ? String(localized: "\(displayedSnippets.count) snippets", bundle: L10n.bundle) : L10n.itemCount(displayedItems.count)))
         .toolbar {
-            if !isUnreadableRecovery {
+            if !isUnreadableRecovery && !model.isLibraryLocked {
                 toolbarContent
             }
         }
@@ -307,6 +321,22 @@ struct LibraryView: View {
                             guard !ids.isEmpty else { return false }
                             model.addItems(ids, toStack: saved.id)
                             return true
+                        }
+                    }
+                    ForEach(model.state.effectiveSmartCollections) { collection in
+                        CollectionPillButton(
+                            title: collection.name,
+                            count: model.smartCollectionCounts[collection.id],
+                            symbol: "line.3.horizontal.decrease.circle",
+                            isSelected: scope == .smartCollection(collection.id)
+                        ) {
+                            selectScope(.smartCollection(collection.id))
+                        }
+                        .contextMenu {
+                            Button(String(localized: "Delete Smart Collection", bundle: L10n.bundle), role: .destructive) {
+                                model.deleteSmartCollection(collection.id)
+                                if case .smartCollection(let cur) = scope, cur == collection.id { scope = .recent }
+                            }
                         }
                     }
                     Menu {
@@ -628,6 +658,16 @@ struct LibraryView: View {
                                 onCopyPlainText: { model.copyItem(item.id, asPlainText: true, dismissPalette: false) },
                                 onCopyOriginalFormat: { model.copyItem(item.id, asPlainText: false, dismissPalette: false) },
                                 onCopyTransform: { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) },
+                                transformChains: model.state.effectiveTransformChains,
+                                onCopyTransformChain: { chainID in model.copyWithTransformChain(item.id, chainID: chainID, dismissPalette: false) },
+                                matchedInOCR: model.libraryOCRMatchedIDs.contains(item.id),
+                                onExtractOCR: item.canRunOCR ? {
+                                    memberID = item.id
+                                    inspectorVisible = true
+                                    model.loadPreview(item.id)
+                                    model.extractTextFromImage(item.id, copyToClipboard: false)
+                                } : nil,
+                                onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
                                 onCopyAndPin: { model.copyAndPinItem(item.id, dismissPalette: false) },
                                 onCopyAndDelete: { requestLibraryCopyAndDelete(item) },
                                 onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
@@ -739,7 +779,14 @@ struct LibraryView: View {
                     if let stackIndex {
                         Text(String(localized: "\(stackIndex + 1)", bundle: L10n.bundle)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 22)
                     }
-                    ItemRow(item: item, query: model.librarySearchQuery, isSelected: memberID == item.id, textScale: textScale, thumbnail: model.cardThumbnails[item.id])
+                    ItemRow(
+                        item: item,
+                        query: model.librarySearchQuery,
+                        isSelected: memberID == item.id,
+                        textScale: textScale,
+                        thumbnail: model.cardThumbnails[item.id],
+                        matchedInOCR: model.libraryOCRMatchedIDs.contains(item.id)
+                    )
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) { model.copyItem(item.id, dismissPalette: false) }
                         .draggable(model.dragPayload(for: item))
@@ -853,6 +900,11 @@ struct LibraryView: View {
                                 thumbnailFinished: model.previewThumbnailFinished,
                                 linkAction: model.previewLinkAction,
                                 textScale: textScale,
+                                recognizedOCRText: model.previewTargetID == item.id ? (model.previewOCRText ?? model.recognizedText(for: item)) : model.recognizedText(for: item),
+                                isExtractingOCR: model.ocrExtractingItemID == item.id,
+                                onExtractOCR: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: false) } : nil,
+                                onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
+                                onSaveOCRAsClip: item.canRunOCR ? { _ in model.saveExtractedOCRTextFromImage(item.id) } : nil,
                                 onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
                                 onOpenLink: { model.openLinkItem(item.id) }
                             )
@@ -1092,6 +1144,11 @@ private struct LibraryObserversModifier: ViewModifier {
                 if let target = deleteStackTarget, !ids.contains(target.id) { deleteStackTarget = nil }
                 if case .stack(let current) = scope, !ids.contains(current) {
                     scope = ids.first.map { .stack($0) } ?? .recent
+                }
+            }
+            .onChange(of: model.state.effectiveSmartCollections.map(\.id)) { _, ids in
+                if case .smartCollection(let current) = scope, !ids.contains(current) {
+                    scope = .recent
                 }
             }
             .onChange(of: memberID) { _, id in

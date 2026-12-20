@@ -94,7 +94,7 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
 
     func testFutureLibrarySchemaRejectsRepeatedLoadsWithoutRewritingSavedCiphertext() async throws {
         let url = try directory(), keys = RecoverableSchemaKeys()
-        let (future, payload) = fixture(schemaVersion: 3)
+        let (future, payload) = fixture(schemaVersion: LibraryState.currentSchemaVersion + 1)
         try await seed(url, provider: keys, state: future, payload: payload, manifest: JSONEncoder().encode(future))
         let before = try ciphertext(url)
         let repo = try LibraryRepository(directory: url, provider: keys)
@@ -116,7 +116,7 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
 
     @MainActor func testRejectedLibraryLocksSettingsAndShutdownLeavesCiphertextUnchanged() async throws {
         let url = try directory(), keys = RecoverableSchemaKeys()
-        let (future, payload) = fixture(schemaVersion: 3)
+        let (future, payload) = fixture(schemaVersion: LibraryState.currentSchemaVersion + 1)
         try await seed(url, provider: keys, state: future, payload: payload, manifest: JSONEncoder().encode(future))
         let before = try ciphertext(url)
         let repo = try LibraryRepository(directory: url, provider: keys)
@@ -473,28 +473,28 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(loaded.state.effectiveSnippets.map(\.id), [snippetID])
             XCTAssertEqual(try ciphertext(url), before, "Untouched v0.2.0 manifest must not rewrite ciphertext on load")
 
-            // 2. First ordinary persistent save irreversibly upgrades to v2 binary manifest and compacts > 2 KiB searchText.
+            // 2. First ordinary persistent save irreversibly upgrades to latest binary manifest and compacts > 2 KiB searchText.
             let saved = try await repo.mutate { $0.settings.retention = .thirtyDays }
-            XCTAssertEqual(saved.state.schemaVersion, 2)
+            XCTAssertEqual(saved.state.schemaVersion, LibraryState.currentSchemaVersion)
             XCTAssertEqual(saved.state.settings.retention, .thirtyDays)
             let upgradedItem = try XCTUnwrap(saved.state.items.first)
             XCTAssertLessThanOrEqual(upgradedItem.searchText.utf8.count, ClipboardItem.maxSearchTextUTF8Bytes)
             XCTAssertEqual(upgradedItem.searchTextTruncated, true)
         }
 
-        // 3. Verify on-disk manifest is now binary `WNLM\x02` and reopens cleanly with zero further rewrite.
+        // 3. Verify on-disk manifest is now binary and reopens cleanly with zero further rewrite.
         let afterUpgrade = try ciphertext(url)
         XCTAssertNotEqual(afterUpgrade, before)
         do {
             let vault = try EncryptedVault(directory: url, keyProvider: keys)
             let loadedManifest = try await vault.loadManifest()
             let rawManifest = try XCTUnwrap(loadedManifest)
-            XCTAssertTrue(ManifestCodec.isBinaryManifest(rawManifest), "Upgraded manifest must use WNLM\\x02 binary encoding")
+            XCTAssertTrue(ManifestCodec.isBinaryManifest(rawManifest), "Upgraded manifest must use binary encoding")
         }
         do {
             let reopened = try LibraryRepository(directory: url, provider: keys)
             let reloaded = try await reopened.load(now: Date())
-            XCTAssertEqual(reloaded.state.schemaVersion, 2)
+            XCTAssertEqual(reloaded.state.schemaVersion, LibraryState.currentSchemaVersion)
             XCTAssertEqual(reloaded.state.settings.retention, .thirtyDays)
             XCTAssertEqual(try ciphertext(url), afterUpgrade, "Reopening upgraded v2 vault must not rewrite ciphertext")
             // Full payload tail remains searchable through repository search.
@@ -509,7 +509,7 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         let itemID = UUID()
         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data("future payload".utf8))])
         let futureJSON = """
-        {"items":[],"schemaVersion":3,"settings":{"retention":"oneYearFromFuture"},"stacks":[]}
+        {"items":[],"schemaVersion":\(LibraryState.currentSchemaVersion + 1),"settings":{"retention":"oneYearFromFuture"},"stacks":[]}
         """
         do {
             let vault = try EncryptedVault(directory: url, keyProvider: keys)
@@ -610,7 +610,7 @@ final class SchemaCompatibilityTests: XCTestCase, @unchecked Sendable {
         // Direct commit against the larger v1 JSON manifest would exceed 44,000 bytes,
         // but 0-victim v1->v2 binary manifest compaction frees enough space to retain BOTH items!
         let result = try await repo.ingest(incoming, source: .init(), now: now, sessionIDs: [])
-        XCTAssertEqual(result.state.schemaVersion, 2)
+        XCTAssertEqual(result.state.schemaVersion, LibraryState.currentSchemaVersion)
         XCTAssertEqual(result.state.items.count, 2)
         XCTAssertTrue(result.state.items.contains(where: { $0.id == legacyItem.id }))
     }

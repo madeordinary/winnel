@@ -818,3 +818,213 @@ struct SnippetCardView: View {
         .accessibilityLabel(label)
     }
 }
+
+/// Sheet for creating a read-only Smart Collection backed by a Search v2 query.
+struct SmartCollectionSheet: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var query = ""
+
+    private var atCollectionLimit: Bool {
+        model.state.effectiveSmartCollections.count >= ClipboardAnnotationPolicy.maxSmartCollections
+    }
+
+    private var canSave: Bool {
+        !atCollectionLimit && (try? ClipboardAnnotationPolicy.normalizeSmartCollection(name: name, query: query)) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            WinnelSectionHeader(
+                title: String(localized: "New Smart Collection", bundle: L10n.bundle),
+                subtitle: String(localized: "A dynamic read-only view over titles, excerpts, notes, tags, stacks, source apps, and recognized image text. Smart Collections never extend retention.", bundle: L10n.bundle),
+                symbol: "line.3.horizontal.decrease.circle"
+            )
+            TextField(String(localized: "Collection name (e.g. Work Links)", bundle: L10n.bundle), text: $name)
+            TextField(String(localized: "Search query (e.g. type:url #work has:note)", bundle: L10n.bundle), text: $query)
+                .font(.system(.body, design: .monospaced))
+            Text(String(localized: "Supports app:, type:, tag:, stack:, has:note, has:tag, has:title, has:ocr, is:pinned, before:YYYY-MM-DD, after:YYYY-MM-DD.", bundle: L10n.bundle))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if atCollectionLimit {
+                Text(String(localized: "You have reached the maximum of \(ClipboardAnnotationPolicy.maxSmartCollections) Smart Collections. Delete an existing collection to add another.", bundle: L10n.bundle))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                Spacer()
+                Button(String(localized: "Cancel", bundle: L10n.bundle)) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(String(localized: "Save Collection", bundle: L10n.bundle)) {
+                    model.saveSmartCollection(name: name, query: query)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSave)
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 440, idealWidth: 480)
+        .background(WinnelStyle.canvas)
+        .tint(WinnelStyle.accent)
+        .onChange(of: model.editorInvalidationGeneration) { _, _ in dismiss() }
+    }
+}
+
+/// Interactive builder for composable 1–8 step deterministic Transform Chains with bounded async before/after preview.
+struct TransformChainSheet: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var steps: [TextTransform] = [.trimWhitespace, .deduplicateLines]
+    @State private var nextStep: TextTransform = .sortLines
+    @State private var sampleInput = "  hello world  \n  hello world  \n  apple  "
+    @State private var previewOutput = ""
+
+    private static let maxPreviewInputUTF8Bytes = 16_384
+    private static let maxPreviewOutputUTF8Bytes = 4_096
+
+    private struct PreviewKey: Equatable {
+        let input: String
+        let steps: [TextTransform]
+    }
+
+    private var previewKey: PreviewKey {
+        PreviewKey(input: sampleInput, steps: steps)
+    }
+
+    private var atChainLimit: Bool {
+        model.state.effectiveTransformChains.count >= ClipboardAnnotationPolicy.maxTransformChains
+    }
+
+    private var canSave: Bool {
+        !atChainLimit && (try? ClipboardAnnotationPolicy.normalizeTransformChain(name: name, stepIDs: steps.map(\.rawValue))) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            WinnelSectionHeader(
+                title: String(localized: "Transform Chains", bundle: L10n.bundle),
+                subtitle: String(localized: "Chain up to 8 deterministic local transforms. Stored originals are never modified.", bundle: L10n.bundle),
+                symbol: "wand.and.stars"
+            )
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !model.state.effectiveTransformChains.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(String(localized: "Saved Chains", bundle: L10n.bundle)).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            ForEach(model.state.effectiveTransformChains) { chain in
+                                HStack {
+                                    Text(chain.name).font(.callout.weight(.medium))
+                                    Text(chain.stepIDs.map { id in
+                                        TextTransform(rawValue: id)?.label ?? String(localized: "Unsupported (\(id))", bundle: L10n.bundle)
+                                    }.joined(separator: " → "))
+                                        .font(.caption).foregroundStyle(chain.resolvedSteps == nil ? Color.orange : Color.secondary).lineLimit(1)
+                                    Spacer()
+                                    Button { model.deleteTransformChain(chain.id) } label: { Image(systemName: "trash") }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel(String(localized: "Delete transform chain \(chain.name)", bundle: L10n.bundle))
+                                }
+                            }
+                        }
+                        Divider()
+                    }
+                    TextField(String(localized: "Chain name (e.g. Clean & Sort Lines)", bundle: L10n.bundle), text: $name)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(String(localized: "Steps (\(steps.count) of \(ClipboardAnnotationPolicy.maxTransformChainSteps))", bundle: L10n.bundle))
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                            HStack {
+                                Text("\(idx + 1). \(step.label)").font(.callout)
+                                Spacer()
+                                Button {
+                                    steps.remove(at: idx)
+                                } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .disabled(steps.count <= 1)
+                            }
+                        }
+                        HStack {
+                            Picker(String(localized: "Add step", bundle: L10n.bundle), selection: $nextStep) {
+                                ForEach(TextTransform.allCases, id: \.self) { t in
+                                    Text(t.label).tag(t)
+                                }
+                            }
+                            .labelsHidden()
+                            Button(String(localized: "Add Step", bundle: L10n.bundle)) {
+                                if steps.count < ClipboardAnnotationPolicy.maxTransformChainSteps {
+                                    steps.append(nextStep)
+                                }
+                            }
+                            .disabled(steps.count >= ClipboardAnnotationPolicy.maxTransformChainSteps)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(String(localized: "Live preview", bundle: L10n.bundle)).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        TextField(String(localized: "Sample input", bundle: L10n.bundle), text: $sampleInput)
+                            .font(.caption.monospaced())
+                        Text(previewOutput)
+                            .font(.caption.monospaced())
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(WinnelStyle.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(.trailing, 4)
+            }
+            .frame(maxHeight: 380)
+            if atChainLimit {
+                Text(String(localized: "You have reached the maximum of \(ClipboardAnnotationPolicy.maxTransformChains) transform chains. Delete an existing chain to add another.", bundle: L10n.bundle))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                Spacer()
+                Button(String(localized: "Close", bundle: L10n.bundle)) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(String(localized: "Save Chain", bundle: L10n.bundle)) {
+                    model.saveTransformChain(name: name, steps: steps)
+                    name = ""
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSave)
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 480, idealWidth: 520)
+        .background(WinnelStyle.canvas)
+        .tint(WinnelStyle.accent)
+        .onChange(of: model.editorInvalidationGeneration) { _, _ in dismiss() }
+        .task(id: previewKey) {
+            let inputSnapshot = sampleInput
+            let stepsSnapshot = steps
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            let boundedInput = ClipboardItem.boundedUTF8(
+                inputSnapshot,
+                maxUTF8Bytes: Self.maxPreviewInputUTF8Bytes,
+                maxCharacters: Self.maxPreviewInputUTF8Bytes
+            ).text
+            let maxOutputBytes = Self.maxPreviewOutputUTF8Bytes
+            let rendered: String = await Task.detached(priority: .utility) {
+                let previewChain = SavedTransformChain(name: "Preview", steps: stepsSnapshot, createdAt: Date())
+                do {
+                    let result = try previewChain.applyStrict(boundedInput)
+                    let bounded = ClipboardItem.boundedUTF8(
+                        result,
+                        maxUTF8Bytes: maxOutputBytes,
+                        maxCharacters: maxOutputBytes
+                    )
+                    return bounded.truncated ? bounded.text + "…" : bounded.text
+                } catch {
+                    return String(localized: "Preview unavailable for this input.", bundle: L10n.bundle)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            previewOutput = rendered
+        }
+    }
+}

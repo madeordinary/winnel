@@ -20,6 +20,17 @@ struct OnboardingView: View {
         _step = State(initialValue: initialStep)
     }
     var body: some View {
+        Group {
+            if model.isLibraryLocked {
+                LockedLibraryView(model: model)
+                    .frame(minWidth: 540, minHeight: 600)
+            } else {
+                onboardingContent
+            }
+        }
+    }
+
+    private var onboardingContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 Group {

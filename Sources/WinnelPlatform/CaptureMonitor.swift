@@ -12,6 +12,7 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
 @MainActor public final class CaptureMonitor {
     public private(set) var state: CaptureState = .disabled
     public var exclusions: Set<String> = []
+    public var secretIgnore: SecretIgnoreConfiguration = .disabled
     public var onCapture: (ClipPayload, SourceApplication) -> Void
     public var onCaptureFailure: (CaptureSkipReason) -> Void
     /// Reports copies the user would expect to see but Winnel could not keep. Private markers stay silent.
@@ -36,6 +37,9 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
     private var ignoreNextCopyTimer: Timer?
     private var ignoreNextCopyBaselineChangeCount: Int?
     private var ignoredChangeCount: Int?
+    /// Separate change-count record for Secret Ignore Rule skips so they block `{{clipboard}}`
+    /// even when app exclusions are empty, without consuming or re-arming Ignore Next Copy.
+    private var deniedSecretChangeCount: Int?
     private var selfClearedChangeCount: Int?
     private var lastCount: Int
     private var previousForeground: String?
@@ -93,10 +97,13 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
         generation += 1; readTask?.cancel()
         _ = reconcileArmedIgnoreNextCopyChange(consumeOnQualifying: true, finalizePendingEmpty: true)
         clearArmedIgnoreNextCopyState(expired: false)
-        // Retain an already-consumed `ignoredChangeCount` while the pasteboard still holds that
-        // exact generation so `{{clipboard}}` cannot read it after pause/resume.
+        // Retain an already-consumed `ignoredChangeCount` and `deniedSecretChangeCount` while the
+        // pasteboard still holds that exact generation so `{{clipboard}}` cannot read it after pause/resume.
         if let ignored = ignoredChangeCount, service.changeCount != ignored {
             ignoredChangeCount = nil
+        }
+        if let denied = deniedSecretChangeCount, service.changeCount != denied {
+            deniedSecretChangeCount = nil
         }
         lastCount = service.changeCount
         pendingSource = nil; pendingPrevious = nil; pendingChangeEpoch = nil; pendingObservedBundleIDs.removeAll(); pendingObservedExcluded = false
@@ -304,10 +311,10 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
     /// Returns the monitor's current clipboard permission status (respecting test-injected overrides).
     public func currentPermissionStatus() -> ClipboardAccessStatus { permissionStatus() }
     /// Returns whether `{{clipboard}}` snippet substitution is permitted for `changeCount`
-    /// under `currentExclusions`. When exclusions are configured, requires settled, known,
-    /// consistent non-excluded capture provenance for this exact pasteboard generation.
+    /// under `currentExclusions`. Always rejects generations skipped by Ignore Next Copy or
+    /// Secret Ignore Rules (even when app exclusions are empty).
     public func permitsSnippetClipboard(changeCount: Int, currentExclusions: Set<String>) -> Bool {
-        if isIgnoredChangeCount(changeCount) { return false }
+        if isIgnoredChangeCount(changeCount) || deniedSecretChangeCount == changeCount { return false }
         if currentExclusions.isEmpty { return true }
         guard state == .active,
               let provenance = lastSettledProvenance,
@@ -402,6 +409,7 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
         let count = service.changeCount
         if count != lastCount {
             if ignoredChangeCount != count { ignoredChangeCount = nil }
+            if deniedSecretChangeCount != count { deniedSecretChangeCount = nil }
             if selfClearedChangeCount != count { selfClearedChangeCount = nil }
             lastCount = count; idleTicks = 0
             lastSettledProvenance = nil
@@ -443,6 +451,7 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
                 let epoch = generation
                 let policy = service.policy
                 let excluded = exclusions
+                let secretConfig = secretIgnore
                 let previous = pendingPrevious
                 let expectedForeground = foreground
                 readInFlight = true
@@ -454,8 +463,9 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
                         pause(); onCaptureFailure(currentPermission == .denied ? .permissionDenied : .permissionRequired)
                         return
                     }
-                    let result = await reader.read(policy: policy, source: source, excluded: excluded, previousForegroundID: previous, expectedChangeCount: count, preflightPermission: currentPermission)
-                    guard !Task.isCancelled, state == .active, generation == epoch, exclusions == excluded, service.changeCount == count,
+                    let result = await reader.read(policy: policy, source: source, excluded: excluded, previousForegroundID: previous, expectedChangeCount: count, preflightPermission: currentPermission, secretIgnore: secretConfig)
+                    guard !Task.isCancelled, state == .active, generation == epoch, exclusions == excluded,
+                          secretIgnore.revision == secretConfig.revision, service.changeCount == count,
                           frontmostApplicationProvider().bundleIdentifier == expectedForeground else { return }
                     let postReadPermission = permissionStatus()
                     guard postReadPermission == .allowed else {
@@ -468,6 +478,12 @@ public struct SettledClipboardProvenance: Equatable, Sendable {
                         guard !CapturePolicy.hasBlockedMarker(on: service.pasteboard) else { return }
                         lastSettledProvenance = SettledClipboardProvenance(changeCount: count, involvedBundleIdentifiers: involved, verifiedNonExcluded: verified)
                         onCapture(payload, attribution)
+                    case .skipped(.secretRule):
+                        deniedSecretChangeCount = count
+                        lastSettledProvenance = nil
+                        if Self.mayReportSkip(on: service.pasteboard) {
+                            onCaptureSkipped(.secretRule)
+                        }
                     case .skipped(let reason) where reason == .permissionDenied || reason == .permissionRequired: pause(); onCaptureFailure(reason)
                     case .skipped(let reason) where [.oversized, .invalidImage, .unsupported, .filteredKind].contains(reason):
                         // Size and image checks run before the settled-marker recheck; a provider may

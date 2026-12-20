@@ -29,6 +29,11 @@ struct ClipCardView: View {
     var onCopyPlainText: (() -> Void)? = nil
     var onCopyOriginalFormat: (() -> Void)? = nil
     var onCopyTransform: ((TextTransform) -> Void)? = nil
+    var transformChains: [SavedTransformChain] = []
+    var onCopyTransformChain: ((UUID) -> Void)? = nil
+    var matchedInOCR = false
+    var onExtractOCR: (() -> Void)? = nil
+    var onCopyOCRText: (() -> Void)? = nil
     var onCopyAndPin: (() -> Void)? = nil
     var onCopyAndDelete: (() -> Void)? = nil
     var onEditAnnotations: (() -> Void)? = nil
@@ -379,6 +384,12 @@ struct ClipCardView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(Color.black.opacity(0.76), in: Capsule())
+                } else if matchedInOCR {
+                    Label(String(localized: "Matched in image text", bundle: L10n.bundle), systemImage: "text.viewfinder")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Color.black.opacity(0.76), in: Capsule())
                 } else if let selectionOrder {
                     Text(verbatim: "\(selectionOrder)")
                         .font(.system(size: 10.5, weight: .bold)).monospacedDigit()
@@ -444,6 +455,23 @@ struct ClipCardView: View {
         if let onCopyTransform, [.text, .richText, .url].contains(item.kind) {
             Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
                 GroupedTransformMenuItems(onSelect: onCopyTransform)
+                let runnableChains = transformChains.filter { $0.resolvedSteps != nil }
+                if let onCopyTransformChain, !runnableChains.isEmpty {
+                    Divider()
+                    Section(String(localized: "Saved Chains", bundle: L10n.bundle)) {
+                        ForEach(runnableChains) { chain in
+                            Button(chain.name) { onCopyTransformChain(chain.id) }
+                        }
+                    }
+                }
+            }
+        }
+        if item.canRunOCR {
+            if let onExtractOCR {
+                Button(String(localized: "Extract Text", bundle: L10n.bundle)) { onExtractOCR() }
+            }
+            if let onCopyOCRText {
+                Button(String(localized: "Copy Text from Image", bundle: L10n.bundle)) { onCopyOCRText() }
             }
         }
         Button(String(localized: "Preview", bundle: L10n.bundle)) { onPreview() }
@@ -471,7 +499,8 @@ struct ClipCardView: View {
         let titlePart = item.title.flatMap { $0.isEmpty ? nil : "\(WinnelStyle.displayText($0)), " } ?? ""
         let notePart = item.note.flatMap { $0.isEmpty ? nil : String(localized: ", Note: \(WinnelStyle.displayText(String($0.prefix(120))))", bundle: L10n.bundle) } ?? ""
         let tagsPart = item.effectiveTags.isEmpty ? "" : String(localized: ", Tags: \(item.effectiveTags.map { "#\($0)" }.joined(separator: ", "))", bundle: L10n.bundle)
+        let ocrMatchPart = matchedInOCR ? String(localized: ", Matched in image text", bundle: L10n.bundle) : ""
         let preview = WinnelStyle.displayText(item.textPreview.isEmpty ? item.kind.label : item.textPreview)
-        return "\(prefix)\(titlePart)\(item.kind.label): \(preview). \(source), \(WinnelStyle.age(item.copiedAt))\(pinned)\(notePart)\(tagsPart)"
+        return "\(prefix)\(titlePart)\(item.kind.label): \(preview). \(source), \(WinnelStyle.age(item.copiedAt))\(pinned)\(notePart)\(tagsPart)\(ocrMatchPart)"
     }
 }

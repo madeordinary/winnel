@@ -9,6 +9,8 @@ struct PaletteView: View {
     @ObservedObject var model: AppModel
     private let forcedPresentation: PalettePresentation?
     @State private var createStack = false
+    @State private var createSmartCollection = false
+    @State private var manageTransformChains = false
     @State private var combineTarget: CombineSheetTarget?
     @State private var orderSelection = false
     @State private var export = false
@@ -135,9 +137,31 @@ struct PaletteView: View {
                 model.cancelPendingClipboardAction(); model.cancelQueue(); model.onDismissPalette?()
             }
             .modifier(paletteSheetsAndAlerts)
+            .sheet(isPresented: $createSmartCollection) { SmartCollectionSheet(model: model) }
+            .sheet(isPresented: $manageTransformChains) { TransformChainSheet(model: model) }
     }
 
     private var paletteContainer: some View {
+        Group {
+            if model.isHardRecovery {
+                VStack(spacing: 0) {
+                    ScrollView { RecoveryView(model: model).frame(maxWidth: .infinity, alignment: .leading) }
+                    Divider().opacity(0.6)
+                    HStack { closeButton; Spacer() }.padding(.leading, 16).padding(.trailing, 12).frame(minHeight: 44)
+                }
+                .frame(minWidth: 420, minHeight: 300)
+                .background(WinnelStyle.panelSurface(for: scheme).opacity(0.95))
+            } else if model.isLibraryLocked {
+                LockedLibraryView(model: model)
+                    .frame(minWidth: 420, minHeight: 300)
+                    .background(WinnelStyle.panelSurface(for: scheme).opacity(0.95))
+            } else {
+                unlockedPaletteContainer
+            }
+        }
+    }
+
+    private var unlockedPaletteContainer: some View {
         VStack(spacing: 0) {
             searchBar
             collectionPillBar
@@ -382,9 +406,27 @@ struct PaletteView: View {
                         return true
                     }
                 }
+                ForEach(model.state.effectiveSmartCollections) { collection in
+                    CollectionPillButton(
+                        title: collection.name,
+                        count: model.smartCollectionCounts[collection.id],
+                        symbol: "line.3.horizontal.decrease.circle",
+                        isSelected: model.libraryScope == .smartCollection(collection.id)
+                    ) {
+                        model.libraryScope = .smartCollection(collection.id)
+                    }
+                    .contextMenu {
+                        Button(String(localized: "Delete Smart Collection", bundle: L10n.bundle), role: .destructive) {
+                            model.deleteSmartCollection(collection.id)
+                        }
+                    }
+                }
                 Menu {
                     Button(String(localized: "New Saved Stack…", bundle: L10n.bundle)) { createStack = true }
                     Button(String(localized: "New Snippet…", bundle: L10n.bundle)) { snippetEditorTarget = .create }
+                    Button(String(localized: "New Smart Collection…", bundle: L10n.bundle)) { createSmartCollection = true }
+                    Divider()
+                    Button(String(localized: "Manage Transform Chains…", bundle: L10n.bundle)) { manageTransformChains = true }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))
@@ -405,7 +447,9 @@ struct PaletteView: View {
     }
 
     private var allScopes: [LibraryScope] {
-        [.pinned, .recent, .all, .snippets] + model.state.stacks.map { .stack($0.id) }
+        [.pinned, .recent, .all, .snippets]
+            + model.state.stacks.map { .stack($0.id) }
+            + model.state.effectiveSmartCollections.map { .smartCollection($0.id) }
     }
     private func cycleScope(by delta: Int) {
         let scopes = allScopes
@@ -705,7 +749,8 @@ struct PaletteView: View {
                                 order: order[item.id],
                                 shortcutNumber: shortcutByID[item.id],
                                 textScale: textScale,
-                                thumbnail: model.cardThumbnails[item.id]
+                                thumbnail: model.cardThumbnails[item.id],
+                                matchedInOCR: model.paletteOCRMatchedIDs.contains(item.id)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) { activateCard(item.id) }
@@ -793,6 +838,16 @@ struct PaletteView: View {
             onCopyPlainText: { model.copyItem(item.id, asPlainText: true) },
             onCopyOriginalFormat: { model.copyItem(item.id, asPlainText: false) },
             onCopyTransform: { transform in model.copyItem(item.id, transform: transform) },
+            transformChains: model.state.effectiveTransformChains,
+            onCopyTransformChain: { chainID in model.copyWithTransformChain(item.id, chainID: chainID) },
+            matchedInOCR: model.paletteOCRMatchedIDs.contains(item.id),
+            onExtractOCR: item.canRunOCR ? {
+                selectCard(item.id, extend: false)
+                model.palettePreviewVisible = true
+                model.loadPreview(item.id)
+                model.extractTextFromImage(item.id, copyToClipboard: false)
+            } : nil,
+            onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
             onCopyAndPin: { model.copyAndPinItem(item.id) },
             onCopyAndDelete: { requestCopyAndDelete(item) },
             onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
@@ -861,6 +916,11 @@ struct PaletteView: View {
                             thumbnailFinished: model.previewThumbnailFinished,
                             linkAction: model.previewLinkAction,
                             textScale: textScale,
+                            recognizedOCRText: model.previewTargetID == item.id ? (model.previewOCRText ?? model.recognizedText(for: item)) : model.recognizedText(for: item),
+                            isExtractingOCR: model.ocrExtractingItemID == item.id,
+                            onExtractOCR: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: false) } : nil,
+                            onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
+                            onSaveOCRAsClip: item.canRunOCR ? { _ in model.saveExtractedOCRTextFromImage(item.id) } : nil,
                             onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
                             onOpenLink: { model.openLinkItem(item.id) }
                         )

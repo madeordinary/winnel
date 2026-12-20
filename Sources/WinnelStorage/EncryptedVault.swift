@@ -513,9 +513,11 @@ public actor EncryptedVault {
         } catch { try? manager.removeItem(at: staging); throw error }
     }
     /// Explicit UI-confirmed reset removes active app artifacts, retaining the app key for later capture.
+    /// Rechecks `isStillAuthorized` immediately before the first destructive `unlinkat` so a screen lock
+    /// or authorization revocation arriving while clearing cache or validating files still aborts cleanly.
     /// If deletion fails after removing at least one file, throws `.partialReset` so Recovery never
     /// falsely claims existing content was preserved.
-    public func reset() async throws {
+    public func reset(isStillAuthorized: @Sendable () async -> Bool = { true }) async throws {
         guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
         defer { operationInProgress = false }
         await provider.clearCache()
@@ -524,6 +526,7 @@ public actor EncryptedVault {
             guard name == "manifest.sealed" || isStageName(name) || (name.hasSuffix(".sealed") && UUID(uuidString: String(name.dropLast(7))) != nil) else { throw VaultError.unsafePath }
             _ = try size(name)
         }
+        guard await isStillAuthorized(), !Task.isCancelled else { throw CancellationError() }
         var removedAny = false
         for name in files {
             guard unlinkat(fd, name, 0) == 0 else { throw removedAny ? VaultError.partialReset : VaultError.ioFailure }

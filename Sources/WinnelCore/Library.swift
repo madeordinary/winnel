@@ -10,31 +10,78 @@ public struct IngestResult: Equatable, Sendable {
     public let removedIDs: Set<UUID>
 }
 public struct LibraryState: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
     public var schemaVersion: Int
     public var items: [ClipboardItem]
     public var stacks: [SavedStack]
     public var settings: Settings
-    // Optional field preserves decoding of existing v1 manifests without rewriting unchanged ciphertext.
+    // Optional fields preserve decoding of existing manifests without rewriting unchanged ciphertext.
     public var snippets: [SavedSnippet]?
+    public var transformChains: [SavedTransformChain]?
+    public var smartCollections: [SmartCollection]?
     // Latest actual user copy, including saved items. Viewing and app writes never update this.
     public var lastUserCopyID: UUID?
-    public init(schemaVersion: Int = currentSchemaVersion, items: [ClipboardItem] = [], stacks: [SavedStack] = [], settings: Settings = .init(), snippets: [SavedSnippet]? = nil, lastUserCopyID: UUID? = nil) { self.schemaVersion = schemaVersion; self.items = items; self.stacks = stacks; self.settings = settings; self.snippets = snippets; self.lastUserCopyID = lastUserCopyID }
+    public init(schemaVersion: Int = currentSchemaVersion, items: [ClipboardItem] = [], stacks: [SavedStack] = [], settings: Settings = .init(), snippets: [SavedSnippet]? = nil, transformChains: [SavedTransformChain]? = nil, smartCollections: [SmartCollection]? = nil, lastUserCopyID: UUID? = nil) {
+        self.schemaVersion = schemaVersion
+        self.items = items
+        self.stacks = stacks
+        self.settings = settings
+        self.snippets = snippets
+        self.transformChains = transformChains
+        self.smartCollections = smartCollections
+        self.lastUserCopyID = lastUserCopyID
+    }
     public var effectiveSnippets: [SavedSnippet] { snippets ?? [] }
+    public var effectiveTransformChains: [SavedTransformChain] { transformChains ?? [] }
+    public var effectiveSmartCollections: [SmartCollection] { smartCollections ?? [] }
+    public var hasWave2PersistentFields: Bool {
+        settings.hasWave2Settings
+            || transformChains != nil
+            || smartCollections != nil
+            || items.contains(where: { $0.ocrText != nil || $0.ocrStatus != nil })
+    }
     public var allTags: [String] { Array(Set(items.flatMap(\.effectiveTags))).sorted() }
     public var allSnippetFolders: [String] { Array(Set(effectiveSnippets.compactMap(\.folder))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending } }
-    public var wave1MetadataBytes: Int {
+    public var ocrMetadataBytes: Int {
         var total = 0
         for item in items {
-            if let title = item.title { total += title.utf8.count + 16 }
-            if let note = item.note { total += note.utf8.count + 16 }
+            if let ocr = item.ocrText {
+                let add = ocr.utf8.count + 16
+                if total <= Int.max - add { total += add } else { return Int.max }
+            }
+        }
+        return total
+    }
+    public var wave1MetadataBytes: Int {
+        var total = 0
+        func add(_ bytes: Int) {
+            if total <= Int.max - bytes { total += bytes } else { total = Int.max }
+        }
+        for item in items {
+            if let title = item.title { add(title.utf8.count + 16) }
+            if let note = item.note { add(note.utf8.count + 16) }
             if let tags = item.tags, !tags.isEmpty {
-                total += 16 + tags.reduce(0) { $0 + $1.utf8.count + 4 }
+                add(16 + tags.reduce(0) { $0 + $1.utf8.count + 4 })
             }
         }
         if let snippets {
             for snippet in snippets {
-                total += snippet.title.utf8.count + snippet.body.utf8.count + (snippet.folder?.utf8.count ?? 0) + 128
+                add(snippet.title.utf8.count + snippet.body.utf8.count + (snippet.folder?.utf8.count ?? 0) + 128)
+            }
+        }
+        if let transformChains {
+            for chain in transformChains {
+                add(chain.name.utf8.count + chain.stepIDs.reduce(0) { $0 + $1.utf8.count + 4 } + 64)
+            }
+        }
+        if let smartCollections {
+            for collection in smartCollections {
+                add(collection.name.utf8.count + collection.query.utf8.count + 64)
+            }
+        }
+        if let rules = settings.customIgnoreRules {
+            for rule in rules {
+                add(rule.name.utf8.count + rule.pattern.utf8.count + 48)
             }
         }
         return total
@@ -44,6 +91,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
             ClipboardAnnotationPolicy.isValidStoredTitle($0.title)
                 && ClipboardAnnotationPolicy.isValidStoredNote($0.note)
                 && ClipboardAnnotationPolicy.isValidStoredTags($0.tags)
+                && ClipboardAnnotationPolicy.isValidStoredOCR(text: $0.ocrText, status: $0.ocrStatus)
                 && ($0.copyCount ?? 1) >= 1 && ($0.copyCount ?? 1) < Int.max
                 && ($0.occurrenceRevision ?? 0) >= 0 && ($0.occurrenceRevision ?? 0) < Int.max
                 && $0.copiedAt.timeIntervalSinceReferenceDate.isFinite
@@ -67,7 +115,139 @@ public struct LibraryState: Codable, Equatable, Sendable {
                 return false
             }
         }
+        if let transformChains {
+            guard transformChains.count <= ClipboardAnnotationPolicy.maxTransformChains,
+                  Set(transformChains.map(\.id)).count == transformChains.count,
+                  transformChains.allSatisfy({
+                      !$0.name.isEmpty
+                          && $0.name.utf8.count <= ClipboardAnnotationPolicy.maxTransformChainNameUTF8Bytes
+                          && (1...ClipboardAnnotationPolicy.maxTransformChainSteps).contains($0.stepIDs.count)
+                          && $0.stepIDs.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 64 })
+                          && $0.createdAt.timeIntervalSinceReferenceDate.isFinite
+                          && $0.updatedAt.timeIntervalSinceReferenceDate.isFinite
+                  }) else {
+                return false
+            }
+        }
+        if let smartCollections {
+            guard smartCollections.count <= ClipboardAnnotationPolicy.maxSmartCollections,
+                  Set(smartCollections.map(\.id)).count == smartCollections.count,
+                  smartCollections.allSatisfy({
+                      !$0.name.isEmpty
+                          && $0.name.utf8.count <= ClipboardAnnotationPolicy.maxSmartCollectionNameUTF8Bytes
+                          && !$0.query.isEmpty
+                          && $0.query.utf8.count <= ClipboardAnnotationPolicy.maxSmartCollectionQueryUTF8Bytes
+                          && $0.createdAt.timeIntervalSinceReferenceDate.isFinite
+                          && $0.updatedAt.timeIntervalSinceReferenceDate.isFinite
+                  }) else {
+                return false
+            }
+        }
         return wave1MetadataBytes <= ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes
+            && ocrMetadataBytes <= ClipboardAnnotationPolicy.maxAggregateOCRUTF8Bytes
+    }
+
+    /// Sanitizes Wave 2 optional settings, rules, chains, collections, and OCR consistency in memory
+    /// during vault load so future point-release rules or minor inconsistencies never drop the user
+    /// into `.unreadable` recovery. Unknown string preset IDs and future transform step IDs are
+    /// preserved verbatim and skipped/disabled safely at runtime.
+    public mutating func sanitizeWave2LoadState() {
+        if let timeout = settings.vaultLockTimeoutMinutes,
+           !Settings.allowedVaultLockTimeoutsMinutes.contains(timeout) {
+            settings.vaultLockTimeoutMinutes = nil
+        }
+        if let presets = settings.enabledSecretIgnorePresets {
+            var cleaned: [String] = []
+            var seen = Set<String>()
+            for raw in presets {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.utf8.count <= 64, seen.insert(trimmed).inserted else { continue }
+                cleaned.append(trimmed)
+                if cleaned.count >= 64 { break }
+            }
+            settings.enabledSecretIgnorePresets = cleaned.isEmpty ? nil : cleaned
+        }
+        if let rules = settings.customIgnoreRules {
+            var cleaned: [ContentIgnoreRule] = []
+            var seen = Set<UUID>()
+            for rule in rules where rule.isValidStored && seen.insert(rule.id).inserted {
+                cleaned.append(rule)
+                if cleaned.count >= ContentIgnoreRule.maxRules { break }
+            }
+            settings.customIgnoreRules = cleaned.isEmpty ? nil : cleaned
+        }
+        if let chains = transformChains {
+            var cleaned: [SavedTransformChain] = []
+            var seen = Set<UUID>()
+            for chain in chains where seen.insert(chain.id).inserted
+                && !chain.name.isEmpty
+                && chain.name.utf8.count <= ClipboardAnnotationPolicy.maxTransformChainNameUTF8Bytes
+                && (1...ClipboardAnnotationPolicy.maxTransformChainSteps).contains(chain.stepIDs.count)
+                && chain.stepIDs.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 64 })
+                && chain.createdAt.timeIntervalSinceReferenceDate.isFinite
+                && chain.updatedAt.timeIntervalSinceReferenceDate.isFinite {
+                cleaned.append(chain)
+                if cleaned.count >= ClipboardAnnotationPolicy.maxTransformChains { break }
+            }
+            transformChains = cleaned.isEmpty ? nil : cleaned
+        }
+        if let collections = smartCollections {
+            var cleaned: [SmartCollection] = []
+            var seen = Set<UUID>()
+            for col in collections where seen.insert(col.id).inserted
+                && !col.name.isEmpty
+                && col.name.utf8.count <= ClipboardAnnotationPolicy.maxSmartCollectionNameUTF8Bytes
+                && !col.query.isEmpty
+                && col.query.utf8.count <= ClipboardAnnotationPolicy.maxSmartCollectionQueryUTF8Bytes
+                && col.createdAt.timeIntervalSinceReferenceDate.isFinite
+                && col.updatedAt.timeIntervalSinceReferenceDate.isFinite {
+                cleaned.append(col)
+                if cleaned.count >= ClipboardAnnotationPolicy.maxSmartCollections { break }
+            }
+            smartCollections = cleaned.isEmpty ? nil : cleaned
+        }
+        for index in items.indices {
+            if !ClipboardAnnotationPolicy.isValidStoredOCR(text: items[index].ocrText, status: items[index].ocrStatus) {
+                if let normalized = ClipboardAnnotationPolicy.normalizeOCRText(items[index].ocrText), items[index].canRunOCR {
+                    items[index].ocrText = normalized
+                    items[index].ocrStatus = .completedWithText
+                } else {
+                    items[index].ocrText = nil
+                    items[index].ocrStatus = nil
+                }
+            }
+        }
+        if ocrMetadataBytes > ClipboardAnnotationPolicy.maxAggregateOCRUTF8Bytes {
+            _ = shedDisposableOCR(targetBytesToFree: ocrMetadataBytes - ClipboardAnnotationPolicy.maxAggregateOCRUTF8Bytes)
+        }
+    }
+
+    /// Clears disposable persisted OCR text oldest-first so derived OCR never obstructs
+    /// user edits, deletions, or history retention when approaching the manifest or vault ceiling.
+    /// Considers ONLY items with actual stored `ocrText` (leaving zero-byte `.verifiedNoText` flags
+    /// intact) and counts the real encoded UTF-8 + varint length bytes freed.
+    @discardableResult
+    public mutating func shedDisposableOCR(targetBytesToFree: Int) -> Int {
+        guard targetBytesToFree > 0 else { return 0 }
+        let candidateIndices = items.indices
+            .filter { items[$0].ocrText != nil }
+            .sorted { lhs, rhs in
+                if items[lhs].copiedAt != items[rhs].copiedAt {
+                    return items[lhs].copiedAt < items[rhs].copiedAt
+                }
+                return items[lhs].id.uuidString < items[rhs].id.uuidString
+            }
+        var freed = 0
+        for idx in candidateIndices {
+            guard let text = items[idx].ocrText else { continue }
+            let utf8Len = text.utf8.count
+            let varintOverhead = utf8Len < 128 ? 1 : (utf8Len < 16_384 ? 2 : 3)
+            items[idx].ocrText = nil
+            items[idx].ocrStatus = nil
+            freed += utf8Len + varintOverhead
+            if freed >= targetBytesToFree { break }
+        }
+        return freed
     }
     /// Common structural, numeric, finite-date, and metadata validation enforced on both load and save.
     public func isStructurallyValid(maxPayloadBytes: Int) -> Bool {
@@ -228,6 +408,172 @@ public struct LibraryState: Codable, Equatable, Sendable {
         next.remove(at: index)
         snippets = next.isEmpty ? nil : next
     }
+
+    @discardableResult public mutating func saveTransformChain(
+        id: UUID = UUID(),
+        name: String,
+        stepIDs: [String],
+        now: Date
+    ) throws -> SavedTransformChain {
+        let normalized = try ClipboardAnnotationPolicy.normalizeTransformChain(name: name, stepIDs: stepIDs)
+        var next = effectiveTransformChains
+        var candidate = self
+        let chain: SavedTransformChain
+        if let index = next.firstIndex(where: { $0.id == id }) {
+            next[index].name = normalized.name
+            next[index].stepIDs = normalized.stepIDs
+            next[index].updatedAt = now
+            chain = next[index]
+        } else {
+            guard next.count < ClipboardAnnotationPolicy.maxTransformChains else {
+                throw LibraryError.invalidAnnotation
+            }
+            chain = SavedTransformChain(id: id, name: normalized.name, stepIDs: normalized.stepIDs, createdAt: now, updatedAt: now)
+            next.append(chain)
+        }
+        candidate.transformChains = next
+        if candidate.wave1MetadataBytes > wave1MetadataBytes,
+           candidate.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+            throw LibraryError.manifestTooLarge
+        }
+        self = candidate
+        return chain
+    }
+
+    public mutating func deleteTransformChain(_ id: UUID) {
+        var next = effectiveTransformChains
+        next.removeAll { $0.id == id }
+        transformChains = next.isEmpty ? nil : next
+    }
+
+    @discardableResult public mutating func saveSmartCollection(
+        id: UUID = UUID(),
+        name: String,
+        query: String,
+        now: Date
+    ) throws -> SmartCollection {
+        let normalized = try ClipboardAnnotationPolicy.normalizeSmartCollection(name: name, query: query)
+        var next = effectiveSmartCollections
+        var candidate = self
+        let collection: SmartCollection
+        if let index = next.firstIndex(where: { $0.id == id }) {
+            next[index].name = normalized.name
+            next[index].query = normalized.query
+            next[index].updatedAt = now
+            collection = next[index]
+        } else {
+            guard next.count < ClipboardAnnotationPolicy.maxSmartCollections else {
+                throw LibraryError.invalidAnnotation
+            }
+            collection = SmartCollection(id: id, name: normalized.name, query: normalized.query, createdAt: now, updatedAt: now)
+            next.append(collection)
+        }
+        candidate.smartCollections = next
+        if candidate.wave1MetadataBytes > wave1MetadataBytes,
+           candidate.wave1MetadataBytes > ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes {
+            throw LibraryError.manifestTooLarge
+        }
+        self = candidate
+        return collection
+    }
+
+    public mutating func deleteSmartCollection(_ id: UUID) {
+        var next = effectiveSmartCollections
+        next.removeAll { $0.id == id }
+        smartCollections = next.isEmpty ? nil : next
+    }
+
+    /// Updates durable OCR metadata for a live image item whose fingerprint still matches.
+    /// Returns false without mutating if the item is missing, changed, ineligible, or exceeds the
+    /// independent 4 MiB aggregate OCR budget.
+    @discardableResult public mutating func setOCRResult(
+        for id: UUID,
+        expectedFingerprint: String,
+        text: String?,
+        status: OCRStatus
+    ) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].fingerprint == expectedFingerprint,
+              items[index].canRunOCR else {
+            return false
+        }
+        let normalized = ClipboardAnnotationPolicy.normalizeOCRText(text)
+        let finalStatus: OCRStatus = (normalized != nil) ? .completedWithText : .verifiedNoText
+        let finalText: String? = (finalStatus == .completedWithText) ? normalized : nil
+        let previousBytes = items[index].ocrText.map { $0.utf8.count + 16 } ?? 0
+        let nextBytes = finalText.map { $0.utf8.count + 16 } ?? 0
+        let delta = nextBytes - previousBytes
+        if delta > 0, ocrMetadataBytes + delta > ClipboardAnnotationPolicy.maxAggregateOCRUTF8Bytes {
+            return false
+        }
+        if items[index].ocrText == finalText && items[index].ocrStatus == finalStatus {
+            return false
+        }
+        items[index].ocrText = finalText
+        items[index].ocrStatus = finalStatus
+        return true
+    }
+
+    /// Dedicated non-capture insert for explicit app-created clips (OCR "Save Extracted Text as Clip",
+    /// Drop Shelf saves, Automation writes). NEVER modifies `lastUserCopyID` and NEVER deduplicates
+    /// against user copies.
+    public mutating func insertExplicit(
+        _ incoming: ClipboardItem,
+        intoStackID: UUID? = nil,
+        now: Date,
+        sessionRetainedIDs: Set<UUID> = []
+    ) throws -> IngestResult {
+        guard incoming.payloadByteCount <= settings.captureByteLimit else { throw LibraryError.captureTooLarge }
+        var candidate = self
+        if let stackID = intoStackID {
+            guard candidate.stacks.contains(where: { $0.id == stackID }) else { throw LibraryError.missingStack }
+        }
+        var removed = candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs)
+        let saved = candidate.savedIDs
+        var totalBytes = candidate.managedPayloadBytes
+        if totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
+            var evictedIDs = Set<UUID>()
+            for item in candidate.items.sorted(by: { $0.copiedAt < $1.copiedAt }) where totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
+                if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) {
+                    evictedIDs.insert(item.id)
+                    totalBytes -= item.payloadByteCount
+                }
+            }
+            if !evictedIDs.isEmpty {
+                candidate.items.removeAll { evictedIDs.contains($0.id) }
+                removed.formUnion(evictedIDs)
+                if let last = candidate.lastUserCopyID, evictedIDs.contains(last) { candidate.lastUserCopyID = nil }
+            }
+        }
+        guard totalBytes + incoming.payloadByteCount <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
+        if candidate.items.count >= 100_000 {
+            let excessCount = candidate.items.count - 99_999
+            let victims = candidate.items
+                .filter { !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }
+                .sorted(by: { $0.copiedAt < $1.copiedAt })
+                .prefix(excessCount)
+                .map(\.id)
+            guard victims.count == excessCount else { throw LibraryError.savedStorageFull }
+            let victimSet = Set(victims)
+            candidate.items.removeAll { victimSet.contains($0.id) }
+            removed.formUnion(victimSet)
+            if let last = candidate.lastUserCopyID, victimSet.contains(last) { candidate.lastUserCopyID = nil }
+        }
+        candidate.items.append(incoming)
+        if let stackID = intoStackID, let stackIndex = candidate.stacks.firstIndex(where: { $0.id == stackID }) {
+            if !candidate.stacks[stackIndex].memberships.contains(where: { $0.itemID == incoming.id }) {
+                candidate.stacks[stackIndex].memberships.append(StackMembership(itemID: incoming.id))
+            }
+        }
+        removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
+        // Verify the explicitly inserted item actually survived retention (e.g. recentLimit = 1
+        // with equal timestamp against an existing user copy) before committing any removals.
+        guard candidate.items.contains(where: { $0.id == incoming.id }) else {
+            throw LibraryError.savedStorageFull
+        }
+        self = candidate
+        return .init(itemID: incoming.id, inserted: true, removedIDs: removed)
+    }
     public mutating func ingest(_ incoming: ClipboardItem, now: Date, sessionRetainedIDs: Set<UUID> = []) throws -> IngestResult {
         guard incoming.payloadByteCount <= settings.captureByteLimit else { throw LibraryError.captureTooLarge }
         var candidate = self
@@ -325,9 +671,27 @@ public struct LibraryState: Codable, Equatable, Sendable {
             }
         }
         guard totalBytes + incoming.payloadByteCount <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
+        if candidate.items.count >= 100_000 {
+            let excessCount = candidate.items.count - 99_999
+            let victims = candidate.items
+                .filter { !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }
+                .sorted(by: { $0.copiedAt < $1.copiedAt })
+                .prefix(excessCount)
+                .map(\.id)
+            guard victims.count == excessCount else { throw LibraryError.savedStorageFull }
+            let victimSet = Set(victims)
+            candidate.items.removeAll { victimSet.contains($0.id) }
+            removed.formUnion(victimSet)
+            if let last = candidate.lastUserCopyID, victimSet.contains(last) { candidate.lastUserCopyID = nil }
+        }
         candidate.items.append(incoming)
         candidate.lastUserCopyID = incoming.id
         removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
+        // Verify the explicitly inserted item actually survived retention (e.g. recentLimit = 1
+        // with equal timestamp against an existing user copy) before committing any removals.
+        guard candidate.items.contains(where: { $0.id == incoming.id }) else {
+            throw LibraryError.savedStorageFull
+        }
         self = candidate
         return .init(itemID: incoming.id, inserted: true, removedIDs: removed)
     }
@@ -382,6 +746,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         return removed
     }
     @discardableResult public mutating func createStack(name: String, itemIDs: [UUID]) throws -> UUID {
+        guard stacks.count < 10_000 else { throw LibraryError.invalidAnnotation }
         guard itemIDs.allSatisfy({ id in items.contains { $0.id == id } }) else { throw LibraryError.missingItem }
         guard Set(itemIDs).count == itemIDs.count else { throw LibraryError.invalidOrder }
         let stack = SavedStack(name: name, memberships: itemIDs.map { .init(itemID: $0) }); stacks.append(stack); return stack.id
@@ -445,6 +810,11 @@ public struct LibraryState: Codable, Equatable, Sendable {
             guard released.contains(itemID), !saved.contains(itemID) else { continue }
             let alive = settings.retention.duration.map { now.timeIntervalSince(items[index].copiedAt) < $0 } ?? true
             items[index].isRecent = alive
+            if settings.retention == .ramOnly {
+                // Keep unsaved RAM-only OCR strictly in the bounded session OCRCache (never in LibraryState).
+                items[index].ocrText = nil
+                items[index].ocrStatus = nil
+            }
             touchedAny = true
         }
         guard touchedAny else { return [] }
@@ -524,7 +894,17 @@ public struct LibraryState: Codable, Equatable, Sendable {
         deleteEverywhere(occurrence.id)
         return true
     }
-    @discardableResult public mutating func deleteAll() -> Set<UUID> { let ids = Set(items.map(\.id)); items.removeAll(); stacks.removeAll(); snippets = nil; lastUserCopyID = nil; return ids }
+    @discardableResult public mutating func deleteAll() -> Set<UUID> {
+        let ids = Set(items.map(\.id))
+        items.removeAll()
+        stacks.removeAll()
+        snippets = nil
+        transformChains = nil
+        smartCollections = nil
+        settings.customIgnoreRules = nil
+        lastUserCopyID = nil
+        return ids
+    }
     public func persistentSnapshot() -> LibraryState {
         var snapshot = self
         if settings.retention == .ramOnly {

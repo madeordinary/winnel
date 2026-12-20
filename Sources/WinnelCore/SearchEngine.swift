@@ -5,7 +5,7 @@ import Foundation
 /// colon-containing strings (such as URLs or timestamps) as literal text terms.
 public struct SearchQuery: Equatable, Sendable {
     public enum HasFilter: Equatable, Sendable {
-        case note, tag, title, pin
+        case note, tag, title, pin, ocr
     }
     public enum StateFilter: Equatable, Sendable {
         case pinned, recent, saved
@@ -240,6 +240,7 @@ public struct SearchQuery: Equatable, Sendable {
         case "tag", "tags": return .tag
         case "title": return .title
         case "pin", "pinned": return .pin
+        case "ocr", "imagetext": return .ocr
         default: return nil
         }
     }
@@ -288,10 +289,12 @@ public enum SearchEngine {
         public let item: ClipboardItem
         public let minTier: Int
         public let totalTier: Int
-        public init(item: ClipboardItem, minTier: Int, totalTier: Int) {
+        public let matchedInOCR: Bool
+        public init(item: ClipboardItem, minTier: Int, totalTier: Int, matchedInOCR: Bool = false) {
             self.item = item
             self.minTier = minTier
             self.totalTier = totalTier
+            self.matchedInOCR = matchedInOCR
         }
     }
 
@@ -333,6 +336,7 @@ public enum SearchEngine {
         items: [ClipboardItem],
         stacks: [SavedStack],
         fullTextByID: [UUID: String] = [:],
+        ocrTextByID: [UUID: String] = [:],
         calendar: Calendar = .current
     ) -> [ClipboardItem] {
         let parsed = SearchQuery.parse(rawQuery, calendar: calendar)
@@ -347,7 +351,8 @@ public enum SearchEngine {
             items: items,
             stackNamesByItemID: stackMap,
             savedIDs: savedIDs,
-            fullTextByID: fullTextByID
+            fullTextByID: fullTextByID,
+            ocrTextByID: ocrTextByID
         )
     }
 
@@ -356,7 +361,8 @@ public enum SearchEngine {
         items: [ClipboardItem],
         stackNamesByItemID: [UUID: [String]],
         savedIDs: Set<UUID>,
-        fullTextByID: [UUID: String] = [:]
+        fullTextByID: [UUID: String] = [:],
+        ocrTextByID: [UUID: String] = [:]
     ) -> [ClipboardItem] {
         if parsed.isEmpty {
             return items.filter(\.isRecent).sorted { $0.copiedAt > $1.copiedAt }
@@ -367,9 +373,35 @@ public enum SearchEngine {
             items: items,
             stackNamesByItemID: stackNamesByItemID,
             savedIDs: savedIDs,
-            fullTextByID: fullTextByID
+            fullTextByID: fullTextByID,
+            ocrTextByID: ocrTextByID
         )
         return sortRanked(matches)
+    }
+
+    public static func searchDetailed(
+        parsed: SearchQuery,
+        items: [ClipboardItem],
+        stackNamesByItemID: [UUID: [String]],
+        savedIDs: Set<UUID>,
+        fullTextByID: [UUID: String] = [:],
+        ocrTextByID: [UUID: String] = [:]
+    ) -> [RankedMatch] {
+        if parsed.isEmpty {
+            return items.filter(\.isRecent)
+                .sorted { $0.copiedAt > $1.copiedAt }
+                .map { RankedMatch(item: $0, minTier: 6, totalTier: 6, matchedInOCR: false) }
+        }
+        let prepared = prepare(parsed: parsed)
+        let matches = rank(
+            prepared: prepared,
+            items: items,
+            stackNamesByItemID: stackNamesByItemID,
+            savedIDs: savedIDs,
+            fullTextByID: fullTextByID,
+            ocrTextByID: ocrTextByID
+        )
+        return sortRankedDetailed(matches)
     }
 
     public static func rank(
@@ -377,7 +409,8 @@ public enum SearchEngine {
         items: [ClipboardItem],
         stackNamesByItemID: [UUID: [String]],
         savedIDs: Set<UUID>,
-        fullTextByID: [UUID: String] = [:]
+        fullTextByID: [UUID: String] = [:],
+        ocrTextByID: [UUID: String] = [:]
     ) -> [RankedMatch] {
         guard !prepared.parsed.hasImpossibleFilter else { return [] }
         var ranked: [RankedMatch] = []
@@ -388,7 +421,8 @@ public enum SearchEngine {
                 prepared: prepared,
                 itemStacks: stackNamesByItemID[item.id] ?? [],
                 savedIDs: savedIDs,
-                hydratedText: fullTextByID[item.id]
+                hydratedText: fullTextByID[item.id],
+                ocrText: ocrTextByID[item.id] ?? item.ocrText
             ) {
                 ranked.append(match)
             }
@@ -396,34 +430,38 @@ public enum SearchEngine {
         return ranked
     }
 
-    /// Evaluates one item against a compiled query and optional hydrated payload text.
+    /// Evaluates one item against a compiled query and optional hydrated payload / OCR text.
     /// Shared by batch search, incremental off-main hydration, and streaming repository search.
     public static func rankItem(
         _ item: ClipboardItem,
         prepared: PreparedQuery,
         itemStacks: [String],
         savedIDs: Set<UUID>,
-        hydratedText: String?
+        hydratedText: String?,
+        ocrText: String? = nil
     ) -> RankedMatch? {
         guard !prepared.parsed.hasImpossibleFilter else { return nil }
+        let effectiveOCR = ocrText ?? item.ocrText
         guard matchesFilters(
             item: item,
             query: prepared.parsed,
             compiledApps: prepared.compiledApps,
             compiledStacks: prepared.compiledStacks,
             itemStacks: itemStacks,
-            savedIDs: savedIDs
+            savedIDs: savedIDs,
+            ocrText: effectiveOCR
         ) else {
             return nil
         }
 
         if prepared.compiledTextTerms.isEmpty && prepared.compiledTagOrHex.isEmpty {
-            return RankedMatch(item: item, minTier: 6, totalTier: 6)
+            return RankedMatch(item: item, minTier: 6, totalTier: 6, matchedInOCR: false)
         }
 
         let firstLine = prepared.compiledTextTerms.isEmpty ? "" : firstLineExcerpt(item.textPreview)
         var minTier = Int.max
         var totalTier = 0
+        var matchedInOCR = false
 
         for entry in prepared.compiledTagOrHex {
             if item.effectiveTags.contains(entry.term.tag) {
@@ -434,29 +472,35 @@ public enum SearchEngine {
                         || (item.textPreview != item.searchText && containsFast(item.textPreview, entry.needle)) {
                 minTier = min(minTier, 5)
                 totalTier += 5
+            } else if let effectiveOCR, !effectiveOCR.isEmpty, containsFast(effectiveOCR, entry.needle) {
+                minTier = min(minTier, 5)
+                totalTier += 5
+                matchedInOCR = true
             } else {
                 return nil
             }
         }
 
         for compiled in prepared.compiledTextTerms {
-            let tier = bestTier(
+            let result = bestTier(
                 for: compiled,
                 item: item,
                 firstLine: firstLine,
                 itemStacks: itemStacks,
-                hydratedText: hydratedText
+                hydratedText: hydratedText,
+                ocrText: effectiveOCR
             )
-            guard tier > 0 else { return nil }
-            minTier = min(minTier, tier)
-            totalTier += tier
+            guard result.tier > 0 else { return nil }
+            minTier = min(minTier, result.tier)
+            totalTier += result.tier
+            if result.viaOCR { matchedInOCR = true }
         }
 
-        return RankedMatch(item: item, minTier: minTier, totalTier: totalTier)
+        return RankedMatch(item: item, minTier: minTier, totalTier: totalTier, matchedInOCR: matchedInOCR)
     }
 
-    /// Canonical comparator shared by all search surfaces and streaming/transient merges.
-    public static func sortRanked(_ matches: [RankedMatch]) -> [ClipboardItem] {
+    /// Canonical comparator preserving full `RankedMatch` provenance (including `matchedInOCR`).
+    public static func sortRankedDetailed(_ matches: [RankedMatch]) -> [RankedMatch] {
         matches.sorted { lhs, rhs in
             if lhs.minTier != rhs.minTier { return lhs.minTier > rhs.minTier }
             if lhs.totalTier != rhs.totalTier { return lhs.totalTier > rhs.totalTier }
@@ -465,7 +509,12 @@ public enum SearchEngine {
                 return lhs.item.effectiveOccurrenceRevision > rhs.item.effectiveOccurrenceRevision
             }
             return lhs.item.id.uuidString < rhs.item.id.uuidString
-        }.map(\.item)
+        }
+    }
+
+    /// Canonical comparator shared by all search surfaces and streaming/transient merges.
+    public static func sortRanked(_ matches: [RankedMatch]) -> [ClipboardItem] {
+        sortRankedDetailed(matches).map(\.item)
     }
 
     fileprivate struct CompiledNeedle: Sendable {
@@ -517,7 +566,8 @@ public enum SearchEngine {
         compiledApps: [CompiledNeedle],
         compiledStacks: [CompiledNeedle],
         itemStacks: [String],
-        savedIDs: Set<UUID>
+        savedIDs: Set<UUID>,
+        ocrText: String?
     ) -> Bool {
         for tag in query.exactTags {
             guard item.effectiveTags.contains(tag) else { return false }
@@ -543,6 +593,8 @@ public enum SearchEngine {
                 guard let title = item.title, !title.isEmpty else { return false }
             case .pin:
                 guard item.isPinned else { return false }
+            case .ocr:
+                guard let ocrText, !ocrText.isEmpty else { return false }
             }
         }
         for state in query.stateFilters {
@@ -571,76 +623,80 @@ public enum SearchEngine {
         item: ClipboardItem,
         firstLine: String,
         itemStacks: [String],
-        hydratedText: String?
-    ) -> Int {
+        hydratedText: String?,
+        ocrText: String?
+    ) -> (tier: Int, viaOCR: Bool) {
         let needle = compiled.needle
 
         // Tier 6: exact/prefix match on custom title or exact tag match.
         if let title = item.title, !title.isEmpty {
-            if hasPrefixFast(title, needle) { return 6 }
+            if hasPrefixFast(title, needle) { return (6, false) }
         }
         if let tags = item.tags, tags.contains(where: { equalsFast($0, needle) }) {
-            return 6
+            return (6, false)
         }
 
         // Tier 5: substring match on title, tags, or stack names.
         if let title = item.title, !title.isEmpty, containsFast(title, needle) {
-            return 5
+            return (5, false)
         }
         if let tags = item.tags, tags.contains(where: { containsFast($0, needle) }) {
-            return 5
+            return (5, false)
         }
         if !itemStacks.isEmpty, itemStacks.contains(where: { containsFast($0, needle) }) {
-            return 5
+            return (5, false)
         }
 
         // Tier 4: prefix match on first line of preview or note.
         if !firstLine.isEmpty && hasPrefixFast(firstLine, needle) {
-            return 4
+            return (4, false)
         }
         if let note = item.note, !note.isEmpty, hasPrefixFast(note, needle) {
-            return 4
+            return (4, false)
         }
 
         // Tier 3: substring match on preview, note, or source app name.
         if containsFast(item.textPreview, needle) {
-            return 3
+            return (3, false)
         }
         if let note = item.note, !note.isEmpty, containsFast(note, needle) {
-            return 3
+            return (3, false)
         }
         if let sourceName = item.source.name, !sourceName.isEmpty, containsFast(sourceName, needle) {
-            return 3
+            return (3, false)
         }
 
-        // Tier 2: substring match on inline searchText (skip if identical to preview) or hydrated full payload text.
+        // Tier 2: substring match on inline searchText, hydrated full payload text, or recognized OCR text.
         if item.searchText != item.textPreview, containsFast(item.searchText, needle) {
-            return 2
+            return (2, false)
         }
         if let hydratedText, containsFast(hydratedText, needle) {
-            return 2
+            return (2, false)
+        }
+        if let ocrText, !ocrText.isEmpty, containsFast(ocrText, needle) {
+            return (2, true)
         }
 
         // Tier 1: bounded multi-start fuzzy subsequence fallback strictly restricted to short fields.
         if compiled.canFuzzy {
             if let title = item.title, !title.isEmpty, matchesBoundedFuzzyFast(compiled: compiled, candidate: title) {
-                return 1
+                return (1, false)
             }
             if !firstLine.isEmpty, matchesBoundedFuzzyFast(compiled: compiled, candidate: firstLine) {
-                return 1
+                return (1, false)
             }
             if let sourceName = item.source.name, !sourceName.isEmpty, matchesBoundedFuzzyFast(compiled: compiled, candidate: sourceName) {
-                return 1
+                return (1, false)
             }
             if let tags = item.tags, tags.contains(where: { matchesBoundedFuzzyFast(compiled: compiled, candidate: $0) }) {
-                return 1
+                return (1, false)
             }
             if !itemStacks.isEmpty, itemStacks.contains(where: { matchesBoundedFuzzyFast(compiled: compiled, candidate: $0) }) {
-                return 1
+                return (1, false)
             }
         }
 
-        return 0
+        return (0, false)
     }
 
     private static func firstLineExcerpt(_ preview: String) -> String {

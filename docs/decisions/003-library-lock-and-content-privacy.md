@@ -1,0 +1,23 @@
+# ADR 003: Full Library Lock Threat Model, On-Device OCR Budgets, and Linear-Time Privacy Ignore Rules
+
+- **Status:** Accepted (Wave 2, `v0.4.0`, 2026-12-19)
+- **Context:** PRD v1.6 §9 schedules on-device Vision OCR, optional Touch ID / password library lock, and content ignore rules for Wave 2 (`v0.4.0`) while keeping Winnel 100% local, offline-only, SwiftPM-built, and free of plaintext sidecar files or background battery/SSD thrash.
+
+## Decisions
+
+### 1. Full Library Lock is an Application-Level UI Privacy Screen
+- **Mechanism:** `AppModel` enforces a central `AccessState` machine (`starting`, `locked`, `authenticating`, `unlocked`, `suspended`, `unreadableRecovery`) strictly independent of `lifecycleSuspended`. Unlocking requires a live `LAContext().evaluatePolicy(.deviceOwnerAuthentication, ...)` result (Touch ID, Apple Watch, or Mac login password, `touchIDAuthenticationAllowableReuseDuration = 0`) bound to the active `authGeneration`.
+- **Threat model (honest boundary):** Library Lock protects an unlocked Mac against casual visual or interactive access (for example stepping away from a desk or screen sharing). Because Winnel's vault key in macOS Keychain uses `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` without biometric Keychain ACL prompts, Library Lock is **not** a cryptographic isolation boundary against malicious software executing under the same macOS user account.
+- **Zero-content presentation while locked:** Cold-start bootstrap inspects `vaultLockEnabled` before publishing state to SwiftUI. While locked, `@Published state` is replaced with an empty redacted placeholder (`enforcementSettings` remains private and unpublished inside `AppModel`), the menu bar hides item counts/queues/last-capture, `FullTextSearchIndex`, `OCRCache`, thumbnails, previews, HUDs, queues, and in-flight outbound drags are cleared or revoked via `WinnelItemDragID.AccessGate`, and Settings displays the lock screen while refusing mutations.
+- **Capture & retention while locked:** By default (`pauseCaptureWhileLocked = false`), background capture continues encrypting new copies into the vault without publishing content to UI or RAM caches, so users do not silently lose copies made during idle lock windows; macOS screen lock, sleep, and user switch still suspend capture immediately (PRD C-01). The 30-second retention timer continues enforcing expiration on disk while locked, and unlocking runs retention enforcement before publishing content.
+
+### 2. Versioned Binary Manifest `WNLM\x04` (`schemaVersion = 3`) and Disposable OCR Budgets
+- `ManifestCodec` preserves verbatim decoding of legacy v1/v2 JSON, `WNLM\x02` (schema 2, `UInt16` flags `0x07FF`), and `WNLM\x03` (schema 2, `UInt32` flags `0x000F_FFFF`), and writes `WNLM\x04` (schema 3, `UInt32` flags `0x007F_FFFF` bits 20–22 for `ocrText` / `ocrStatus`).
+- On-device Vision OCR (`VNRecognizeTextRequest`, `.accurate`, bounded `2048 px` orientation-applied thumbnail decode on a dedicated utility queue with `VNRequest.cancel()` cancellation bridging and thermal/Low-Power-Mode backoff) runs on demand by default; background OCR is opt-in and off by default.
+- Background OCR coalesces up to 16 results or 3 seconds into one FIFO manifest commit, gated by an independent `4 MiB` aggregate OCR byte cap, `75%` manifest headroom, and both `2 GiB` physical capacity equations. Overflow or RAM-only OCR results live only in a bounded RAM `OCRCache` (`8 MiB / 500 entries`) without falsely marking `ocrStatus` durably complete on disk.
+- Disposable persisted OCR text is shed oldest-first before any user edit, deletion, or capture is rejected or evicts recent history. Deleting or expiring an image removes its `ocrText` atomically in the same manifest commit.
+
+### 3. Deterministic Linear-Time Privacy Ignore Rules (No Arbitrary Custom Regex)
+- General-purpose regular expression engines (`NSRegularExpression` / Swift `Regex`) permit polynomial and exponential backtracking on attacker- or tool-generated multi-megabyte clipboard payloads.
+- Winnel ships 5 curated, single-pass $O(N)$ byte scanners (`aws_access_keys`, `jwt_tokens`, `private_keys` covering PEM & PGP blocks, `api_tokens`, and IIN+Luhn `payment_cards`, stored as forward-compatible string IDs) plus up to 32 custom case-insensitive `.contains` rules compiled into a pure-Swift Aho–Corasick automaton ($O(N + M)$).
+- Matching runs off `@MainActor` inside `PasteboardSnapshotReader` before recording settled capture provenance, and also runs directly on `{{clipboard}}` snippet text, OCR output, and explicit app inserts. Rules are explicitly labeled best-effort; Pause and Ignore Next Copy remain the deterministic controls for secrets.

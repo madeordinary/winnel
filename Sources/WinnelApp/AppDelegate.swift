@@ -28,6 +28,7 @@ final class PalettePanel: NSPanel {
     }()
     private var observers: [NSObjectProtocol] = []
     private var localKeys: Any?
+    private var localActivityMonitor: Any?
     private var quitting = false
     private var recoveryPresented = false
     private var placingPalette = false
@@ -45,6 +46,33 @@ final class PalettePanel: NSPanel {
         model.$ignoreNextCopyActive.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu() }.store(in: &subscriptions)
         model.$queue.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
         model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
+        model.$isLibraryLocked.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] locked in
+            guard let self else { return }
+            if locked {
+                self.feedback.hide()
+                self.queueHUD.hide()
+                self.onboarding?.orderOut(nil)
+                self.dismissAttachedSheetsOnLock()
+            }
+            self.refreshMenu()
+            self.refreshQueueHUD()
+        }.store(in: &subscriptions)
+        model.onLockStateChanged = { [weak self] locked in
+            guard let self else { return }
+            if locked {
+                self.feedback.hide()
+                self.queueHUD.hide()
+                self.onboarding?.orderOut(nil)
+                self.dismissAttachedSheetsOnLock()
+                self.shortcuts.mode = .active
+                self.pendingShortcutReconcile = false
+                self.configureShortcuts(revokeProvisionalOnFailure: true)
+            } else {
+                self.configureShortcuts(revokeProvisionalOnFailure: true)
+            }
+            self.refreshMenu()
+            self.refreshQueueHUD()
+        }
         // Next registers only on ready/not-ready transitions, so a taken Next shortcut doesn't
         // overwrite the status of every queue step with the same registration error.
         Publishers.CombineLatest(model.$queue.map { $0?.current != nil }, model.$lifecycleSuspended)
@@ -160,6 +188,19 @@ final class PalettePanel: NSPanel {
                 self.configureShortcuts()
             }
         })
+        observers.append(NotificationCenter.default.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.model.scheduleBackgroundOCRIfNeeded() }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.model.scheduleBackgroundOCRIfNeeded() }
+        })
+        localActivityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, !self.model.isLibraryLocked else { return }
+                self.model.recordUserActivity()
+            }
+            return event
+        }
         localKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let keyCode = event.keyCode
             let modifiers = event.modifierFlags
@@ -203,7 +244,7 @@ final class PalettePanel: NSPanel {
         Task {
             await model.start()
             if model.recoveryMessage != nil { showPalette() }
-            else if !model.state.settings.onboardingComplete { showOnboarding() }
+            else if model.needsSetup { showOnboarding() }
             else if reopenWhenReady { handleReopen() }
             reopenWhenReady = false
         }
@@ -286,11 +327,26 @@ final class PalettePanel: NSPanel {
         buildMenu(menu)
         statusItem?.menu = menu
         let state = model.captureState
+        if model.isLibraryLocked {
+            statusItem?.button?.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: String(localized: "Winnel, Locked", bundle: L10n.bundle))
+            statusItem?.button?.title = ""
+            statusItem?.button?.toolTip = String(localized: "Winnel clipboard history — Locked", bundle: L10n.bundle)
+            return
+        }
         // The symbol is slashed whenever new copies are not being recorded.
         let symbol = state == .active ? "square.stack.3d.up" : "square.stack.3d.up.slash"
         statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: String(localized: "Winnel, \(state.label)", bundle: L10n.bundle))
         statusItem?.button?.title = model.queue.map { $0.isComplete ? " ✓" : String(localized: " \(min($0.position + 1, $0.entries.count))/\($0.entries.count)", bundle: L10n.bundle) } ?? ""
         statusItem?.button?.toolTip = String(localized: "Winnel clipboard history — \(state.label)", bundle: L10n.bundle)
+    }
+    /// Dismisses open attached sheets and application-modal export previews when Full Library Lock engages.
+    private func dismissAttachedSheetsOnLock() {
+        model.dismissActiveExportModal(includeAnyActiveModal: true)
+        for window in [panel, library, settings, onboarding].compactMap({ $0 }) {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet, returnCode: .cancel)
+            }
+        }
     }
     /// Rebuilt each time the menu opens so pause end times are current.
     func menuNeedsUpdate(_ menu: NSMenu) { if menu === statusItem?.menu { buildMenu(menu) } }
@@ -298,6 +354,21 @@ final class PalettePanel: NSPanel {
         menu.removeAllItems()
         // Explicit isEnabled values below must not be overridden by automatic validation.
         menu.autoenablesItems = false
+        if model.isLibraryLocked {
+            if model.isHardRecovery {
+                info(String(localized: "Winnel — Storage recovery needed", bundle: L10n.bundle), to: menu)
+                menu.addItem(.separator())
+                add(String(localized: "Open Recovery…", bundle: L10n.bundle), action: #selector(openRecoveryFromMenu), to: menu, symbol: "exclamationmark.triangle")
+            } else {
+                info(String(localized: "Winnel is locked", bundle: L10n.bundle), to: menu)
+                menu.addItem(.separator())
+                let unlockItem = add(String(localized: "Unlock Winnel…", bundle: L10n.bundle), action: #selector(unlockFromMenu), to: menu, symbol: "lock.open")
+                unlockItem.isEnabled = model.libraryReady && model.accessState != .authenticating
+            }
+            menu.addItem(.separator())
+            add(String(localized: "Quit Winnel", bundle: L10n.bundle), action: #selector(quit), to: menu)
+            return
+        }
         let state = model.captureState
         let today = model.state.items.filter { Calendar.current.isDateInToday($0.copiedAt) }.count
         info(String(localized: "\(state.label) · \(L10n.itemCount(today)) today", bundle: L10n.bundle), to: menu)
@@ -352,9 +423,17 @@ final class PalettePanel: NSPanel {
             add(String(localized: "Turn Off Capture", bundle: L10n.bundle), action: #selector(turnOffCapture), to: menu, symbol: "power")
         }
         menu.addItem(.separator())
+        if model.state.settings.effectiveVaultLockEnabled {
+            add(String(localized: "Lock Winnel", bundle: L10n.bundle), action: #selector(lockFromMenu), to: menu, symbol: "lock")
+        }
         if updater.isAvailable { add(String(localized: "Check for Updates…", bundle: L10n.bundle), action: #selector(checkForUpdates), to: menu, symbol: "arrow.down.circle").isEnabled = updater.canCheck }
         add(String(localized: "Settings…", bundle: L10n.bundle), action: #selector(openSettings), to: menu, symbol: "gearshape")
         menu.addItem(.separator()); add(String(localized: "Quit Winnel", bundle: L10n.bundle), action: #selector(quit), to: menu)
+    }
+    @objc private func lockFromMenu() { model.lockLibrary() }
+    @objc private func unlockFromMenu() {
+        showPalette()
+        Task { await model.unlockLibrary() }
     }
     @objc private func pauseFromMenu(_ sender: NSMenuItem) { model.pause(until: sender.representedObject as? Date) }
     @objc private func toggleIgnoreNextCopy() { model.toggleIgnoreNextCopy() }
@@ -392,6 +471,7 @@ final class PalettePanel: NSPanel {
     @objc private func queueBack() { model.backInQueue() }
     @objc private func queueCancel() { model.cancelQueue() }
     @objc private func openPalette() { showPalette() }
+    @objc private func openRecoveryFromMenu() { showPalette() }
     @objc private func openSetup() { showOnboarding() }
     @objc private func openLibrary() { showLibrary() }
     @objc private func openSettings() { showSettings() }
@@ -460,7 +540,7 @@ final class PalettePanel: NSPanel {
     static let defaultPaletteSize = NSSize(width: 780, height: 540)
     static let minimumPaletteSize = NSSize(width: 440, height: 320)
     private func refreshQueueHUD() {
-        let shouldShow = !quitting && !model.isLifecycleSuspended && model.queue != nil && model.state.settings.effectiveShowFloatingQueueCard
+        let shouldShow = !quitting && !model.isLibraryLocked && !model.isLifecycleSuspended && model.queue != nil && model.state.settings.effectiveShowFloatingQueueCard
         queueHUD.update(visible: shouldShow)
     }
     private var rememberedPaletteOrigins: [String: NSPoint] {
@@ -564,7 +644,12 @@ final class PalettePanel: NSPanel {
         window.collectionBehavior.insert(.moveToActiveSpace)
         return window
     }
-    func showOnboarding() { dismissPaletteUnlessBusy(); if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }; present(onboarding) }
+    func showOnboarding() {
+        guard !model.isLibraryLocked else { showPalette(); return }
+        dismissPaletteUnlessBusy()
+        if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }
+        present(onboarding)
+    }
     private func makeWindow<V: View>(title: String, size: NSSize, view: V, bridgesToolbar: Bool = false) -> NSWindow {
         let mask: NSWindow.StyleMask = bridgesToolbar ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.titled, .closable, .resizable]
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: mask, backing: .buffered, defer: false)
@@ -632,6 +717,7 @@ final class PalettePanel: NSPanel {
         guard !quitting else { return .terminateNow }; quitting = true
         stopWatchingForClickAway()
         if let localKeys { NSEvent.removeMonitor(localKeys); self.localKeys = nil }
+        if let localActivityMonitor { NSEvent.removeMonitor(localActivityMonitor); self.localActivityMonitor = nil }
         shortcuts.shutdown(); feedback.hide(); queueHUD.hide()
         Task { await model.shutdown(); NSApp.reply(toApplicationShouldTerminate: true) }; return .terminateLater
     }
