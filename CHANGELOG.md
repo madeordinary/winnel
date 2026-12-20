@@ -2,7 +2,7 @@
 
 All notable changes to Winnel are documented in this file. Release signatures, checksums, and verification bounds are recorded in [docs/verification.md](docs/verification.md).
 
-## [Unreleased — 0.3.0] — Phase 2 Competitive Leadership
+## [0.3.0] — 2026-12-19 (Build 7) — Phase 2 Competitive Leadership
 
 ### Added
 - **Storage v2 & 5,000-item scaling:** Pure-Swift bounds-checked binary manifest (`WNLM\x03`, backwards-compatible with `WNLM\x02` and legacy v1 JSON) with version-first pre-decode (zero rewrite on untouched v1 loads; dedicated `.unsupportedVersion` recovery state with Update CTA), `LibraryIndexCache` revision-bound lookup cache, 0-victim v1→v2 compaction preflight, `30 days` & `90 days` retention options, configurable recent history cap (`200 / 500 / 1,000 / 5,000`), unsaved-recent-only deduplication mode (`Consecutive copies only` vs `Move existing recent copy to top`) with monotonic `occurrenceRevision` tokens and `copyCount`, and encrypted custom item `Titles` (up to 120 UTF-8 bytes).
