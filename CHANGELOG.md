@@ -2,7 +2,7 @@
 
 All notable changes to Winnel are documented in this file. Release signatures, checksums, and verification bounds are recorded in [docs/verification.md](docs/verification.md).
 
-## [Unreleased] — Waves 2 & 3 (Local Expansion Complete)
+## [0.5.0] — 2026-12-20 (Build 8) — Waves 2 & 3 (Local Expansion Complete)
 
 ### Added (Wave 3 — `WNLM\x05` / `schemaVersion = 4`)
 - **Ephemeral RAM-Only Floating Drop Shelf & Inbound Stack Drops:** Non-activating floating staging shelf (32-item / 64 MiB serialized RAM budget with in-flight reservations; zero temp files) supporting synchronous `.onDrop` provider initiation, mixed-provider textual-companion secret filtering, internal clips (by revocable `(itemID, occurrence)` references), and external text, links, images, and file references (including outbound `.fileURL` drag and post-conversion lock/removal gate checks); clears all entries immediately on quit, sleep, screen lock, fast user switch, and Library Lock; atomic single-transaction `insertExplicitBatch` for saving staged items to a Saved Stack or history (retaining the shelf intact on insufficient space) shared with direct external drops onto Saved Stack pills with accessible feedback banners and explicit cancellation reporting.
