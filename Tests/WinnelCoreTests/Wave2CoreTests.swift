@@ -58,10 +58,15 @@ final class Wave2CoreTests: XCTestCase {
             lastUserCopyID: imageWithOCR.id
         )
 
+        let dataV4 = try ManifestCodec.encode(state, formatVersion: ManifestCodec.binaryFormatVersionV4)
+        XCTAssertEqual(dataV4.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, ManifestCodec.binaryFormatVersionV4]))
+        let decodedV4 = try ManifestCodec.decode(dataV4)
+        XCTAssertEqual(decodedV4.schemaVersion, 3)
+
         let data = try ManifestCodec.encode(state)
         XCTAssertEqual(data.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, ManifestCodec.binaryFormatVersion]))
         let decoded = try ManifestCodec.decode(data)
-        XCTAssertEqual(decoded.schemaVersion, 3)
+        XCTAssertEqual(decoded.schemaVersion, LibraryState.currentSchemaVersion)
         XCTAssertEqual(decoded.settings.automaticImageOCREnabled, true)
         XCTAssertEqual(decoded.settings.vaultLockEnabled, true)
         XCTAssertEqual(decoded.settings.vaultLockTimeoutMinutes, 5)

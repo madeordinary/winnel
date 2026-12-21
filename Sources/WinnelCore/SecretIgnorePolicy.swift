@@ -64,7 +64,12 @@ public struct SecretIgnoreConfiguration: Equatable, Sendable {
 
     public static let disabled = SecretIgnoreConfiguration(revision: 0, presetIDs: [], customRules: [])
 
-    public init(revision: UInt64 = 0, presetIDs: [String], customRules: [ContentIgnoreRule]) {
+    public init(
+        revision: UInt64 = 0,
+        presetIDs: [String],
+        customRules: [ContentIgnoreRule],
+        maxCompiledCustomRules: Int = ContentIgnoreRule.maxRules
+    ) {
         self.revision = revision
         var presets = Set<SecretIgnorePreset>()
         for raw in presetIDs {
@@ -86,7 +91,7 @@ public struct SecretIgnoreConfiguration: Equatable, Sendable {
                     foldedPatterns.append(folded)
                 }
             }
-            if keptRules.count >= ContentIgnoreRule.maxRules { break }
+            if keptRules.count >= maxCompiledCustomRules { break }
         }
         self.activeCustomPatterns = patternStrings
         self.activeCustomRules = keptRules
@@ -122,19 +127,59 @@ public struct SecretIgnoreConfiguration: Equatable, Sendable {
         return false
     }
 
-    /// Evaluates every textual representation inside a `ClipPayload` (plain text, URL, companion text,
-    /// and optional extra derived text such as admitted RTF plain text).
+    /// Evaluates every textual representation inside a `ClipPayload` (plain text, UTF-16 flavors,
+    /// URL, companion text, retained file-reference names/URLs, and optional extra derived text such
+    /// as admitted RTF plain text).
     public func matches(payload: ClipPayload, additionalTexts: [String] = []) -> Bool {
         guard isActive else { return false }
         for text in additionalTexts where !text.isEmpty {
             if matches(text) { return true }
         }
-        for rep in payload.representations where ["public.utf8-plain-text", "public.text", "public.url"].contains(rep.type) {
-            if let text = String(data: rep.data, encoding: .utf8), !text.isEmpty {
+        for rep in payload.representations {
+            if let text = Self.decodeInspectableText(for: rep), !text.isEmpty {
                 if matches(text) { return true }
             }
         }
+        for ref in payload.fileReferences {
+            if !ref.displayName.isEmpty && matches(ref.displayName) { return true }
+            if !ref.urlString.isEmpty && matches(ref.urlString) { return true }
+        }
         return false
+    }
+
+    private static func decodeInspectableText(for rep: PayloadRepresentation) -> String? {
+        guard !rep.data.isEmpty else { return nil }
+        switch rep.type {
+        case "public.utf8-plain-text", "public.url":
+            return String(data: rep.data, encoding: .utf8)
+        case "public.text":
+            if rep.data.count >= 2 {
+                let b0 = rep.data[rep.data.startIndex]
+                let b1 = rep.data[rep.data.index(after: rep.data.startIndex)]
+                if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                    return String(data: rep.data, encoding: .utf16)
+                }
+            }
+            return String(data: rep.data, encoding: .utf8)
+        case "public.utf16-external-plain-text":
+            guard rep.data.count >= 2, rep.data.count % 2 == 0 else { return nil }
+            let b0 = rep.data[rep.data.startIndex]
+            let b1 = rep.data[rep.data.index(after: rep.data.startIndex)]
+            guard (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) else { return nil }
+            return String(data: rep.data, encoding: .utf16)
+        case "public.utf16-plain-text":
+            guard rep.data.count % 2 == 0 else { return nil }
+            if rep.data.count >= 2 {
+                let b0 = rep.data[rep.data.startIndex]
+                let b1 = rep.data[rep.data.index(after: rep.data.startIndex)]
+                if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                    return String(data: rep.data, encoding: .utf16)
+                }
+            }
+            return String(data: rep.data, encoding: .utf16LittleEndian)
+        default:
+            return nil
+        }
     }
 
     /// Detailed diagnostic helper strictly for the offline Settings › Privacy sandbox tester.
@@ -196,9 +241,10 @@ public struct SecretIgnoreConfiguration: Equatable, Sendable {
 }
 
 /// Pure Swift byte-level Aho–Corasick deterministic finite automaton (DFA) with alphabet compression.
-/// Compiles up to 32 custom patterns into a flat `[Int32]` transition table indexed by
-/// `(state * alphabetSize + classOfByte)` so scanning executes a single array lookup per byte
-/// with zero dictionary hashing, zero failure-link loops, and guaranteed $O(N)$ scan speed.
+/// Compiles up to 32 persisted custom patterns (or up to 64 in a transient pending committed+optimistic
+/// settings union) into a flat `[Int32]` transition table indexed by `(state * alphabetSize + classOfByte)`
+/// so scanning executes a single array lookup per byte with zero dictionary hashing, zero failure-link
+/// loops, and guaranteed $O(N)$ scan speed.
 final class AhoCorasickMatcher: @unchecked Sendable {
     private let byteToClass: [Int] // 256-entry lookup table (0 = byte absent from all patterns)
     private let alphabetSize: Int

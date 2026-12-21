@@ -725,7 +725,7 @@ final class Wave2AppTests: XCTestCase {
         let v3State = LibraryState(schemaVersion: 2, items: [item])
         let v3Bytes = try ManifestCodec.encode(v3State, formatVersion: ManifestCodec.binaryFormatVersionV3)
         let v4State = LibraryState(schemaVersion: 3, items: [item])
-        let v4Bytes = try ManifestCodec.encode(v4State)
+        let v4Bytes = try ManifestCodec.encode(v4State, formatVersion: ManifestCodec.binaryFormatVersionV4)
         XCTAssertGreaterThan(v4Bytes.count, v3Bytes.count, "v4 adds optional-field framing bytes over v3")
 
         // Ceiling equals exact v3Bytes.count: v4 fails, shortened v3 fits!
@@ -1185,7 +1185,7 @@ final class Wave2AppTests: XCTestCase {
         let initialV3Bytes = try ManifestCodec.encode(initialV3, formatVersion: ManifestCodec.binaryFormatVersionV3)
         let oneVictimV3 = LibraryState(schemaVersion: 2, items: [item2, item3], lastUserCopyID: item3.id)
         let oneVictimV3Bytes = try ManifestCodec.encode(oneVictimV3, formatVersion: ManifestCodec.binaryFormatVersionV3)
-        let oneVictimV4Bytes = try ManifestCodec.encode(LibraryState(schemaVersion: 3, items: [item2, item3], lastUserCopyID: item3.id))
+        let oneVictimV4Bytes = try ManifestCodec.encode(LibraryState(schemaVersion: 3, items: [item2, item3], lastUserCopyID: item3.id), formatVersion: ManifestCodec.binaryFormatVersionV4)
         XCTAssertGreaterThan(oneVictimV4Bytes.count, oneVictimV3Bytes.count)
 
         // Manifest cap fits exactly 2 items in v3 (1 victim evicted), but NOT 2 items in v4 and NOT 3 items!

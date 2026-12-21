@@ -6,7 +6,7 @@ import Darwin
 
 public enum VaultError: Error, Equatable, Sendable {
     case keyUnavailable, invalidKey, corruptData, unsupportedVersion, unsafePath, busy
-    case sizeLimit, storageLimit, missingPayload, immutablePayload, ioFailure, garbageCollectionFailed
+    case sizeLimit, storageLimit, missingPayload, immutablePayload, ioFailure, manifestDirectorySyncFailed, garbageCollectionFailed
     case partialReset
 
     /// Stable, non-secret diagnostic code safe to display in Recovery Details without local paths.
@@ -23,6 +23,7 @@ public enum VaultError: Error, Equatable, Sendable {
         case .missingPayload: "vault.missingPayload"
         case .immutablePayload: "vault.immutablePayload"
         case .ioFailure: "vault.ioFailure"
+        case .manifestDirectorySyncFailed: "vault.manifestDirectorySyncFailed"
         case .garbageCollectionFailed: "vault.garbageCollectionFailed"
         case .partialReset: "vault.partialReset"
         }
@@ -263,6 +264,14 @@ public actor EncryptedVault {
             guard fsync(fd) == 0 else { throw VaultError.garbageCollectionFailed }
         }
     }
+    /// Explicitly synchronizes the vault directory entry table so a previously visible manifest
+    /// rename whose directory `fsync` failed can be confirmed durable without rewriting `manifest.sealed`.
+    public func syncManifestDirectory() throws {
+        guard !operationInProgress else { throw VaultError.busy }; operationInProgress = true
+        defer { operationInProgress = false }
+        do { try failureInjector?(.afterManifestRename) } catch { throw VaultError.manifestDirectorySyncFailed }
+        guard fsync(fd) == 0 else { throw VaultError.manifestDirectorySyncFailed }
+    }
     public func clearCachedKey() async { await provider.clearCache() }
     private func key(create: Bool, allowInteraction: Bool = false) async throws -> SymmetricKey {
         let shouldCreate: Bool
@@ -473,8 +482,8 @@ public actor EncryptedVault {
             for name in created { _ = unlinkat(fd, name, 0) }
             throw error
         }
-        do { try failureInjector?(.afterManifestRename) } catch { throw VaultError.garbageCollectionFailed }
-        guard fsync(fd) == 0 else { throw VaultError.garbageCollectionFailed }
+        do { try failureInjector?(.afterManifestRename) } catch { throw VaultError.manifestDirectorySyncFailed }
+        guard fsync(fd) == 0 else { throw VaultError.manifestDirectorySyncFailed }
         do {
         try failureInjector?(.beforeGarbageCollection)
         for name in try names() where !keep.contains(name) {

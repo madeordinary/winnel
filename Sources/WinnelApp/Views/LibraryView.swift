@@ -67,21 +67,25 @@ struct LibraryView: View {
         return model.indexCache.stacksByID[id]
     }
     private var baseItems: [ClipboardItem] {
+        let now = model.nowProvider()
+        let saved = model.indexCache.savedIDs
         switch scope {
-        case .recent: return model.indexCache.recentSorted
-        case .pinned: return model.indexCache.pinnedSorted
-        case .all: return model.indexCache.allSorted
+        case .recent:
+            return model.indexCache.recentSorted.filter { model.isOrdinarilyEligibleStrict($0, at: now, savedIDs: saved) }
+        case .pinned:
+            return model.indexCache.pinnedSorted
+        case .all:
+            return model.indexCache.allSorted.filter { model.isOrdinarilyEligibleStrict($0, at: now, savedIDs: saved) }
         case .snippets: return []
         case .stack(let id):
             return model.indexCache.stackItemsByStackID[id] ?? []
         case .smartCollection(let id):
-            return model.itemsForSmartCollection(id)
+            return model.itemsForSmartCollection(id).filter { model.isOrdinarilyEligibleStrict($0, at: now, savedIDs: saved) }
         }
     }
     private var displayedItems: [ClipboardItem] {
-        let q = model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var items: [ClipboardItem]
-        if !q.isEmpty {
+        if model.hasActiveLibrarySearchQuery {
             switch scope {
             case .stack(let id):
                 let matched = model.librarySearchMatchIDs
@@ -108,7 +112,7 @@ struct LibraryView: View {
     }
     private var allScopeSearchMatchCount: Int {
         guard scope != .all, scope != .snippets,
-              !model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+              model.hasActiveLibrarySearchQuery else { return 0 }
         var items = model.librarySearchResults
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
         if let appFilter { items = items.filter { $0.source.bundleIdentifier == appFilter } }
@@ -316,12 +320,16 @@ struct LibraryView: View {
                             Button(String(localized: "Rename…", bundle: L10n.bundle)) { renameTarget = StackSheetTarget(id: saved.id) }
                             Button(String(localized: "Delete stack…", bundle: L10n.bundle), role: .destructive) { deleteStackTarget = StackSheetTarget(id: saved.id) }
                         }
-                        .dropDestination(for: WinnelItemDragID.self) { items, _ in
-                            let ids = items.filter(\.isValidLocalDrag).map(\.itemID)
-                            guard !ids.isEmpty else { return false }
-                            model.addItems(ids, toStack: saved.id)
-                            return true
+                        .onDrop(of: ExternalDropPayloadLoader.acceptedDropTypes, isTargeted: nil) { providers in
+                            model.handleStackDropProviders(providers, intoStackID: saved.id)
                         }
+                    }
+                    if model.isStackDropLoading {
+                        Button(String(localized: "Cancel Drop", bundle: L10n.bundle)) {
+                            model.cancelStackDropLoads()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
                     }
                     ForEach(model.state.effectiveSmartCollections) { collection in
                         CollectionPillButton(
@@ -386,6 +394,34 @@ struct LibraryView: View {
 
     @ViewBuilder private var detailContent: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let dropFeedback = model.stackDropFeedback, !dropFeedback.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(dropFeedback)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        model.clearStackDropFeedback()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(String(localized: "Dismiss notice", bundle: L10n.bundle))
+                    .accessibilityLabel(String(localized: "Dismiss stack drop notice", bundle: L10n.bundle))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(WinnelStyle.paper.opacity(0.8))
+                .accessibilityElement(children: .contain)
+                Divider().opacity(0.6)
+            }
             if scope == .snippets {
                 snippetsContent
             } else {
@@ -506,7 +542,7 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private var emptyContent: some View {
-        let hasQuery = !model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasQuery = model.hasActiveLibrarySearchQuery
         if hasQuery && !model.librarySearchComplete {
             EmptyLibraryView(
                 title: String(localized: "Searching encrypted items…", bundle: L10n.bundle),
@@ -670,6 +706,8 @@ struct LibraryView: View {
                                 onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
                                 onCopyAndPin: { model.copyAndPinItem(item.id, dismissPalette: false) },
                                 onCopyAndDelete: { requestLibraryCopyAndDelete(item) },
+                                onCopyAsCodeBlock: model.canCopyAsCodeBlock(item) ? { model.copyAsCodeBlock(item.id) } : nil,
+                                onAddToDropShelf: model.effectiveDropShelfEnabled ? { model.stageLibraryItemsToDropShelf([item.id]) } : nil,
                                 onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
                                 stacks: model.state.stacks,
                                 onAddToStack: { targetStackID in model.addItems([item.id], toStack: targetStackID) }
@@ -810,6 +848,9 @@ struct LibraryView: View {
                         if !model.willAutomaticallyCopyAsPlainText(item) {
                             Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true, dismissPalette: false) }
                         }
+                        if model.canCopyAsCodeBlock(item) {
+                            Button(String(localized: "Copy as Code Block", bundle: L10n.bundle)) { model.copyAsCodeBlock(item.id) }
+                        }
                         Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
                             GroupedTransformMenuItems { transform in model.copyItem(item.id, transform: transform, dismissPalette: false) }
                         }
@@ -817,6 +858,9 @@ struct LibraryView: View {
                     Divider()
                     Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { annotateTarget = ItemSheetTarget(id: item.id) }
                     Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { requestTogglePin(item) }
+                    if model.effectiveDropShelfEnabled {
+                        Button(String(localized: "Add to Drop Shelf", bundle: L10n.bundle)) { model.stageLibraryItemsToDropShelf([item.id]) }
+                    }
                     if !model.state.stacks.isEmpty {
                         Menu(String(localized: "Add to Stack", bundle: L10n.bundle)) {
                             ForEach(model.state.stacks) { saved in
@@ -899,6 +943,8 @@ struct LibraryView: View {
                                 thumbnailImage: model.previewThumbnailImage,
                                 thumbnailFinished: model.previewThumbnailFinished,
                                 linkAction: model.previewLinkAction,
+                                precomputedCodeHighlight: model.previewTargetID == item.id ? model.previewCodeHighlight : nil,
+                                precomputedSafeHTML: model.previewTargetID == item.id ? model.previewSafeHTML : nil,
                                 textScale: textScale,
                                 recognizedOCRText: model.previewTargetID == item.id ? (model.previewOCRText ?? model.recognizedText(for: item)) : model.recognizedText(for: item),
                                 isExtractingOCR: model.ocrExtractingItemID == item.id,
@@ -906,6 +952,7 @@ struct LibraryView: View {
                                 onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
                                 onSaveOCRAsClip: item.canRunOCR ? { _ in model.saveExtractedOCRTextFromImage(item.id) } : nil,
                                 onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
+                                onCopyAsCodeBlock: model.canCopyAsCodeBlock(item) ? { model.copyAsCodeBlock(item.id) } : nil,
                                 onOpenLink: { model.openLinkItem(item.id) }
                             )
                         }
@@ -1270,7 +1317,13 @@ private struct LibraryAlertsModifier: ViewModifier {
                 }
             } message: {
                 let removed = deleteStackTarget.map { model.itemsRemovedByDeletingStack($0.id) } ?? 0
-                Text(String(localized: "Only this stack is removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle) + (removed > 0 ? String(localized: " Items with no remaining saved reference or eligible recent copy will also be removed from Winnel. Items to remove: \(removed).", bundle: L10n.bundle) : ""))
+                let affectedRules = deleteStackTarget.map { target in
+                    model.state.settings.effectiveAutoStackRules.filter { $0.targetStackID == target.id }.count
+                } ?? 0
+                let baseMessage = affectedRules > 0
+                    ? String(localized: "This stack and \(affectedRules) auto-stack rule(s) targeting it will be removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle)
+                    : String(localized: "Only this stack is removed. Pins, other stack memberships and eligible recent items remain.", bundle: L10n.bundle)
+                Text(baseMessage + (removed > 0 ? String(localized: " Items with no remaining saved reference or eligible recent copy will also be removed from Winnel. Items to remove: \(removed).", bundle: L10n.bundle) : ""))
             }
             .alert(String(localized: "Unpin and remove this item?", bundle: L10n.bundle), isPresented: Binding(get: { unpinTargetItem != nil }, set: { if !$0 { unpinTargetItem = nil } })) {
                 Button(String(localized: "Cancel", bundle: L10n.bundle), role: .cancel) { unpinTargetItem = nil }

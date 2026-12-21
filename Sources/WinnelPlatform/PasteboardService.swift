@@ -31,7 +31,10 @@ public enum ConditionalClipboardWriteResult: Equatable, Sendable {
 }
 
 public struct CapturePolicy: Sendable {
-    public static let allowedTypes = ["public.utf8-plain-text", "public.text", "public.url", "public.rtf", "public.png", "public.tiff", "public.jpeg", "public.file-url"]
+    /// Generic plain-text UTI identifiers shared consistently across passive capture, snippet reads,
+    /// and inbound drops (`public.text` and `public.plain-text`).
+    public static let genericPlainTextTypes = ["public.text", "public.plain-text"]
+    public static let allowedTypes = ["public.utf8-plain-text"] + genericPlainTextTypes + ["public.url", "public.rtf", "public.png", "public.tiff", "public.jpeg", "public.file-url"]
     public static let blockedMarkers: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -90,6 +93,137 @@ public struct CapturePolicy: Sendable {
               let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else { return "\(format) image" }
         return "\(format) image · \(width) × \(height)"
     }
+    public enum DroppedPayloadAdmissionResult: Equatable, Sendable {
+        case admitted(payload: ClipPayload, serializedByteCount: Int, derivedRTFTexts: [String])
+        case oversized
+        case secretMatched
+        case unsupported
+    }
+
+    /// Two-stage admission for dropped external payloads (Drop Shelf and inbound Saved Stack drops),
+    /// matching `PRD.md` §5 C-09 and `PasteboardSnapshotReader`:
+    /// 1. Bounds the raw representation set BEFORE running image or RTF parsers.
+    /// 2. Validates images (`permitsImage`) and safe RTF (`plainTextFromSafeRTF`), deriving companion
+    ///    UTF-8 text from valid RTF and rejecting unsafe/unreadable RTF.
+    /// 3. Bounds the final serialized JSON payload size against `effectiveLimit`.
+    /// 4. Enforces Secret Ignore Rules across ALL representations and derived RTF text.
+    public func admitDroppedPayload(
+        rawRepresentations: [PayloadRepresentation],
+        fileReferences: [FileReference] = [],
+        additionalCompanionTexts: [String] = [],
+        byteLimit: Int,
+        secretIgnore: SecretIgnoreConfiguration
+    ) -> DroppedPayloadAdmissionResult {
+        let effectiveLimit = min(max(1, byteLimit), Self.maxByteLimit)
+        guard !rawRepresentations.isEmpty || !fileReferences.isEmpty else { return .unsupported }
+        let rawTotalBytes = rawRepresentations.reduce(0) { $0 + $1.data.count }
+        guard rawTotalBytes <= effectiveLimit else { return .oversized }
+        let acquired = ClipPayload(representations: rawRepresentations, fileReferences: fileReferences)
+        guard let acquiredSize = serializedSize(acquired), acquiredSize <= effectiveLimit else {
+            return .oversized
+        }
+
+        var boundedPolicy = self
+        boundedPolicy.byteLimit = effectiveLimit
+        var payload = ClipPayload(representations: [], fileReferences: fileReferences)
+        var derivedRTFTexts: [String] = []
+        for rep in rawRepresentations {
+            if ["public.png", "public.tiff", "public.jpeg"].contains(rep.type) {
+                guard boundedPolicy.permitsImage(rep.data) else { return .unsupported }
+                payload.representations.append(rep)
+            } else if rep.type == "public.rtf" {
+                // Match `PasteboardSnapshotReader` (PRD §5 C-09): skip unsafe RTF (e.g. hyperlinks,
+                // lists, or tables from Safari/Notes/Mail) while preserving explicit companion plain
+                // text. RTF-only unsafe payloads still reject below because no representation remains.
+                guard let text = boundedPolicy.plainTextFromSafeRTF(rep.data) else { continue }
+                derivedRTFTexts.append(text)
+                payload.representations.append(rep)
+            } else if rep.type == "public.utf8-plain-text" || rep.type == "public.url" {
+                // Require non-empty valid NUL-free UTF-8 so empty or BOM-less UTF-16LE bytes never
+                // suppress valid fallback flavors or slip past Secret Ignore Rules.
+                guard !rep.data.isEmpty, !rep.data.contains(0), String(data: rep.data, encoding: .utf8) != nil else { continue }
+                payload.representations.append(rep)
+            } else if Self.genericPlainTextTypes.contains(rep.type) {
+                // Accept ONLY NUL-free UTF-8 or explicit BOM-marked UTF-16 (`0xFF 0xFE` / `0xFE 0xFF`)
+                // decoded to NUL-free text; preserve the distinct `"public.text"` companion identifier
+                // and still inspect any extra generic-text companion string against Secret Ignore Rules.
+                guard let decoded = Self.decodeStrictGenericPlainText(rep.data) else { continue }
+                let normalizedData = Data(decoded.utf8)
+                if !payload.representations.contains(where: { $0.type == "public.text" }) {
+                    payload.representations.append(PayloadRepresentation(type: "public.text", data: normalizedData))
+                } else {
+                    derivedRTFTexts.append(decoded)
+                }
+            } else if Self.allowedTypes.contains(rep.type) {
+                payload.representations.append(rep)
+            }
+        }
+        // Derive plain text from safe RTF AFTER validating companion representations so an invalid
+        // companion plain-text flavor never suppresses valid RTF-derived searchable text.
+        if payload.plainText == nil, let derived = derivedRTFTexts.first, !derived.isEmpty {
+            payload.representations.append(PayloadRepresentation(type: "public.utf8-plain-text", data: Data(derived.utf8)))
+        }
+        guard !payload.representations.isEmpty || !payload.fileReferences.isEmpty else { return .unsupported }
+        guard let finalSize = serializedSize(payload), finalSize <= effectiveLimit else { return .oversized }
+        if secretIgnore.isActive && secretIgnore.matches(payload: payload, additionalTexts: derivedRTFTexts + additionalCompanionTexts) {
+            return .secretMatched
+        }
+        return .admitted(payload: payload, serializedByteCount: finalSize, derivedRTFTexts: derivedRTFTexts)
+    }
+
+    /// Decodes generic `public.text` strictly: accepts explicit BOM-marked UTF-16 (LE/BE) or
+    /// valid NUL-free UTF-8; rejects empty/BOM-only text, BOM-less UTF-16, NUL-bearing text, and binary bytes.
+    public static func decodeStrictGenericPlainText(_ data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        if data.count >= 2 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                guard let decoded = String(data: data, encoding: .utf16),
+                      !decoded.isEmpty,
+                      !decoded.unicodeScalars.contains(where: { $0.value == 0 }) else { return nil }
+                return decoded
+            }
+        }
+        guard !data.contains(0), let utf8 = String(data: data, encoding: .utf8), !utf8.isEmpty else { return nil }
+        return utf8
+    }
+
+    /// Decodes explicit UTF-16 representations (`public.utf16-plain-text` / `public.utf16-external-plain-text`)
+    /// strictly, honoring BOM if present or falling back to declared UTF-16LE/BE, and rejecting empty or NUL scalars.
+    public static func decodeDeclaredUTF16(_ data: Data, external: Bool) -> String? {
+        guard !data.isEmpty, data.count % 2 == 0 else { return nil }
+        let decoded: String?
+        if data.count >= 2,
+           ((data[data.startIndex] == 0xFF && data[data.index(after: data.startIndex)] == 0xFE)
+            || (data[data.startIndex] == 0xFE && data[data.index(after: data.startIndex)] == 0xFF)) {
+            decoded = String(data: data, encoding: .utf16)
+        } else if external {
+            // `public.utf16-external-plain-text` requires BOM per Apple UTI spec; reject BOM-less.
+            return nil
+        } else {
+            // `public.utf16-plain-text` is native-endian UTF-16 (UTF-16LE on Apple silicon).
+            decoded = String(data: data, encoding: .utf16LittleEndian)
+        }
+        guard let decoded, !decoded.isEmpty, !decoded.unicodeScalars.contains(where: { $0.value == 0 }) else { return nil }
+        return decoded
+    }
+
+    public func safePlainTextFromRTF(_ data: Data) -> String? {
+        plainTextFromSafeRTF(data)
+    }
+
+    /// Extracts safe plain text from every `public.rtf` representation in `payload`.
+    /// Returns `nil` if any `public.rtf` representation fails safe RTF decoding.
+    public func extractSafeRTFTexts(from payload: ClipPayload) -> [String]? {
+        var texts: [String] = []
+        for rep in payload.representations where rep.type == "public.rtf" {
+            guard let text = plainTextFromSafeRTF(rep.data) else { return nil }
+            texts.append(text)
+        }
+        return texts
+    }
+
     /// A conservative lexical allowlist gates Apple's RTF reader. External/resource
     /// destinations, binary data and embedded objects are excluded before parsing.
     /// The platform parser supplies text fidelity; this gate does not interpret RTF text.
@@ -213,7 +347,7 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
     /// macOS controls whether it prompts, allows this user action, or keeps automatic access denied.
     public func requestAccessFromUserAction() -> ClipboardAccessStatus {
         guard !CapturePolicy.hasBlockedMarker(on: pasteboard) else { return permissionStatus }
-        let safeProbeTypes = ["public.utf8-plain-text", "public.text", "public.url", "public.file-url"]
+        let safeProbeTypes = (["public.utf8-plain-text"] + CapturePolicy.genericPlainTextTypes + ["public.url", "public.file-url"])
             .filter { policy.permitsRepresentationType($0) }
         guard let fallbackType = safeProbeTypes.first else { return permissionStatus }
         let itemTypes = pasteboard.pasteboardItems?.first?.types ?? []
@@ -227,9 +361,130 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
     public func readSnapshot(source: SourceApplication = .init(), excluded: Set<String> = [], previousForegroundID: String? = nil, secretIgnore: SecretIgnoreConfiguration = .disabled) -> CaptureResult {
         SnapshotRead.read(pasteboard: pasteboard, policy: policy, source: source, excluded: excluded, previousForegroundID: previousForegroundID, secretIgnore: secretIgnore)
     }
-    private func buildOutboundItems(_ payload: ClipPayload, writeToken: UUID? = nil) -> [NSPasteboardItem]? {
-        guard let size = policy.serializedSize(payload), size <= Self.maxOutboundBytes else { return nil }
-        let permittedRepresentations = payload.representations.filter { CapturePolicy.allowedTypes.contains($0.type) }
+    /// Outbound payload whose final canonical representations and exact serialized JSON size have
+    /// already been constructed and validated off `@MainActor` against `PasteboardService.maxOutboundBytes`,
+    /// avoiding main-actor decoding/allocation and ensuring generic-text UTF-8 canonicalization never
+    /// expands an outbound write past the 20 MiB ceiling.
+    public struct ValidatedOutboundPayload: Sendable {
+        public let payload: ClipPayload
+        public let serializedByteCount: Int
+        /// Precomputed Tier-1 single-line direct-paste eligibility evaluated off `@MainActor`
+        /// alongside canonical serialization without double-scanning identical generic/UTF-8 bytes.
+        public let isSingleLineText: Bool
+
+        private final class HookBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var handler: (@Sendable (_ isMainThread: Bool) -> Void)?
+            var value: (@Sendable (_ isMainThread: Bool) -> Void)? {
+                get { lock.withLock { handler } }
+                set { lock.withLock { handler = newValue } }
+            }
+        }
+        private static let classificationHookBox = HookBox()
+        /// Test seam invoked whenever `ValidatedOutboundPayload` computes single-line eligibility,
+        /// receiving `Thread.isMainThread` so tests can verify classification executes off `@MainActor`.
+        public static var testSingleLineClassificationHook: (@Sendable (_ isMainThread: Bool) -> Void)? {
+            get { classificationHookBox.value }
+            set { classificationHookBox.value = newValue }
+        }
+
+        private static let singleLinePermittedTypes: Set<String> = ["public.utf8-plain-text", "public.text", "public.url"]
+
+        private static func computeSingleLineEligibility(
+            for payload: ClipPayload,
+            synthesizedIdenticalUTF8SourceType: String?
+        ) -> Bool {
+            testSingleLineClassificationHook?(Thread.isMainThread)
+            guard payload.fileReferences.isEmpty, !payload.representations.isEmpty else { return false }
+            guard payload.representations.allSatisfy({ singleLinePermittedTypes.contains($0.type) }) else { return false }
+            var alreadyVerifiedIdenticalBytes: Data?
+            for rep in payload.representations {
+                if rep.type == "public.utf8-plain-text",
+                   let verified = alreadyVerifiedIdenticalBytes,
+                   verified == rep.data {
+                    continue
+                }
+                guard let text = String(data: rep.data, encoding: .utf8),
+                      PastePolicy.isSingleLineText(text) else {
+                    return false
+                }
+                if rep.type == synthesizedIdenticalUTF8SourceType {
+                    alreadyVerifiedIdenticalBytes = rep.data
+                }
+            }
+            return true
+        }
+
+        /// Deduplicates allowlisted outbound representations (first wins), synthesizes canonical
+        /// `public.utf8-plain-text` for generic-only text payloads off `@MainActor`, replaces
+        /// equivalent generic text if retaining both would exceed `maxOutboundBytes`, and validates
+        /// the exact serialized byte ceiling.
+        public static func canonicalizedOutbound(
+            _ payload: ClipPayload,
+            policy: CapturePolicy = .init()
+        ) -> (payload: ClipPayload, serializedByteCount: Int)? {
+            canonicalizedOutboundDetailed(payload, policy: policy).map { ($0.payload, $0.serializedByteCount) }
+        }
+
+        private static func canonicalizedOutboundDetailed(
+            _ payload: ClipPayload,
+            policy: CapturePolicy = .init()
+        ) -> (payload: ClipPayload, serializedByteCount: Int, synthesizedIdenticalUTF8SourceType: String?)? {
+            var writtenTypes: Set<String> = []
+            var dedupedReps: [PayloadRepresentation] = []
+            for rep in payload.representations where CapturePolicy.allowedTypes.contains(rep.type) {
+                guard writtenTypes.insert(rep.type).inserted else { continue }
+                dedupedReps.append(rep)
+            }
+            if !writtenTypes.contains("public.utf8-plain-text"),
+               let genericRep = dedupedReps.first(where: { CapturePolicy.genericPlainTextTypes.contains($0.type) }),
+               let decoded = CapturePolicy.decodeStrictGenericPlainText(genericRep.data) {
+                let utf8Data = Data(decoded.utf8)
+                let utf8Rep = PayloadRepresentation(type: "public.utf8-plain-text", data: utf8Data)
+                let bothPayload = ClipPayload(representations: dedupedReps + [utf8Rep], fileReferences: payload.fileReferences)
+                if let bothSize = policy.serializedSize(bothPayload), bothSize <= PasteboardService.maxOutboundBytes {
+                    let identicalSource = (genericRep.data == utf8Data) ? genericRep.type : nil
+                    return (bothPayload, bothSize, identicalSource)
+                }
+                let replacedReps = dedupedReps.filter { !CapturePolicy.genericPlainTextTypes.contains($0.type) } + [utf8Rep]
+                let replacedPayload = ClipPayload(representations: replacedReps, fileReferences: payload.fileReferences)
+                guard let replacedSize = policy.serializedSize(replacedPayload),
+                      replacedSize <= PasteboardService.maxOutboundBytes else {
+                    return nil
+                }
+                return (replacedPayload, replacedSize, nil)
+            }
+            let canonical = ClipPayload(representations: dedupedReps, fileReferences: payload.fileReferences)
+            guard let size = policy.serializedSize(canonical), size <= PasteboardService.maxOutboundBytes else {
+                return nil
+            }
+            return (canonical, size, nil)
+        }
+
+        public init?(payload: ClipPayload, policy: CapturePolicy = .init()) {
+            guard let canonical = Self.canonicalizedOutboundDetailed(payload, policy: policy) else {
+                return nil
+            }
+            self.payload = canonical.payload
+            self.serializedByteCount = canonical.serializedByteCount
+            self.isSingleLineText = Self.computeSingleLineEligibility(
+                for: canonical.payload,
+                synthesizedIdenticalUTF8SourceType: canonical.synthesizedIdenticalUTF8SourceType
+            )
+        }
+    }
+
+    private func buildOutboundItems(_ payload: ClipPayload, writeToken: UUID? = nil, prevalidated: Bool = false) -> [NSPasteboardItem]? {
+        let finalPayload: ClipPayload
+        if prevalidated {
+            finalPayload = payload
+        } else {
+            guard let canonical = ValidatedOutboundPayload.canonicalizedOutbound(payload, policy: policy) else {
+                return nil
+            }
+            finalPayload = canonical.payload
+        }
+        let permittedRepresentations = finalPayload.representations.filter { CapturePolicy.allowedTypes.contains($0.type) }
         let tokenType = writeToken.map { NSPasteboard.PasteboardType("\(Self.writeTokenMarkerPrefix).\($0.uuidString)") }
         var items: [NSPasteboardItem] = []
         if !permittedRepresentations.isEmpty {
@@ -238,12 +493,16 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
             if let tokenType {
                 guard item.setData(Data(), forType: tokenType) else { return nil }
             }
+            // Publish the exact pre-validated canonical representation set (first wins per type)
+            // with zero extra decoding or allocation on `@MainActor`.
+            var writtenTypes: Set<String> = []
             for value in permittedRepresentations {
+                guard writtenTypes.insert(value.type).inserted else { continue }
                 guard item.setData(value.data, forType: .init(value.type)) else { return nil }
             }
             items.append(item)
         }
-        for file in payload.fileReferences {
+        for file in finalPayload.fileReferences {
             guard let url = URL(string: file.urlString), url.isFileURL else { continue }
             let reference = NSPasteboardItem()
             guard reference.setData(Data(), forType: Self.ownMarker),
@@ -260,12 +519,41 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
         pasteboard.prepareForNewContents(with: .currentHostOnly)
         return pasteboard.writeObjects(items)
     }
+    @discardableResult public func write(_ validated: ValidatedOutboundPayload) -> Bool {
+        guard let items = buildOutboundItems(validated.payload, prevalidated: true) else { return false }
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        return pasteboard.writeObjects(items)
+    }
+    /// Write-only conditional clipboard write for automation commands (`copy latest clip` and
+    /// non-`{{clipboard}}` `run snippet`). Verifies the integer pasteboard `changeCount` still
+    /// matches `expectedChangeCount` right before writing — never reading clipboard contents or
+    /// requiring clipboard-read privacy consent — so a newer external copy is not overwritten.
+    @discardableResult public func writeIfChangeCountMatches(_ payload: ClipPayload, expectedChangeCount: Int) -> Bool {
+        guard let items = buildOutboundItems(payload) else { return false }
+        guard pasteboard.changeCount == expectedChangeCount else { return false }
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        return pasteboard.writeObjects(items)
+    }
+    @discardableResult public func writeIfChangeCountMatches(_ validated: ValidatedOutboundPayload, expectedChangeCount: Int) -> Bool {
+        guard let items = buildOutboundItems(validated.payload, prevalidated: true) else { return false }
+        guard pasteboard.changeCount == expectedChangeCount else { return false }
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        return pasteboard.writeObjects(items)
+    }
     /// Writes `payload` with a unique per-write metadata type (`org.madeordinary.winnel.write-token.<uuid>`)
     /// and verifies purely via `types.contains(...)` (zero `data(forType:)` reads, avoiding macOS 15.4+
     /// pasteboard privacy prompts) that the pasteboard generation still carries that exact write.
     public func writeReturningReceipt(_ payload: ClipPayload) -> ClipboardWriteReceipt? {
         let token = UUID()
         guard let items = buildOutboundItems(payload, writeToken: token) else { return nil }
+        return finishWriteReturningReceipt(items: items, token: token)
+    }
+    public func writeReturningReceipt(_ validated: ValidatedOutboundPayload) -> ClipboardWriteReceipt? {
+        let token = UUID()
+        guard let items = buildOutboundItems(validated.payload, writeToken: token, prevalidated: true) else { return nil }
+        return finishWriteReturningReceipt(items: items, token: token)
+    }
+    private func finishWriteReturningReceipt(items: [NSPasteboardItem], token: UUID) -> ClipboardWriteReceipt? {
         let receiptTemplate = ClipboardWriteReceipt(changeCount: 0, writeToken: token)
         pasteboard.prepareForNewContents(with: .currentHostOnly)
         guard pasteboard.writeObjects(items) else { return nil }
@@ -290,6 +578,13 @@ public struct ClipboardWriteReceipt: Equatable, Sendable {
     /// snippet writes to minimize the race window against an external user copy.
     public func writeIfUnchanged(_ payload: ClipPayload, expectedChangeCount: Int, permissionOverride: ClipboardAccessStatus? = nil) -> ConditionalClipboardWriteResult {
         guard let outboundItems = buildOutboundItems(payload) else { return .writeFailed }
+        return writePreparedIfUnchanged(outboundItems, expectedChangeCount: expectedChangeCount, permissionOverride: permissionOverride)
+    }
+    public func writeIfUnchanged(_ validated: ValidatedOutboundPayload, expectedChangeCount: Int, permissionOverride: ClipboardAccessStatus? = nil) -> ConditionalClipboardWriteResult {
+        guard let outboundItems = buildOutboundItems(validated.payload, prevalidated: true) else { return .writeFailed }
+        return writePreparedIfUnchanged(outboundItems, expectedChangeCount: expectedChangeCount, permissionOverride: permissionOverride)
+    }
+    private func writePreparedIfUnchanged(_ outboundItems: [NSPasteboardItem], expectedChangeCount: Int, permissionOverride: ClipboardAccessStatus? = nil) -> ConditionalClipboardWriteResult {
         let effectivePermission = permissionOverride ?? self.permissionStatus
         if effectivePermission == .denied || self.permissionStatus == .denied { return .permissionDenied }
         if effectivePermission == .required || self.permissionStatus == .required { return .permissionRequired }
@@ -342,13 +637,27 @@ public actor PasteboardSnapshotReader {
     /// or `public.text`) for snippet `{{clipboard}}` substitution, enforcing capture's exact
     /// permission, all-item blocked-marker, single-item, native non-translated flavor, and settled-recheck gates.
     public func readPlainTextForSnippet(expectedChangeCount: Int? = nil, maxUTF8Bytes: Int = SnippetRenderer.defaultMaxOutputUTF8Bytes, preflightPermission: ClipboardAccessStatus? = nil) -> SnippetClipboardReadResult {
-        readPlainTextForSnippet(expectedChangeCount: expectedChangeCount, maxUTF8Bytes: maxUTF8Bytes, preflightPermission: preflightPermission, beforeDataRead: nil)
+        readPlainTextForSnippet(expectedChangeCount: expectedChangeCount, maxUTF8Bytes: maxUTF8Bytes, preflightPermission: preflightPermission, beforeDataRead: nil, permissionCheck: nil)
     }
-    /// Internal test hook allowing deterministic mutation between initial metadata inspection and `data(forType:)`.
-    func readPlainTextForSnippet(expectedChangeCount: Int? = nil, maxUTF8Bytes: Int = SnippetRenderer.defaultMaxOutputUTF8Bytes, preflightPermission: ClipboardAccessStatus? = nil, beforeDataRead: (@Sendable () -> Void)?) -> SnippetClipboardReadResult {
+    /// Internal test hook allowing deterministic mutation and live permission transitions between
+    /// initial metadata inspection and each flavor's `data(forType:)` call.
+    func readPlainTextForSnippet(
+        expectedChangeCount: Int? = nil,
+        maxUTF8Bytes: Int = SnippetRenderer.defaultMaxOutputUTF8Bytes,
+        preflightPermission: ClipboardAccessStatus? = nil,
+        beforeDataRead: (@Sendable () -> Void)?,
+        permissionCheck: (@Sendable () -> ClipboardAccessStatus)? = nil
+    ) -> SnippetClipboardReadResult {
         guard !Task.isCancelled else { return .changed }
         let board = NSPasteboard(name: NSPasteboard.Name(name))
-        return SnapshotRead.readPlainTextForSnippet(pasteboard: board, expectedChangeCount: expectedChangeCount, maxUTF8Bytes: maxUTF8Bytes, preflightPermission: preflightPermission, beforeDataRead: beforeDataRead)
+        return SnapshotRead.readPlainTextForSnippet(
+            pasteboard: board,
+            expectedChangeCount: expectedChangeCount,
+            maxUTF8Bytes: maxUTF8Bytes,
+            preflightPermission: preflightPermission,
+            beforeDataRead: beforeDataRead,
+            permissionCheck: permissionCheck
+        )
     }
     /// Exposed internally for unit testing the `kPasteboardFlavorSystemTranslated` decision directly.
     nonisolated static func isNativeNonTranslatedFlavorFlags(_ flags: PasteboardFlavorFlags) -> Bool {
@@ -426,7 +735,7 @@ private enum SnapshotRead {
             // so a valid PNG/JPEG screenshot skips redundant multi-megabyte TIFF fetches.
             let orderedTypes: [String] = fileOnly
                 ? ["public.file-url"]
-                : ["public.utf8-plain-text", "public.text", "public.url", "public.rtf", "public.png", "public.jpeg", "public.tiff", "public.file-url"]
+                : (["public.utf8-plain-text"] + CapturePolicy.genericPlainTextTypes + ["public.url", "public.rtf", "public.png", "public.jpeg", "public.tiff", "public.file-url"])
             for raw in orderedTypes where types[index].contains(NSPasteboard.PasteboardType(raw)) && policy.permitsRepresentationType(raw) {
                 if raw == "public.tiff" && capturedCompressedImage { continue }
                 // NSPasteboard exposes no preflight byte length: data(forType:) can allocate a
@@ -434,10 +743,27 @@ private enum SnapshotRead {
                 // decoding, not the system/provider allocation. Never request unknown types.
                 beforeDataRead?()
                 guard !Task.isCancelled, pasteboard.changeCount == count else { return .skipped(.changed) }
+                switch permissionStatus(pasteboard) {
+                case .denied: return .skipped(.permissionDenied)
+                case .required: return .skipped(.permissionRequired)
+                case .allowed: break
+                }
                 guard let currentItems = pasteboard.pasteboardItems, currentItems.count == items.count else { return .skipped(.changed) }
                 guard !CapturePolicy.hasBlockedMarker(on: pasteboard, items: currentItems) else { return .skipped(.marker) }
                 guard pasteboard.changeCount == count else { return .skipped(.changed) }
-                guard let data = currentItems[index].data(forType: NSPasteboard.PasteboardType(raw)) else { continue }
+                let rawData = currentItems[index].data(forType: NSPasteboard.PasteboardType(raw))
+                // Immediately verify settled board state after EVERY provider call (before nil
+                // continue, size checks, or parsing) so a board mutation during a provider read
+                // never returns a misleading skip reason or runs unnecessary parsing.
+                guard !Task.isCancelled else { return .skipped(.changed) }
+                guard pasteboard.changeCount == count, let settledAfterRead = pasteboard.pasteboardItems,
+                      settledAfterRead.count == items.count, settledAfterRead.map({ $0.types }) == types else {
+                    return .skipped(.changed)
+                }
+                guard !CapturePolicy.hasBlockedMarker(on: pasteboard, items: settledAfterRead) else {
+                    return .skipped(.marker)
+                }
+                guard let data = rawData else { continue }
                 guard data.count <= limit, data.count <= (limit - estimated) / 4 * 3 else { return .skipped(.oversized) }
                 estimated += ((data.count + 2) / 3) * 4 + raw.utf8.count + 64
                 if hasCompressedImageHeader(data, type: raw) { capturedCompressedImage = true }
@@ -461,10 +787,31 @@ private enum SnapshotRead {
                 guard let text = policy.plainTextFromSafeRTF(data) else { continue }
                 derivedRTFTexts.append(text)
                 payload.representations.append(.init(type: raw, data: data))
-                if payload.plainText == nil && !policy.skippedKinds.contains(.text) {
-                    payload.representations.append(.init(type: "public.utf8-plain-text", data: Data(text.utf8)))
+            } else if raw == "public.utf8-plain-text" || raw == "public.url" {
+                // Share strict non-empty NUL-free UTF-8 admission across passive capture and external
+                // drops so empty or BOM-less UTF-16LE bytes never suppress fallback flavors or bypass Secret Ignore.
+                guard !data.isEmpty, !data.contains(0), String(data: data, encoding: .utf8) != nil else { continue }
+                payload.representations.append(.init(type: raw, data: data))
+            } else if CapturePolicy.genericPlainTextTypes.contains(raw) {
+                // Decode generic plain text strictly (NUL-free UTF-8 or BOM-marked UTF-16) and
+                // keep the validated UTF-8 bytes under `"public.text"` while still inspecting any
+                // secondary generic-text flavor against Secret Ignore Rules.
+                guard let decoded = CapturePolicy.decodeStrictGenericPlainText(data) else { continue }
+                let normalizedData = Data(decoded.utf8)
+                if !payload.representations.contains(where: { $0.type == "public.text" }) {
+                    payload.representations.append(.init(type: "public.text", data: normalizedData))
+                } else {
+                    derivedRTFTexts.append(decoded)
                 }
             } else { payload.representations.append(.init(type: raw, data: data)) }
+        }
+        // Derive plain text from safe RTF AFTER validating companion representations so an invalid
+        // companion plain-text flavor never suppresses valid RTF-derived text.
+        if payload.plainText == nil,
+           !policy.skippedKinds.contains(.text),
+           let derived = derivedRTFTexts.first,
+           !derived.isEmpty {
+            payload.representations.append(.init(type: "public.utf8-plain-text", data: Data(derived.utf8)))
         }
         guard pasteboard.changeCount == count, let settled = pasteboard.pasteboardItems,
               settled.count == items.count, settled.map({ $0.types }) == types else { return .skipped(.changed) }
@@ -478,13 +825,35 @@ private enum SnapshotRead {
         }
         return .captured(payload, source)
     }
-    static func readPlainTextForSnippet(pasteboard: NSPasteboard, expectedChangeCount: Int?, maxUTF8Bytes: Int, preflightPermission: ClipboardAccessStatus? = nil, beforeDataRead: (@Sendable () -> Void)? = nil) -> SnippetClipboardReadResult {
-        let effectivePermission = preflightPermission ?? permissionStatus(pasteboard)
-        switch effectivePermission {
-        case .denied: return .permissionDenied
-        case .required: return .permissionRequired
-        case .allowed: break
+    static func readPlainTextForSnippet(
+        pasteboard: NSPasteboard,
+        expectedChangeCount: Int?,
+        maxUTF8Bytes: Int,
+        preflightPermission: ClipboardAccessStatus? = nil,
+        beforeDataRead: (@Sendable () -> Void)? = nil,
+        permissionCheck: (@Sendable () -> ClipboardAccessStatus)? = nil
+    ) -> SnippetClipboardReadResult {
+        func checkPermission(includePreflight: Bool) -> SnippetClipboardReadResult? {
+            let live = permissionCheck?() ?? permissionStatus(pasteboard)
+            let effective: ClipboardAccessStatus
+            if includePreflight, let preflightPermission {
+                if preflightPermission == .denied || live == .denied {
+                    effective = .denied
+                } else if preflightPermission == .required || live == .required {
+                    effective = .required
+                } else {
+                    effective = .allowed
+                }
+            } else {
+                effective = live
+            }
+            switch effective {
+            case .denied: return .permissionDenied
+            case .required: return .permissionRequired
+            case .allowed: return nil
+            }
         }
+        if let denied = checkPermission(includePreflight: true) { return denied }
         let count = pasteboard.changeCount
         if let expectedChangeCount, count != expectedChangeCount { return .changed }
         guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return .unavailable }
@@ -499,31 +868,54 @@ private enum SnapshotRead {
         guard let nativeTypes = nativeNonTranslatedPlainTextTypes(for: pasteboard, expectedItemCount: items.count) else {
             return .unavailable
         }
-        let explicitPlainTextTypes = ["public.utf8-plain-text", "public.text"]
-        guard let chosenType = explicitPlainTextTypes.first(where: {
+        let explicitPlainTextTypes = ["public.utf8-plain-text"] + CapturePolicy.genericPlainTextTypes
+        let eligibleTypes = explicitPlainTextTypes.filter {
             types[0].contains(NSPasteboard.PasteboardType($0)) && nativeTypes.contains($0)
-        }) else {
+        }
+        guard !eligibleTypes.isEmpty else {
             return .unavailable
         }
-        beforeDataRead?()
-        guard !Task.isCancelled, pasteboard.changeCount == count else { return .changed }
-        guard let refreshedItems = pasteboard.pasteboardItems, refreshedItems.count == items.count else { return .changed }
-        guard !CapturePolicy.hasBlockedMarker(on: pasteboard, items: refreshedItems) else {
-            return .blockedMarker
+        var sawOversized = false
+        for chosenType in eligibleTypes {
+            beforeDataRead?()
+            guard !Task.isCancelled else { return .changed }
+            if let denied = checkPermission(includePreflight: false) { return denied }
+            guard pasteboard.changeCount == count else { return .changed }
+            guard let refreshedItems = pasteboard.pasteboardItems, refreshedItems.count == items.count else { return .changed }
+            guard !CapturePolicy.hasBlockedMarker(on: pasteboard, items: refreshedItems) else {
+                return .blockedMarker
+            }
+            guard pasteboard.changeCount == count else { return .changed }
+            let rawData = refreshedItems[0].data(forType: NSPasteboard.PasteboardType(chosenType))
+            // Verify settled board state immediately after EVERY provider read — even before
+            // continuing past nil, empty, invalid, or oversized flavor results — so a board
+            // change during a fallback or final invalid flavor never returns `.unavailable`.
+            guard !Task.isCancelled else { return .changed }
+            guard pasteboard.changeCount == count, let settled = pasteboard.pasteboardItems,
+                  settled.count == items.count, settled.map({ $0.types }) == types else { return .changed }
+            guard !CapturePolicy.hasBlockedMarker(on: pasteboard, items: settled) else {
+                return .blockedMarker
+            }
+            guard let data = rawData else { continue }
+            guard data.count <= maxUTF8Bytes else {
+                sawOversized = true
+                continue
+            }
+            let text: String
+            if chosenType == "public.utf8-plain-text" {
+                guard !data.isEmpty, !data.contains(0), let utf8 = String(data: data, encoding: .utf8), !utf8.isEmpty else { continue }
+                text = utf8
+            } else {
+                guard let decoded = CapturePolicy.decodeStrictGenericPlainText(data), !decoded.isEmpty else { continue }
+                guard decoded.utf8.count <= maxUTF8Bytes else {
+                    sawOversized = true
+                    continue
+                }
+                text = decoded
+            }
+            return .text(text, changeCount: count)
         }
-        guard pasteboard.changeCount == count else { return .changed }
-        guard let data = refreshedItems[0].data(forType: NSPasteboard.PasteboardType(chosenType)) else {
-            return pasteboard.changeCount == count ? .unavailable : .changed
-        }
-        guard data.count <= maxUTF8Bytes else { return .oversized }
-        guard let text = String(data: data, encoding: .utf8) else { return .unavailable }
-        guard !Task.isCancelled else { return .changed }
-        guard pasteboard.changeCount == count, let settled = pasteboard.pasteboardItems,
-              settled.count == items.count, settled.map({ $0.types }) == types else { return .changed }
-        guard !CapturePolicy.hasBlockedMarker(on: pasteboard, items: settled) else {
-            return .blockedMarker
-        }
-        return .text(text, changeCount: count)
+        return sawOversized ? .oversized : .unavailable
     }
     /// Rejects flavors marked `kPasteboardFlavorSystemTranslated` (0x100) so system-synthesized
     /// plain-text translations (for example RTF-to-text) are never treated as sender-supplied plain text.
@@ -544,7 +936,7 @@ private enum SnapshotRead {
         var cfFlavors: CFArray?
         guard PasteboardCopyItemFlavors(pb, itemID, &cfFlavors) == noErr, let flavors = cfFlavors as? [String] else { return nil }
         var accepted = Set<String>()
-        for flavor in flavors where flavor == "public.utf8-plain-text" || flavor == "public.text" {
+        for flavor in flavors where flavor == "public.utf8-plain-text" || CapturePolicy.genericPlainTextTypes.contains(flavor) {
             var flags = PasteboardFlavorFlags()
             guard PasteboardGetItemFlavorFlags(pb, itemID, flavor as CFString, &flags) == noErr else { return nil }
             if isNativeNonTranslatedFlavorFlags(flags) {

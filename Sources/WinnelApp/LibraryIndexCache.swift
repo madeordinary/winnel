@@ -7,6 +7,9 @@ import WinnelCore
 @MainActor struct LibraryIndexCache {
     var revision: Int = -1
     var itemsByID: [UUID: ClipboardItem] = [:]
+    /// Authoritative insertion offsets in `LibraryState.items`, preserved so equal-timestamp
+    /// search ties match repository ordering instead of reversing `allSorted`.
+    var stateOffsetByID: [UUID: Int] = [:]
     var stacksByID: [UUID: SavedStack] = [:]
     var stackNamesByItemID: [UUID: [String]] = [:]
     var stackItemsByStackID: [UUID: [ClipboardItem]] = [:]
@@ -24,18 +27,14 @@ import WinnelCore
         cache.revision = revision
 
         cache.itemsByID.reserveCapacity(state.items.count)
+        cache.stateOffsetByID.reserveCapacity(state.items.count)
         var tagsSet = Set<String>()
         var appsByID: [String: String] = [:]
 
-        for item in state.items {
+        for (offset, item) in state.items.enumerated() {
             cache.itemsByID[item.id] = item
+            cache.stateOffsetByID[item.id] = offset
             if item.isPinned { cache.savedIDs.insert(item.id) }
-            if let tags = item.tags {
-                for tag in tags { tagsSet.insert(tag) }
-            }
-            if let bundleID = item.source.bundleIdentifier, !bundleID.isEmpty, appsByID[bundleID] == nil {
-                appsByID[bundleID] = item.source.name ?? bundleID
-            }
         }
 
         cache.stacksByID.reserveCapacity(state.stacks.count)
@@ -54,16 +53,22 @@ import WinnelCore
             cache.stackItemsByStackID[stack.id] = members
         }
 
-        let sortedAll = state.items.enumerated().sorted { lhs, rhs in
-            if lhs.element.copiedAt != rhs.element.copiedAt { return lhs.element.copiedAt > rhs.element.copiedAt }
-            let lhsLatest = lhs.element.id == state.lastUserCopyID
-            let rhsLatest = rhs.element.id == state.lastUserCopyID
-            if lhsLatest != rhsLatest { return lhsLatest }
-            if lhs.element.effectiveOccurrenceRevision != rhs.element.effectiveOccurrenceRevision {
-                return lhs.element.effectiveOccurrenceRevision > rhs.element.effectiveOccurrenceRevision
+        // Exclude expired queue-only retained items (`!isRecent && !saved`) from ordinary library
+        // lists, filters, search candidates, and automation access.
+        let eligibleEnumerated = state.items.enumerated().filter {
+            state.isOrdinarilyEligible($0.element, savedIDs: cache.savedIDs)
+        }
+        for (_, item) in eligibleEnumerated {
+            if let tags = item.tags {
+                for tag in tags { tagsSet.insert(tag) }
             }
-            if lhs.offset != rhs.offset { return lhs.offset > rhs.offset }
-            return lhs.element.id.uuidString < rhs.element.id.uuidString
+            if let bundleID = item.source.bundleIdentifier, !bundleID.isEmpty, appsByID[bundleID] == nil {
+                appsByID[bundleID] = item.source.name ?? bundleID
+            }
+        }
+
+        let sortedAll = eligibleEnumerated.sorted { lhs, rhs in
+            LibraryState.isMoreRecent(lhs, than: rhs, lastUserCopyID: state.lastUserCopyID)
         }.map(\.element)
         cache.allSorted = sortedAll
         cache.recentSorted = sortedAll.filter(\.isRecent)

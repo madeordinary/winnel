@@ -131,6 +131,15 @@ import Foundation
         return evicted ? .storedWithEviction : .stored
     }
 
+    func remove(_ id: UUID) {
+        if let removed = entries.removeValue(forKey: id) {
+            totalEstimatedBytes = max(0, totalEstimatedBytes - removed.estimatedBytes)
+        }
+        searchableTextByID.removeValue(forKey: id)
+        plainTextByID.removeValue(forKey: id)
+        explicitURLByID.removeValue(forKey: id)
+    }
+
     func prune(retaining liveIDs: Set<UUID>) {
         guard !entries.isEmpty else { return }
         let stale = entries.keys.filter { !liveIDs.contains($0) }

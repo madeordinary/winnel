@@ -594,4 +594,150 @@ final class CaptureRaceTests: XCTestCase {
         XCTAssertEqual(activeStates.first, true)
         withExtendedLifetime((secretItem, secretProvider)) {}
     }
+
+    @MainActor func testR13SnippetFallbackRechecksLivePermissionAndSettledBoardOnInvalidFinalFlavor() async {
+        // Codex R13 L4 (part 1): Permission transitions between empty primary flavor (`public.utf8-plain-text`)
+        // and fallback (`public.text`) MUST abort BEFORE invoking the fallback provider!
+        final class PerFlavorPermState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            var transitionTo: ClipboardAccessStatus = .denied
+            func nextPermission() -> ClipboardAccessStatus {
+                lock.withLock {
+                    callCount += 1
+                    // Call 1: initial pre-loop check (.allowed)
+                    // Call 2: primary flavor check (.allowed)
+                    // Call 3+: fallback flavor check (revoked!)
+                    return callCount <= 2 ? .allowed : transitionTo
+                }
+            }
+            func reset(to status: ClipboardAccessStatus) {
+                lock.withLock {
+                    callCount = 0
+                    transitionTo = status
+                }
+            }
+        }
+        final class CountingFallbackProvider: NSObject, NSPasteboardItemDataProvider {
+            var utf8Reads = 0
+            var genericReads = 0
+            var onUTF8Read: (() -> Void)?
+            func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                if type.rawValue == "public.utf8-plain-text" {
+                    utf8Reads += 1
+                    onUTF8Read?()
+                    item.setData(Data(), forType: type) // empty primary forces fallback attempt
+                } else if type.rawValue == "public.text" {
+                    genericReads += 1
+                    item.setData(Data("should-not-be-read".utf8), forType: type)
+                }
+            }
+        }
+
+        let permBoardName = "winnel-r13-l4-perm-\(UUID().uuidString)"
+        let permBoard = NSPasteboard(name: .init(permBoardName))
+        defer { permBoard.releaseGlobally() }
+        let permReader = PasteboardSnapshotReader(name: permBoardName)
+
+        let permState = PerFlavorPermState()
+        for revokedStatus in [ClipboardAccessStatus.denied, ClipboardAccessStatus.required] {
+            permState.reset(to: revokedStatus)
+            let provider = CountingFallbackProvider()
+            let item = NSPasteboardItem()
+            XCTAssertTrue(item.setDataProvider(provider, forTypes: [.init("public.utf8-plain-text"), .init("public.text")]))
+            permBoard.clearContents()
+            XCTAssertTrue(permBoard.writeObjects([item]))
+            let expectedCount = permBoard.changeCount
+            let result = await permReader.readPlainTextForSnippet(
+                expectedChangeCount: expectedCount,
+                maxUTF8Bytes: 4_096,
+                preflightPermission: .allowed,
+                beforeDataRead: nil,
+                permissionCheck: { permState.nextPermission() }
+            )
+            XCTAssertEqual(
+                result,
+                revokedStatus == .denied ? .permissionDenied : .permissionRequired,
+                "Revoking live permission after empty primary flavor must return \(revokedStatus)"
+            )
+            XCTAssertEqual(provider.utf8Reads, 1)
+            XCTAssertEqual(provider.genericReads, 0, "Fallback provider must NEVER be invoked after live permission changes to \(revokedStatus)")
+            withExtendedLifetime((item, provider)) {}
+        }
+
+        // Codex R13 L4 (part 2): Final invalid/empty flavor whose provider mutates the board MUST return
+        // `.changed` (never fall through to `.unavailable`!).
+        let changeBoardName = "winnel-r13-l4-change-\(UUID().uuidString)"
+        let changeBoard = NSPasteboard(name: .init(changeBoardName))
+        defer { changeBoard.releaseGlobally() }
+        let changeReader = PasteboardSnapshotReader(name: changeBoardName)
+        final class MutatingInvalidProvider: NSObject, NSPasteboardItemDataProvider {
+            let board: NSPasteboard
+            init(board: NSPasteboard) { self.board = board }
+            func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                item.setData(Data([0xFF, 0xFE]), forType: type) // invalid UTF-8 final flavor
+                board.clearContents()
+                board.setString("newer-copy-during-read", forType: .string)
+            }
+        }
+        let mutatingProvider = MutatingInvalidProvider(board: changeBoard)
+        let mutatingItem = NSPasteboardItem()
+        XCTAssertTrue(mutatingItem.setDataProvider(mutatingProvider, forTypes: [.init("public.utf8-plain-text")]))
+        changeBoard.clearContents()
+        XCTAssertTrue(changeBoard.writeObjects([mutatingItem]))
+        let initialChangeCount = changeBoard.changeCount
+        let changedResult = await changeReader.readPlainTextForSnippet(
+            expectedChangeCount: initialChangeCount,
+            maxUTF8Bytes: 4_096,
+            preflightPermission: .allowed,
+            beforeDataRead: nil,
+            permissionCheck: { .allowed }
+        )
+        XCTAssertEqual(changedResult, .changed, "Board mutation during final invalid flavor read must return .changed, not .unavailable")
+        withExtendedLifetime((mutatingItem, mutatingProvider)) {}
+    }
+
+    @MainActor func testR14PassiveCaptureChecksSettledBoardImmediatelyAfterEveryProviderRead() async {
+        // Codex R14 L7: If a lazy provider mutates the pasteboard while returning oversized (or invalid)
+        // bytes during passive capture, `SnapshotRead.read` MUST immediately return `.skipped(.changed)`
+        // rather than `.skipped(.oversized)` or parsing stale bytes.
+        let boardName = "winnel-r14-l7-\(UUID().uuidString)"
+        let board = NSPasteboard(name: .init(boardName))
+        defer { board.releaseGlobally() }
+        let reader = PasteboardSnapshotReader(name: boardName)
+
+        final class OversizedMutatingProvider: NSObject, NSPasteboardItemDataProvider {
+            let board: NSPasteboard
+            init(board: NSPasteboard) { self.board = board }
+            func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+                // Return bytes exceeding the 64-byte policy limit while mutating the pasteboard!
+                item.setData(Data(repeating: 0x41, count: 256), forType: type)
+                board.clearContents()
+                board.setString("newer-copy-won", forType: .string)
+            }
+        }
+        let provider = OversizedMutatingProvider(board: board)
+        let item = NSPasteboardItem()
+        XCTAssertTrue(item.setDataProvider(provider, forTypes: [.init("public.utf8-plain-text")]))
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+        let initialCount = board.changeCount
+
+        var policy = CapturePolicy()
+        policy.byteLimit = 64
+        let result = await reader.read(
+            policy: policy,
+            source: SourceApplication(bundleIdentifier: "com.example.notes", name: "Notes"),
+            excluded: [],
+            previousForegroundID: nil,
+            expectedChangeCount: initialCount,
+            preflightPermission: .allowed
+        )
+        if case .skipped(let reason) = result {
+            XCTAssertEqual(reason, .changed, "Board change during provider read must return .skipped(.changed) before size admission")
+        } else {
+            XCTFail("Expected .skipped(.changed), got \(result)")
+        }
+        withExtendedLifetime((item, provider)) {}
+    }
 }

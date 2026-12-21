@@ -399,12 +399,16 @@ struct PaletteView: View {
                     ) {
                         model.libraryScope = .stack(stack.id)
                     }
-                    .dropDestination(for: WinnelItemDragID.self) { items, _ in
-                        let ids = items.filter(\.isValidLocalDrag).map(\.itemID)
-                        guard !ids.isEmpty else { return false }
-                        model.addItems(ids, toStack: stack.id)
-                        return true
+                    .onDrop(of: ExternalDropPayloadLoader.acceptedDropTypes, isTargeted: nil) { providers in
+                        model.handleStackDropProviders(providers, intoStackID: stack.id)
                     }
+                }
+                if model.isStackDropLoading {
+                    Button(String(localized: "Cancel Drop", bundle: L10n.bundle)) {
+                        model.cancelStackDropLoads()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
                 }
                 ForEach(model.state.effectiveSmartCollections) { collection in
                     CollectionPillButton(
@@ -463,7 +467,7 @@ struct PaletteView: View {
 
     private struct DaySection: Identifiable { let title: String; let items: [ClipboardItem]; var id: String { title } }
     private var sections: [DaySection] {
-        let hasQuery = !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasQuery = model.hasActivePaletteSearchQuery
         if case .stack = model.libraryScope {
             return model.visibleItems.isEmpty ? [] : [DaySection(title: String(localized: "Stack order", bundle: L10n.bundle), items: model.visibleItems)]
         }
@@ -594,7 +598,7 @@ struct PaletteView: View {
     }
 
     @ViewBuilder private var emptyState: some View {
-        let hasQuery = !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasQuery = model.hasActivePaletteSearchQuery
         if hasQuery && !model.paletteSearchComplete {
             EmptyLibraryView(
                 title: String(localized: "Searching encrypted items…", bundle: L10n.bundle),
@@ -768,6 +772,9 @@ struct PaletteView: View {
                                     if !model.willAutomaticallyCopyAsPlainText(item) {
                                         Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { model.copyItem(item.id, asPlainText: true) }
                                     }
+                                    if model.canCopyAsCodeBlock(item) {
+                                        Button(String(localized: "Copy as Code Block", bundle: L10n.bundle)) { model.copyAsCodeBlock(item.id) }
+                                    }
                                     Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
                                         GroupedTransformMenuItems { transform in model.copyItem(item.id, transform: transform) }
                                     }
@@ -780,6 +787,9 @@ struct PaletteView: View {
                                 Divider()
                                 Button(String(localized: "Edit Note & Tags…", bundle: L10n.bundle)) { annotateTarget = ItemSheetTarget(id: item.id) }
                                 Button(item.isPinned ? String(localized: "Unpin", bundle: L10n.bundle) : String(localized: "Pin", bundle: L10n.bundle)) { togglePin(item) }
+                                if model.effectiveDropShelfEnabled {
+                                    Button(String(localized: "Add to Drop Shelf", bundle: L10n.bundle)) { model.stageLibraryItemsToDropShelf([item.id]) }
+                                }
                                 if !model.state.stacks.isEmpty {
                                     Menu(String(localized: "Add to Stack", bundle: L10n.bundle)) {
                                         ForEach(model.state.stacks) { stack in
@@ -850,6 +860,8 @@ struct PaletteView: View {
             onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
             onCopyAndPin: { model.copyAndPinItem(item.id) },
             onCopyAndDelete: { requestCopyAndDelete(item) },
+            onCopyAsCodeBlock: model.canCopyAsCodeBlock(item) ? { model.copyAsCodeBlock(item.id) } : nil,
+            onAddToDropShelf: model.effectiveDropShelfEnabled ? { model.stageLibraryItemsToDropShelf([item.id]) } : nil,
             onEditAnnotations: { annotateTarget = ItemSheetTarget(id: item.id) },
             stacks: model.state.stacks,
             onAddToStack: { stackID in model.addItems([item.id], toStack: stackID) }
@@ -915,6 +927,8 @@ struct PaletteView: View {
                             thumbnailImage: model.previewThumbnailImage,
                             thumbnailFinished: model.previewThumbnailFinished,
                             linkAction: model.previewLinkAction,
+                            precomputedCodeHighlight: model.previewTargetID == item.id ? model.previewCodeHighlight : nil,
+                            precomputedSafeHTML: model.previewTargetID == item.id ? model.previewSafeHTML : nil,
                             textScale: textScale,
                             recognizedOCRText: model.previewTargetID == item.id ? (model.previewOCRText ?? model.recognizedText(for: item)) : model.recognizedText(for: item),
                             isExtractingOCR: model.ocrExtractingItemID == item.id,
@@ -922,6 +936,7 @@ struct PaletteView: View {
                             onCopyOCRText: item.canRunOCR ? { model.extractTextFromImage(item.id, copyToClipboard: true) } : nil,
                             onSaveOCRAsClip: item.canRunOCR ? { _ in model.saveExtractedOCRTextFromImage(item.id) } : nil,
                             onCopyColorFormat: { format in model.copyColorFormat(item.id, format: format) },
+                            onCopyAsCodeBlock: model.canCopyAsCodeBlock(item) ? { model.copyAsCodeBlock(item.id) } : nil,
                             onOpenLink: { model.openLinkItem(item.id) }
                         )
                     }.font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -979,6 +994,18 @@ struct PaletteView: View {
             closeButton
             Text(footerText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(footerText)
                 .accessibilityLabel(String(localized: "Status: \(footerText)", bundle: L10n.bundle))
+            if let dropFeedback = model.stackDropFeedback, !dropFeedback.isEmpty {
+                Button {
+                    model.clearStackDropFeedback()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(String(localized: "Dismiss notice", bundle: L10n.bundle))
+                .accessibilityLabel(String(localized: "Dismiss stack drop notice", bundle: L10n.bundle))
+            }
             Spacer(minLength: 8)
             if isSnippets {
                 footerButton(String(localized: "New Snippet", bundle: L10n.bundle), key: "") {
@@ -1031,6 +1058,7 @@ struct PaletteView: View {
     }
 
     private var footerText: String {
+        if let dropFeedback = model.stackDropFeedback, !dropFeedback.isEmpty { return dropFeedback }
         if visibleSelectedItems.count > 1 { return String(localized: "\(visibleSelectedItems.count) selected", bundle: L10n.bundle) }
         if !model.status.isEmpty { return model.status }
         return String(localized: "Recent copies kept for \(model.state.settings.retention.label)", bundle: L10n.bundle)
@@ -1101,6 +1129,15 @@ struct PaletteView: View {
             }
         ]
         if single, let item = items.first, model.canCopyPlainText(item) {
+            if model.canCopyAsCodeBlock(item) {
+                list.append(.init(
+                    id: "copy-code-block",
+                    title: String(localized: "Copy as Code Block", bundle: L10n.bundle),
+                    symbol: "curlybraces"
+                ) {
+                    model.copyAsCodeBlock(item.id)
+                })
+            }
             let transformRows: [PaletteAction] = TextTransformGroup.allCases.flatMap { group in
                 TextTransform.transforms(in: group).map { transform in
                     PaletteAction(
@@ -1139,6 +1176,16 @@ struct PaletteView: View {
         })
         list.append(.init(id: "order", title: String(localized: "Review Selection Order…", bundle: L10n.bundle), symbol: "list.number") { present { orderSelection = true } })
         list.append(.init(id: "save", title: String(localized: "Save as Stack…", bundle: L10n.bundle), symbol: "rectangle.stack.badge.plus", shortcut: "⌘S") { present { createStack = true } })
+        if model.effectiveDropShelfEnabled && !items.isEmpty {
+            let ids = items.map(\.id)
+            list.append(.init(
+                id: "add-drop-shelf",
+                title: String(localized: "Add to Drop Shelf", bundle: L10n.bundle),
+                symbol: "tray.and.arrow.down"
+            ) {
+                model.stageLibraryItemsToDropShelf(ids)
+            })
+        }
         for stack in model.state.stacks {
             list.append(.init(id: "add-\(stack.id)", title: String(localized: "Add to “\(stack.name)”", bundle: L10n.bundle), symbol: "plus.rectangle.on.rectangle") { model.addToStack(stack.id) })
         }
@@ -1479,7 +1526,7 @@ struct QueueStatusView: View {
                 }
                 Spacer()
                 if model.directPasteAvailable {
-                    Picker(String(localized: "Queue mode", bundle: L10n.bundle), selection: Binding(get: { queue.mode }, set: { model.queue?.mode = $0; model.queue?.interact(now: Date()) })) { Text(String(localized: "Copy", bundle: L10n.bundle)).tag(ItemAction.copy); Text(String(localized: "Paste", bundle: L10n.bundle)).tag(ItemAction.paste) }.labelsHidden().frame(maxWidth: 100).accessibilityLabel(String(localized: "Queue Copy or Paste mode", bundle: L10n.bundle))
+                    Picker(String(localized: "Queue mode", bundle: L10n.bundle), selection: Binding(get: { queue.mode }, set: { model.setQueueMode($0) })) { Text(String(localized: "Copy", bundle: L10n.bundle)).tag(ItemAction.copy); Text(String(localized: "Paste", bundle: L10n.bundle)).tag(ItemAction.paste) }.labelsHidden().frame(maxWidth: 100).accessibilityLabel(String(localized: "Queue Copy or Paste mode", bundle: L10n.bundle))
                 }
                 Button(String(localized: "Back", bundle: L10n.bundle)) { model.backInQueue() }.disabled(queue.position == 0)
                 Button(queue.mode == .copy ? String(localized: "Copy Next Item", bundle: L10n.bundle) : String(localized: "Paste Next Item", bundle: L10n.bundle)) { model.nextInQueue() }.disabled(queue.current == nil)

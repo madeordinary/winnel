@@ -1046,5 +1046,7 @@ enum HotKeyRegistrationResult: Equatable, Sendable {
         }
     }
 
+    var hasActiveEventHandlerForTesting: Bool { handler != nil }
+
     func shutdown() { unregister(); if let handler { RemoveEventHandler(handler); self.handler = nil } }
 }

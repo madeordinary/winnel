@@ -9,8 +9,23 @@ public struct IngestResult: Equatable, Sendable {
     public let inserted: Bool
     public let removedIDs: Set<UUID>
 }
+public enum ExplicitBatchMember: Sendable {
+    case newItem(ClipboardItem)
+    case existingItem(UUID, requireRecent: Bool = false)
+}
+public struct BatchInsertResult: Equatable, Sendable {
+    public let insertedItemIDs: [UUID]
+    public let stackedItemIDs: [UUID]
+    public let removedIDs: Set<UUID>
+
+    public init(insertedItemIDs: [UUID], stackedItemIDs: [UUID], removedIDs: Set<UUID>) {
+        self.insertedItemIDs = insertedItemIDs
+        self.stackedItemIDs = stackedItemIDs
+        self.removedIDs = removedIDs
+    }
+}
 public struct LibraryState: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
     public var schemaVersion: Int
     public var items: [ClipboardItem]
     public var stacks: [SavedStack]
@@ -39,6 +54,9 @@ public struct LibraryState: Codable, Equatable, Sendable {
             || transformChains != nil
             || smartCollections != nil
             || items.contains(where: { $0.ocrText != nil || $0.ocrStatus != nil })
+    }
+    public var hasWave3PersistentFields: Bool {
+        settings.hasWave3Settings
     }
     public var allTags: [String] { Array(Set(items.flatMap(\.effectiveTags))).sorted() }
     public var allSnippetFolders: [String] { Array(Set(effectiveSnippets.compactMap(\.folder))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending } }
@@ -82,6 +100,18 @@ public struct LibraryState: Codable, Equatable, Sendable {
         if let rules = settings.customIgnoreRules {
             for rule in rules {
                 add(rule.name.utf8.count + rule.pattern.utf8.count + 48)
+            }
+        }
+        if let autoRules = settings.autoStackRules {
+            for rule in autoRules {
+                add(
+                    rule.name.utf8.count
+                        + (rule.sourceBundleID?.utf8.count ?? 0)
+                        + (rule.urlHostSuffix?.utf8.count ?? 0)
+                        + (rule.textContains?.utf8.count ?? 0)
+                        + rule.autoTags.reduce(0) { $0 + $1.utf8.count + 4 }
+                        + 80
+                )
             }
         }
         return total
@@ -140,6 +170,13 @@ public struct LibraryState: Codable, Equatable, Sendable {
                           && $0.createdAt.timeIntervalSinceReferenceDate.isFinite
                           && $0.updatedAt.timeIntervalSinceReferenceDate.isFinite
                   }) else {
+                return false
+            }
+        }
+        if let autoRules = settings.autoStackRules {
+            guard autoRules.count <= AutoStackRule.maxRules,
+                  Set(autoRules.map(\.id)).count == autoRules.count,
+                  autoRules.allSatisfy({ $0.isValidStored }) else {
                 return false
             }
         }
@@ -222,6 +259,21 @@ public struct LibraryState: Codable, Equatable, Sendable {
         }
     }
 
+    /// Sanitizes Wave 3 optional Auto-Stack rules in memory during vault load so invalid or
+    /// malformed rule entries never drop the user into `.unreadable` recovery.
+    public mutating func sanitizeWave3LoadState() {
+        if let rules = settings.autoStackRules {
+            var cleaned: [AutoStackRule] = []
+            var seen = Set<UUID>()
+            for rule in rules where seen.insert(rule.id).inserted {
+                guard let normalized = rule.normalized(), normalized.isValidStored else { continue }
+                cleaned.append(normalized)
+                if cleaned.count >= AutoStackRule.maxRules { break }
+            }
+            settings.autoStackRules = cleaned.isEmpty ? nil : cleaned
+        }
+    }
+
     /// Clears disposable persisted OCR text oldest-first so derived OCR never obstructs
     /// user edits, deletions, or history retention when approaching the manifest or vault ceiling.
     /// Considers ONLY items with actual stored `ocrText` (leaving zero-byte `.verifiedNoText` flags
@@ -232,10 +284,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         let candidateIndices = items.indices
             .filter { items[$0].ocrText != nil }
             .sorted { lhs, rhs in
-                if items[lhs].copiedAt != items[rhs].copiedAt {
-                    return items[lhs].copiedAt < items[rhs].copiedAt
-                }
-                return items[lhs].id.uuidString < items[rhs].id.uuidString
+                Self.isOlder((offset: lhs, element: items[lhs]), than: (offset: rhs, element: items[rhs]), lastUserCopyID: lastUserCopyID)
             }
         var freed = 0
         for idx in candidateIndices {
@@ -296,10 +345,52 @@ public struct LibraryState: Codable, Equatable, Sendable {
     }
     public func isSaved(_ id: UUID) -> Bool { items.contains { $0.id == id && $0.isPinned } || stacks.contains { $0.memberships.contains { $0.itemID == id } } }
     public var managedPayloadBytes: Int { items.reduce(0) { $0 + $1.payloadByteCount } }
-    public var recentItems: [ClipboardItem] { items.filter(\.isRecent).sorted { $0.copiedAt > $1.copiedAt } }
+    /// Deterministic newest-first recency ordering shared across `recentItems`,
+    /// `LibraryIndexCache`, retention eviction, empty-query search, and deduplication.
+    /// Precedence: newer `copiedAt`, optional `lastUserCopyID`, higher `effectiveOccurrenceRevision`,
+    /// later array position (`offset`), and lexicographic UUID tie-break.
+    public static func isMoreRecent(
+        _ lhs: (offset: Int, element: ClipboardItem),
+        than rhs: (offset: Int, element: ClipboardItem),
+        lastUserCopyID: UUID? = nil
+    ) -> Bool {
+        if lhs.element.copiedAt != rhs.element.copiedAt { return lhs.element.copiedAt > rhs.element.copiedAt }
+        if let lastUserCopyID {
+            let lhsLatest = lhs.element.id == lastUserCopyID
+            let rhsLatest = rhs.element.id == lastUserCopyID
+            if lhsLatest != rhsLatest { return lhsLatest }
+        }
+        if lhs.element.effectiveOccurrenceRevision != rhs.element.effectiveOccurrenceRevision {
+            return lhs.element.effectiveOccurrenceRevision > rhs.element.effectiveOccurrenceRevision
+        }
+        if lhs.offset != rhs.offset { return lhs.offset > rhs.offset }
+        return lhs.element.id.uuidString < rhs.element.id.uuidString
+    }
+    /// Strict weak oldest-first ordering matching the exact inverse of `isMoreRecent`.
+    public static func isOlder(
+        _ lhs: (offset: Int, element: ClipboardItem),
+        than rhs: (offset: Int, element: ClipboardItem),
+        lastUserCopyID: UUID? = nil
+    ) -> Bool {
+        isMoreRecent(rhs, than: lhs, lastUserCopyID: lastUserCopyID)
+    }
+    public var recentItems: [ClipboardItem] {
+        items.enumerated()
+            .filter(\.element.isRecent)
+            .sorted { Self.isMoreRecent($0, than: $1, lastUserCopyID: lastUserCopyID) }
+            .map(\.element)
+    }
+    /// All ordinarily eligible items (saved or non-expired recent) ordered deterministically newest-first.
+    public func ordinarilyEligibleItemsSorted(at now: Date? = nil, savedIDs cachedSavedIDs: Set<UUID>? = nil) -> [ClipboardItem] {
+        let saved = cachedSavedIDs ?? self.savedIDs
+        return items.enumerated()
+            .filter { isOrdinarilyEligible($0.element, at: now, savedIDs: saved) }
+            .sorted { Self.isMoreRecent($0, than: $1, lastUserCopyID: lastUserCopyID) }
+            .map(\.element)
+    }
     public func affectedStacks(for id: UUID) -> [SavedStack] { stacks.filter { $0.memberships.contains { $0.itemID == id } } }
     public func search(_ query: String) -> [ClipboardItem] {
-        SearchEngine.search(query: query, items: items, stacks: stacks)
+        SearchEngine.search(query: query, items: items, stacks: stacks, lastUserCopyID: lastUserCopyID)
     }
     public func searchSnippets(_ query: String, folder: String? = nil) -> [SavedSnippet] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -533,7 +624,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         var totalBytes = candidate.managedPayloadBytes
         if totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
             var evictedIDs = Set<UUID>()
-            for item in candidate.items.sorted(by: { $0.copiedAt < $1.copiedAt }) where totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
+            for (_, item) in candidate.items.enumerated().sorted(by: { Self.isOlder($0, than: $1, lastUserCopyID: candidate.lastUserCopyID) }) where totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
                 if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) {
                     evictedIDs.insert(item.id)
                     totalBytes -= item.payloadByteCount
@@ -548,11 +639,11 @@ public struct LibraryState: Codable, Equatable, Sendable {
         guard totalBytes + incoming.payloadByteCount <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
         if candidate.items.count >= 100_000 {
             let excessCount = candidate.items.count - 99_999
-            let victims = candidate.items
-                .filter { !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }
-                .sorted(by: { $0.copiedAt < $1.copiedAt })
+            let victims = candidate.items.enumerated()
+                .filter { !saved.contains($0.element.id) && !sessionRetainedIDs.contains($0.element.id) }
+                .sorted { Self.isOlder($0, than: $1, lastUserCopyID: candidate.lastUserCopyID) }
                 .prefix(excessCount)
-                .map(\.id)
+                .map(\.element.id)
             guard victims.count == excessCount else { throw LibraryError.savedStorageFull }
             let victimSet = Set(victims)
             candidate.items.removeAll { victimSet.contains($0.id) }
@@ -574,15 +665,254 @@ public struct LibraryState: Codable, Equatable, Sendable {
         self = candidate
         return .init(itemID: incoming.id, inserted: true, removedIDs: removed)
     }
-    public mutating func ingest(_ incoming: ClipboardItem, now: Date, sessionRetainedIDs: Set<UUID> = []) throws -> IngestResult {
+
+    /// Atomically inserts a batch of explicit items (and/or adds existing live items) into an
+    /// optional existing Saved Stack, a newly created Saved Stack (`newStackName`), or recent
+    /// history inside one mutation. NEVER updates `lastUserCopyID` and never mutates `self` on failure.
+    public mutating func insertExplicitBatch(
+        _ entries: [ExplicitBatchMember],
+        intoStackID: UUID? = nil,
+        newStackName: String? = nil,
+        now: Date,
+        sessionRetainedIDs: Set<UUID> = []
+    ) throws -> BatchInsertResult {
+        guard !entries.isEmpty else {
+            return BatchInsertResult(insertedItemIDs: [], stackedItemIDs: [], removedIDs: [])
+        }
+        var candidate = self
+        let targetStackID: UUID?
+        if let rawName = newStackName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+            targetStackID = try candidate.createStack(name: rawName, itemIDs: [])
+        } else if let stackID = intoStackID {
+            guard candidate.stacks.contains(where: { $0.id == stackID }) else { throw LibraryError.missingStack }
+            targetStackID = stackID
+        } else {
+            targetStackID = nil
+        }
+        var incomingItems: [ClipboardItem] = []
+        var seenIncomingIDs = Set<UUID>()
+        var existingMembers: [(id: UUID, requireRecent: Bool)] = []
+        for entry in entries {
+            switch entry {
+            case .newItem(let item):
+                guard item.payloadByteCount <= settings.captureByteLimit else { throw LibraryError.captureTooLarge }
+                guard seenIncomingIDs.insert(item.id).inserted,
+                      !candidate.items.contains(where: { $0.id == item.id }) else {
+                    throw LibraryError.invalidAnnotation
+                }
+                incomingItems.append(item)
+            case .existingItem(let id, let requireRecent):
+                existingMembers.append((id: id, requireRecent: requireRecent))
+            }
+        }
+        var removed = candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs)
+        // Re-verify existing live items (and recency when originally staged while recent) after
+        // retention so expired items or recently expired pinned clips cannot be silently resurrected.
+        for member in existingMembers {
+            guard let live = candidate.items.first(where: { $0.id == member.id }) else { throw LibraryError.missingItem }
+            if member.requireRecent && !live.isRecent { throw LibraryError.missingItem }
+        }
+
+        let liveLastUserCopyID: UUID? = candidate.lastUserCopyID.flatMap { lastID in
+            candidate.items.contains(where: { $0.id == lastID }) ? lastID : nil
+        }
+        let liveLastUserCopyWasRecent: Bool = liveLastUserCopyID.flatMap { lastID in
+            candidate.items.first(where: { $0.id == lastID })?.isRecent
+        } ?? false
+
+        var protectedExisting = Set(existingMembers.map(\.id))
+        if let liveLastUserCopyID { protectedExisting.insert(liveLastUserCopyID) }
+        let saved = candidate.savedIDs
+        let addedBytes = incomingItems.reduce(0) { $0 + $1.payloadByteCount }
+        var totalBytes = candidate.managedPayloadBytes
+        if totalBytes + addedBytes > settings.storageByteLimit {
+            var evictedIDs = Set<UUID>()
+            for (_, item) in candidate.items.enumerated().sorted(by: { Self.isOlder($0, than: $1, lastUserCopyID: candidate.lastUserCopyID) }) where totalBytes + addedBytes > settings.storageByteLimit {
+                if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) && !protectedExisting.contains(item.id) {
+                    evictedIDs.insert(item.id)
+                    totalBytes -= item.payloadByteCount
+                }
+            }
+            if !evictedIDs.isEmpty {
+                candidate.items.removeAll { evictedIDs.contains($0.id) }
+                removed.formUnion(evictedIDs)
+                if let last = candidate.lastUserCopyID, evictedIDs.contains(last) { candidate.lastUserCopyID = nil }
+            }
+        }
+        guard totalBytes + addedBytes <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
+
+        if candidate.items.count + incomingItems.count > 100_000 {
+            let excessCount = (candidate.items.count + incomingItems.count) - 100_000
+            let victims = candidate.items.enumerated()
+                .filter { !saved.contains($0.element.id) && !sessionRetainedIDs.contains($0.element.id) && !protectedExisting.contains($0.element.id) }
+                .sorted { Self.isOlder($0, than: $1, lastUserCopyID: candidate.lastUserCopyID) }
+                .prefix(excessCount)
+                .map(\.element.id)
+            guard victims.count == excessCount else { throw LibraryError.savedStorageFull }
+            let victimSet = Set(victims)
+            candidate.items.removeAll { victimSet.contains($0.id) }
+            removed.formUnion(victimSet)
+            if let last = candidate.lastUserCopyID, victimSet.contains(last) { candidate.lastUserCopyID = nil }
+        }
+
+        for item in incomingItems {
+            candidate.items.append(item)
+        }
+        var stackedIDs: [UUID] = []
+        if let stackID = targetStackID, let stackIndex = candidate.stacks.firstIndex(where: { $0.id == stackID }) {
+            for entry in entries {
+                let memberID: UUID
+                switch entry {
+                case .newItem(let item): memberID = item.id
+                case .existingItem(let id, _): memberID = id
+                }
+                if !candidate.stacks[stackIndex].memberships.contains(where: { $0.itemID == memberID }) {
+                    candidate.stacks[stackIndex].memberships.append(StackMembership(itemID: memberID))
+                    stackedIDs.append(memberID)
+                }
+            }
+        } else {
+            // Save to History preserves every existing saved item's original `copiedAt` provenance.
+            // Only an existing clip still within its retention window can be marked recent in place;
+            // restoring an aged-out saved clip must be represented as a separate `.newItem` occurrence
+            // (handled by `LibraryRepository.insertExplicitBatch`) so original copy timestamps and
+            // unpin retention behavior are never rewritten.
+            for member in existingMembers where !member.requireRecent {
+                if let idx = candidate.items.firstIndex(where: { $0.id == member.id }) {
+                    let agedOut = candidate.settings.retention.duration.map { now.timeIntervalSince(candidate.items[idx].copiedAt) >= $0 } ?? false
+                    guard !agedOut else {
+                        throw LibraryError.invalidAnnotation
+                    }
+                    candidate.items[idx].isRecent = true
+                }
+            }
+        }
+        let batchMemberIDs = protectedExisting.union(incomingItems.map(\.id))
+        let batchProtectedIDs = sessionRetainedIDs.union(batchMemberIDs)
+        removed.formUnion(
+            candidate.enforceRetention(
+                now: now,
+                sessionRetainedIDs: batchProtectedIDs,
+                prioritizedRecentIDs: targetStackID == nil ? batchMemberIDs : []
+            )
+        )
+        let liveByID = Dictionary(uniqueKeysWithValues: candidate.items.map { ($0.id, $0) })
+        for item in incomingItems {
+            guard let live = liveByID[item.id] else { throw LibraryError.savedStorageFull }
+            if targetStackID == nil && !live.isRecent { throw LibraryError.savedStorageFull }
+        }
+        for member in existingMembers {
+            guard let live = liveByID[member.id] else { throw LibraryError.savedStorageFull }
+            if targetStackID == nil && !live.isRecent { throw LibraryError.savedStorageFull }
+        }
+        if let expectedLast = liveLastUserCopyID {
+            guard let liveLast = liveByID[expectedLast], candidate.lastUserCopyID == expectedLast else {
+                throw LibraryError.savedStorageFull
+            }
+            if targetStackID == nil && liveLastUserCopyWasRecent && !liveLast.isRecent {
+                throw LibraryError.savedStorageFull
+            }
+        }
+        self = candidate
+        return BatchInsertResult(
+            insertedItemIDs: incomingItems.map(\.id),
+            stackedItemIDs: stackedIDs,
+            removedIDs: removed
+        )
+    }
+
+    private static func applyAutoStack(_ match: AutoStackMatch?, to itemID: UUID, in candidate: inout LibraryState) {
+        guard let match else { return }
+        if let stackIndex = candidate.stacks.firstIndex(where: { $0.id == match.targetStackID }) {
+            if !candidate.stacks[stackIndex].memberships.contains(where: { $0.itemID == itemID }) {
+                candidate.stacks[stackIndex].memberships.append(StackMembership(itemID: itemID))
+            }
+        }
+        guard !match.autoTags.isEmpty, let itemIndex = candidate.items.firstIndex(where: { $0.id == itemID }) else {
+            return
+        }
+        var merged = candidate.items[itemIndex].effectiveTags
+        var seen = Set(merged.map { $0.lowercased() })
+        var currentMetaBytes = candidate.wave1MetadataBytes
+        for tag in match.autoTags {
+            guard merged.count < ClipboardAnnotationPolicy.maxTagsPerItem else { break }
+            let lower = tag.lowercased()
+            guard seen.insert(lower).inserted else { continue }
+            let delta = (merged.isEmpty ? 16 : 0) + tag.utf8.count + 4
+            // Skip auto-tags gracefully in O(1) if adding them would exceed the 4 MiB aggregate metadata cap.
+            guard currentMetaBytes <= ClipboardAnnotationPolicy.maxAggregateMetadataUTF8Bytes - delta else {
+                break
+            }
+            merged.append(tag)
+            currentMetaBytes += delta
+            candidate.items[itemIndex].tags = merged
+        }
+    }
+
+    public mutating func ingest(
+        _ incoming: ClipboardItem,
+        now: Date,
+        sessionRetainedIDs: Set<UUID> = [],
+        autoStackMatch: AutoStackMatch? = nil
+    ) throws -> IngestResult {
         guard incoming.payloadByteCount <= settings.captureByteLimit else { throw LibraryError.captureTooLarge }
         var candidate = self
         var removed = candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs)
-        // Both deduplication modes are scoped strictly to live, unsaved recent entries so
-        // RAM-only privacy is preserved (zero disk writes) and deliberate pins/stacks are never mutated.
+        // Ordinary deduplication modes are scoped strictly to live, unsaved recent entries so
+        // RAM-only privacy is preserved (zero disk writes) and manually curated pins/stacks are
+        // never mutated. Exception: when an active Smart Auto-Stack rule (gated in RAM-only mode
+        // behind `allowAutoStackInRAMOnly`) routes this copy to a target stack that ALREADY
+        // contains a live member with the same fingerprint, refresh that stacked member first so
+        // repeated or alternating-source copies never accumulate permanent duplicate payloads.
         // If `occurrenceRevision` is near Int.max, fall through to inserting a fresh UUID so
         // occurrence identity can never overflow or wrap.
         let saved = candidate.savedIDs
+        if let match = autoStackMatch,
+           let targetStack = candidate.stacks.first(where: { $0.id == match.targetStackID }) {
+            let targetMemberIDs = Set(targetStack.memberships.map(\.itemID))
+            var bestAutoIndex: Int?
+            for idx in candidate.items.indices {
+                let existing = candidate.items[idx]
+                guard targetMemberIDs.contains(existing.id),
+                      existing.fingerprint == incoming.fingerprint,
+                      existing.effectiveOccurrenceRevision < Int.max - 1 else { continue }
+                if let currentBest = bestAutoIndex {
+                    let bestItem = candidate.items[currentBest]
+                    if Self.isMoreRecent((offset: idx, element: existing), than: (offset: currentBest, element: bestItem), lastUserCopyID: candidate.lastUserCopyID) {
+                        bestAutoIndex = idx
+                    }
+                } else {
+                    bestAutoIndex = idx
+                }
+            }
+            if let index = bestAutoIndex {
+                let matchedID = candidate.items[index].id
+                candidate.items[index].copiedAt = incoming.copiedAt
+                candidate.items[index].source = incoming.source
+                candidate.items[index].isRecent = true
+                if candidate.items[index].singleLineDirectPasteEligible == nil {
+                    candidate.items[index].searchText = incoming.searchText
+                    candidate.items[index].searchTextTruncated = incoming.searchTextTruncated
+                    candidate.items[index].explicitURL = incoming.explicitURL
+                    candidate.items[index].singleLineDirectPasteEligible = incoming.singleLineDirectPasteEligible
+                    candidate.items[index].plainTextSingleLineDirectPasteEligible = incoming.plainTextSingleLineDirectPasteEligible
+                    candidate.items[index].hasEmbeddedImage = incoming.hasEmbeddedImage
+                    candidate.items[index].searchTextSynthesized = incoming.searchTextSynthesized
+                } else {
+                    if candidate.items[index].explicitURL == nil { candidate.items[index].explicitURL = incoming.explicitURL }
+                    if candidate.items[index].hasEmbeddedImage == nil { candidate.items[index].hasEmbeddedImage = incoming.hasEmbeddedImage }
+                    if candidate.items[index].searchTextSynthesized == nil { candidate.items[index].searchTextSynthesized = incoming.searchTextSynthesized }
+                }
+                let nextCount = candidate.items[index].effectiveCopyCount < Int.max - 1 ? candidate.items[index].effectiveCopyCount + 1 : Int.max - 1
+                candidate.items[index].copyCount = nextCount
+                candidate.items[index].occurrenceRevision = candidate.items[index].effectiveOccurrenceRevision + 1
+                candidate.lastUserCopyID = matchedID
+                Self.applyAutoStack(autoStackMatch, to: matchedID, in: &candidate)
+                removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
+                self = candidate
+                return .init(itemID: matchedID, inserted: false, removedIDs: removed)
+            }
+        }
         if let previousID = lastUserCopyID,
            !saved.contains(previousID),
            let index = candidate.items.firstIndex(where: { $0.id == previousID && $0.isRecent && $0.fingerprint == incoming.fingerprint }),
@@ -607,6 +937,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
             candidate.items[index].copyCount = nextCount
             candidate.items[index].occurrenceRevision = candidate.items[index].effectiveOccurrenceRevision + 1
             candidate.lastUserCopyID = previousID
+            Self.applyAutoStack(autoStackMatch, to: previousID, in: &candidate)
             removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
             self = candidate
             return .init(itemID: previousID, inserted: false, removedIDs: removed)
@@ -619,8 +950,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
                       existing.effectiveOccurrenceRevision < Int.max - 1 else { continue }
                 if let currentBest = bestIndex {
                     let bestItem = candidate.items[currentBest]
-                    if existing.copiedAt > bestItem.copiedAt
-                        || (existing.copiedAt == bestItem.copiedAt && (existing.effectiveOccurrenceRevision > bestItem.effectiveOccurrenceRevision || idx > currentBest)) {
+                    if Self.isMoreRecent((offset: idx, element: existing), than: (offset: currentBest, element: bestItem), lastUserCopyID: candidate.lastUserCopyID) {
                         bestIndex = idx
                     }
                 } else {
@@ -649,6 +979,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
                 candidate.items[index].copyCount = nextCount
                 candidate.items[index].occurrenceRevision = candidate.items[index].effectiveOccurrenceRevision + 1
                 candidate.lastUserCopyID = matchedID
+                Self.applyAutoStack(autoStackMatch, to: matchedID, in: &candidate)
                 removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
                 self = candidate
                 return .init(itemID: matchedID, inserted: false, removedIDs: removed)
@@ -658,7 +989,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         var totalBytes = candidate.managedPayloadBytes
         if totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
             var evictedIDs = Set<UUID>()
-            for item in candidate.items.sorted(by: { $0.copiedAt < $1.copiedAt }) where totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
+            for (_, item) in candidate.items.enumerated().sorted(by: { Self.isOlder($0, than: $1, lastUserCopyID: candidate.lastUserCopyID) }) where totalBytes + incoming.payloadByteCount > settings.storageByteLimit {
                 if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) {
                     evictedIDs.insert(item.id)
                     totalBytes -= item.payloadByteCount
@@ -673,11 +1004,11 @@ public struct LibraryState: Codable, Equatable, Sendable {
         guard totalBytes + incoming.payloadByteCount <= settings.storageByteLimit else { throw LibraryError.savedStorageFull }
         if candidate.items.count >= 100_000 {
             let excessCount = candidate.items.count - 99_999
-            let victims = candidate.items
-                .filter { !saved.contains($0.id) && !sessionRetainedIDs.contains($0.id) }
-                .sorted(by: { $0.copiedAt < $1.copiedAt })
+            let victims = candidate.items.enumerated()
+                .filter { !saved.contains($0.element.id) && !sessionRetainedIDs.contains($0.element.id) }
+                .sorted { Self.isOlder($0, than: $1, lastUserCopyID: candidate.lastUserCopyID) }
                 .prefix(excessCount)
-                .map(\.id)
+                .map(\.element.id)
             guard victims.count == excessCount else { throw LibraryError.savedStorageFull }
             let victimSet = Set(victims)
             candidate.items.removeAll { victimSet.contains($0.id) }
@@ -686,6 +1017,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         }
         candidate.items.append(incoming)
         candidate.lastUserCopyID = incoming.id
+        Self.applyAutoStack(autoStackMatch, to: incoming.id, in: &candidate)
         removed.formUnion(candidate.enforceRetention(now: now, sessionRetainedIDs: sessionRetainedIDs))
         // Verify the explicitly inserted item actually survived retention (e.g. recentLimit = 1
         // with equal timestamp against an existing user copy) before committing any removals.
@@ -695,26 +1027,38 @@ public struct LibraryState: Codable, Equatable, Sendable {
         self = candidate
         return .init(itemID: incoming.id, inserted: true, removedIDs: removed)
     }
-    @discardableResult public mutating func enforceRetention(now: Date, sessionRetainedIDs: Set<UUID> = [], endingSession: Bool = false) -> Set<UUID> {
+    /// Returns true when `item` is eligible for ordinary library access (All/History views, search,
+    /// automation `search clips`/`copy latest clip`, and Drop Shelf staging): either saved (pinned or
+    /// in a stack) OR a recent clip that has not passed its retention deadline at `now` (when supplied).
+    /// Unsaved clips with `isRecent == false` (retained solely for an active paste queue) are excluded.
+    public func isOrdinarilyEligible(_ item: ClipboardItem, at now: Date? = nil, savedIDs cachedSavedIDs: Set<UUID>? = nil) -> Bool {
+        let saved = cachedSavedIDs ?? self.savedIDs
+        if saved.contains(item.id) { return true }
+        guard item.isRecent else { return false }
+        if let now, let duration = settings.retention.duration, now.timeIntervalSince(item.copiedAt) >= duration {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult public mutating func enforceRetention(now: Date, sessionRetainedIDs: Set<UUID> = [], endingSession: Bool = false, prioritizedRecentIDs: Set<UUID> = []) -> Set<UUID> {
         let saved = savedIDs
         for index in items.indices {
             let expired = settings.retention.duration.map { now.timeIntervalSince(items[index].copiedAt) >= $0 } ?? endingSession
             if expired { items[index].isRecent = false }
         }
-        // Deterministic latest-occurrence ordering on equal timestamps: latest user copy wins,
-        // then higher occurrenceRevision, then later array position (newly appended items).
+        // Deterministic latest-occurrence ordering on equal timestamps: explicit batch members
+        // (when provided) keep priority over unstaged older history, then newer timestamp,
+        // latest user copy, higher occurrenceRevision, and later array position.
         let eligible = items.enumerated()
             .filter { $0.element.isRecent && !saved.contains($0.element.id) }
             .sorted { lhs, rhs in
-                if lhs.element.copiedAt != rhs.element.copiedAt { return lhs.element.copiedAt > rhs.element.copiedAt }
-                let lhsLatest = lhs.element.id == lastUserCopyID
-                let rhsLatest = rhs.element.id == lastUserCopyID
-                if lhsLatest != rhsLatest { return lhsLatest }
-                if lhs.element.effectiveOccurrenceRevision != rhs.element.effectiveOccurrenceRevision {
-                    return lhs.element.effectiveOccurrenceRevision > rhs.element.effectiveOccurrenceRevision
+                if !prioritizedRecentIDs.isEmpty {
+                    let lhsPri = prioritizedRecentIDs.contains(lhs.element.id)
+                    let rhsPri = prioritizedRecentIDs.contains(rhs.element.id)
+                    if lhsPri != rhsPri { return lhsPri }
                 }
-                if lhs.offset != rhs.offset { return lhs.offset > rhs.offset }
-                return lhs.element.id.uuidString < rhs.element.id.uuidString
+                return Self.isMoreRecent(lhs, than: rhs, lastUserCopyID: lastUserCopyID)
             }
             .map(\.element)
         let excess = Set(eligible.dropFirst(max(0, settings.recentLimit)).map(\.id))
@@ -724,7 +1068,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         var totalBytes = managedPayloadBytes
         if totalBytes > settings.storageByteLimit {
             var budgetEvicted = Set<UUID>()
-            for item in items.sorted(by: { $0.copiedAt < $1.copiedAt }) where totalBytes > settings.storageByteLimit {
+            for (_, item) in items.enumerated().sorted(by: { Self.isOlder($0, than: $1, lastUserCopyID: lastUserCopyID) }) where totalBytes > settings.storageByteLimit {
                 if !saved.contains(item.id) && !sessionRetainedIDs.contains(item.id) {
                     budgetEvicted.insert(item.id)
                     totalBytes -= item.payloadByteCount
@@ -792,6 +1136,10 @@ public struct LibraryState: Codable, Equatable, Sendable {
     }
     @discardableResult public mutating func deleteStack(_ id: UUID, now: Date, sessionRetainedIDs: Set<UUID> = []) -> Set<UUID> {
         let ids = affectedItemIDs(stack: id); stacks.removeAll { $0.id == id }
+        if var rules = settings.autoStackRules {
+            rules.removeAll { $0.targetStackID == id }
+            settings.autoStackRules = rules.isEmpty ? nil : rules
+        }
         return reconcileReleased(ids, now: now, sessionRetainedIDs: sessionRetainedIDs)
     }
     private func affectedItemIDs(stack id: UUID) -> [UUID] { stacks.first { $0.id == id }?.memberships.map(\.itemID) ?? [] }
@@ -866,10 +1214,10 @@ public struct LibraryState: Codable, Equatable, Sendable {
     /// RAM-only history keeps unsaved payloads within the session memory budget, oldest first.
     @discardableResult public mutating func trimUnsavedRAM(budget: Int) -> Set<UUID> {
         let saved = savedIDs
-        let unsaved = items.filter { !saved.contains($0.id) }
-        var bytes = unsaved.reduce(0) { $0 + $1.payloadByteCount }
+        let unsavedEnumerated = items.enumerated().filter { !saved.contains($0.element.id) }
+        var bytes = unsavedEnumerated.reduce(0) { $0 + $1.element.payloadByteCount }
         var removed = Set<UUID>()
-        for item in unsaved.sorted(by: { $0.copiedAt < $1.copiedAt }) where bytes > budget {
+        for (_, item) in unsavedEnumerated.sorted(by: { Self.isOlder($0, than: $1, lastUserCopyID: lastUserCopyID) }) where bytes > budget {
             bytes -= item.payloadByteCount; removed.insert(item.id)
         }
         deleteItems(removed)
@@ -902,6 +1250,7 @@ public struct LibraryState: Codable, Equatable, Sendable {
         transformChains = nil
         smartCollections = nil
         settings.customIgnoreRules = nil
+        settings.autoStackRules = nil
         lastUserCopyID = nil
         return ids
     }

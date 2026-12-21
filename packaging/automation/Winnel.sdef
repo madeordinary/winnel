@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Winnel Scripting Dictionary">
+    <suite name="Standard Suite" code="????" description="Common classes and commands for macOS applications.">
+        <class name="application" code="capp" description="The Winnel application.">
+            <cocoa class="NSApplication"/>
+            <property name="name" code="pnam" type="text" access="r" description="The name of the application."/>
+            <property name="version" code="vers" type="text" access="r" description="The version of the application."/>
+        </class>
+    </suite>
+
+    <suite name="Winnel Suite" code="WNLS" description="Consent-gated, 100% local automation commands for Winnel.">
+        <command name="pause capture" code="WNLSpaus" description="Pauses clipboard capture indefinitely or for a specified number of minutes. Requires Capture Control automation consent.">
+            <cocoa class="WinnelPauseCaptureCommand"/>
+            <parameter name="for minutes" code="mins" type="integer" optional="yes" description="Optional number of minutes to pause (1 to 1440). Omit to pause indefinitely until manually resumed.">
+                <cocoa key="minutes"/>
+            </parameter>
+            <result type="text" description="Status confirmation message."/>
+        </command>
+
+        <command name="resume capture" code="WNLSresm" description="Resumes clipboard capture when permitted. Requires Capture Control automation consent and an unlocked library.">
+            <cocoa class="WinnelResumeCaptureCommand"/>
+            <result type="text" description="Status confirmation message."/>
+        </command>
+
+        <command name="save text" code="WNLSsave" description="Explicitly saves UTF-8 text into Winnel without modifying the system clipboard or last-user-copy tracking. Enforces secret ignore rules and a 30-per-minute rate limit. Requires Write automation consent and an unlocked library.">
+            <cocoa class="WinnelSaveTextCommand"/>
+            <direct-parameter type="text" description="The plain text to save as a clip."/>
+            <parameter name="into stack" code="stck" type="text" optional="yes" description="Optional exact name of an existing Saved Stack to add the clip into.">
+                <cocoa key="stackName"/>
+            </parameter>
+            <result type="text" description="The UUID string of the saved clip."/>
+        </command>
+
+        <command name="copy latest clip" code="WNLScpyl" description="Copies the latest available clip in Winnel to the system clipboard with Winnel's self-write marker. Requires Clipboard automation consent and an unlocked library.">
+            <cocoa class="WinnelCopyLatestClipCommand"/>
+            <result type="text" description="The UUID string of the copied clip."/>
+        </command>
+
+        <command name="run snippet" code="WNLSsnip" description="Renders a saved snippet by unique exact title (without interactive prompts) and copies it to the system clipboard. Requires Clipboard automation consent and an unlocked library.">
+            <cocoa class="WinnelRunSnippetCommand"/>
+            <direct-parameter type="text" description="Unique exact title of the saved snippet to render and copy."/>
+            <result type="text" description="The UUID string of the executed snippet."/>
+        </command>
+
+        <command name="search clips" code="WNLSsrch" description="Searches Winnel clips locally and returns a JSON array of matching clip metadata (id, kind, title, preview, isPinned, copiedAt). Requires Read automation consent and an unlocked library.">
+            <cocoa class="WinnelSearchClipsCommand"/>
+            <direct-parameter type="text" description="Search query (supports Winnel Search v2 operators)."/>
+            <parameter name="limit" code="limt" type="integer" optional="yes" description="Maximum number of results to return (1 to 50, default 10).">
+                <cocoa key="limit"/>
+            </parameter>
+            <result type="text" description="JSON array string of matching clip metadata objects."/>
+        </command>
+    </suite>
+</dictionary>

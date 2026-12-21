@@ -16,6 +16,23 @@ test ! -e "$framework/Versions/B/XPCServices"
 sparkle_dirs=(.build/artifacts/*/Sparkle)
 cmp "${sparkle_dirs[0]}/LICENSE" "$winnel_app/Contents/Resources/ThirdPartyLicenses/Sparkle.txt"
 plist="$winnel_app/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print NSAppleScriptEnabled' "$plist")" = true
+test "$(/usr/libexec/PlistBuddy -c 'Print OSAScriptingDefinition' "$plist")" = "Winnel.sdef"
+if /usr/libexec/PlistBuddy -c 'Print NSAppleEventsUsageDescription' "$plist" >/dev/null 2>&1; then
+  echo "Unexpected NSAppleEventsUsageDescription key in Info.plist" >&2; exit 1
+fi
+cmp packaging/automation/Winnel.sdef "$winnel_app/Contents/Resources/Winnel.sdef"
+/usr/bin/xmllint --noout "$winnel_app/Contents/Resources/Winnel.sdef"
+# Compile-only check: verify all 6 .sdef commands resolve cleanly with AppleScript without launching Winnel.
+for stmt in \
+  "tell application \"$winnel_app\" to pause capture for minutes 15" \
+  "tell application \"$winnel_app\" to resume capture" \
+  "tell application \"$winnel_app\" to save text \"hello\" into stack \"Inbox\"" \
+  "tell application \"$winnel_app\" to copy latest clip" \
+  "tell application \"$winnel_app\" to run snippet \"Greeting\"" \
+  "tell application \"$winnel_app\" to search clips \"test\" limit 5"; do
+  /usr/bin/osacompile -o "$winnel_extract/sdef-check.scpt" -e "$stmt"
+done
 test "$(/usr/libexec/PlistBuddy -c 'Print SUPublicEDKey' "$plist")" = "$(tr -d '[:space:]' < scripts/sparkle-public-key.txt)"
 test "$(/usr/libexec/PlistBuddy -c 'Print SUFeedURL' "$plist")" = "https://github.com/madeordinary/winnel/releases/latest/download/appcast.xml"
 for key in SURequireSignedFeed SUVerifyUpdateBeforeExtraction; do test "$(/usr/libexec/PlistBuddy -c "Print $key" "$plist")" = true; done
@@ -33,6 +50,8 @@ fi
 # grep exits 1 only when it read everything and found nothing; a match or a read error fails.
 scan=0; LC_ALL=C grep -rlaE '/Users/|/var/folders/' "$winnel_app" >&2 || scan=$?
 if [ "$scan" != 1 ]; then echo "Local path found in the package, or it could not be read" >&2; exit 1; fi
+sidecar_scan=0; LC_ALL=C grep -laE '/Users/|/var/folders/' build/distribution/SHA256SUMS.txt build/distribution/signature.txt >&2 || sidecar_scan=$?
+if [ "$sidecar_scan" != 1 ]; then echo "Local path found in development distribution sidecars, or they could not be read" >&2; exit 1; fi
 cmp build/Winnel.app/Contents/MacOS/Winnel "$winnel_app/Contents/MacOS/Winnel"
 cmp LICENSE "$winnel_app/Contents/Resources/LICENSE.txt"
 for file in Localizable.strings Localizable.stringsdict; do

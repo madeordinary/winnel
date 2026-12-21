@@ -20,6 +20,50 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// Draft form state for creating a Smart Auto-Stack rule in Settings.
+/// Never silently redirects a deleted target stack to another stack: deleting the chosen stack
+/// clears `targetStackID` to `nil`, sets `targetDeletedNotice = true`, and disables submission
+/// until the user explicitly chooses a live stack.
+struct AutoStackRuleDraftState: Equatable {
+    var name: String = ""
+    var targetStackID: UUID? = nil
+    var kind: ClipKind? = nil
+    var bundleID: String = ""
+    var hostSuffix: String = ""
+    var textContains: String = ""
+    var tags: String = ""
+    var targetDeletedNotice: Bool = false
+
+    mutating func reconcileLiveStacks(_ liveStackIDs: [UUID]) {
+        if let selected = targetStackID, !liveStackIDs.contains(selected) {
+            targetStackID = nil
+            targetDeletedNotice = true
+        }
+    }
+
+    func resolvedTargetStackID(in liveStackIDs: [UUID]) -> UUID? {
+        guard let selected = targetStackID, liveStackIDs.contains(selected) else { return nil }
+        return selected
+    }
+
+    func canSubmit(liveStackIDs: [UUID], isSubmissionPending: Bool) -> Bool {
+        !isSubmissionPending
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && resolvedTargetStackID(in: liveStackIDs) != nil
+    }
+
+    mutating func reset() {
+        name = ""
+        targetStackID = nil
+        kind = nil
+        bundleID = ""
+        hostSuffix = ""
+        textContains = ""
+        tags = ""
+        targetDeletedNotice = false
+    }
+}
+
 /// One Settings tab: a native grouped form. The window hosts one per toolbar tab.
 struct SettingsView: View {
     @ObservedObject var model: AppModel
@@ -31,6 +75,9 @@ struct SettingsView: View {
     @State private var customRulePattern = ""
     @State private var revealCustomRulePatterns = false
     @State private var secretTestInput = ""
+    @State private var autoRuleDraft = AutoStackRuleDraftState()
+    @State private var autoRuleDraftRevision: UInt64 = 0
+    @State private var pendingAutoRuleSubmissionID: UUID? = nil
     @State private var clearing: ClearAction?
     @State private var pendingClearWindow: ClearRecentWindow?
     @State private var pendingRetention: Retention?
@@ -75,6 +122,15 @@ struct SettingsView: View {
             } else {
                 settingsForm
             }
+        }
+        .onChange(of: model.editorInvalidationGeneration) { _, _ in
+            resetAutoRuleDraft()
+        }
+        .onAppear {
+            autoRuleDraft.reconcileLiveStacks(model.state.stacks.map(\.id))
+        }
+        .onChange(of: model.state.stacks.map(\.id)) { _, updatedIDs in
+            autoRuleDraft.reconcileLiveStacks(updatedIDs)
         }
     }
     private var settingsForm: some View {
@@ -163,7 +219,7 @@ struct SettingsView: View {
                             if appName(identifier) != nil { Text(identifier).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
                         }
                         Spacer()
-                        Button { var settings = model.state.settings; settings.excludedBundleIdentifiers.remove(identifier); model.updateSettings(settings) } label: { Image(systemName: "minus.circle") }
+                        Button { model.updateSettings { $0.excludedBundleIdentifiers.remove(identifier) } } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.borderless).accessibilityLabel(String(localized: "Remove exclusion for \(appName(identifier) ?? identifier)", bundle: L10n.bundle))
                     }
                 }
@@ -209,6 +265,110 @@ struct SettingsView: View {
                 Text(String(localized: "Capture rules", bundle: L10n.bundle))
             } footer: {
                 Text(String(localized: "Disabled content types are never requested from the clipboard or saved. Lowering the per-copy size limit applies only to new copies; existing saved items can still be copied.", bundle: L10n.bundle))
+            }
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.state.settings.effectiveAllowAutoStackInRAMOnly },
+                    set: { allow in model.updateSettings { $0.allowAutoStackInRAMOnly = allow ? true : nil } }
+                )) {
+                    Text(String(localized: "Allow auto-stack rules in RAM-only mode", bundle: L10n.bundle))
+                    Text(String(localized: "Off by default. When enabled in RAM-only mode, copies matching a rule are saved encrypted into their target stack.", bundle: L10n.bundle))
+                }
+                let autoRules = model.state.settings.effectiveAutoStackRules
+                if !autoRules.isEmpty {
+                    ForEach(Array(autoRules.enumerated()), id: \.element.id) { index, rule in
+                        HStack(spacing: 8) {
+                            let safeRuleName = WinnelStyle.displayText(rule.name)
+                            Toggle("", isOn: Binding(
+                                get: { rule.isEnabled },
+                                set: { model.toggleAutoStackRule(rule.id, enabled: $0) }
+                            ))
+                            .labelsHidden()
+                            .accessibilityLabel(String(localized: "Enable auto-stack rule \(safeRuleName)", bundle: L10n.bundle))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(safeRuleName).font(.callout.weight(.medium))
+                                Text(autoRuleSummary(rule))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            Button { model.moveAutoStackRule(rule.id, by: -1) } label: { Image(systemName: "arrow.up") }
+                                .buttonStyle(.borderless)
+                                .disabled(index == 0)
+                                .accessibilityLabel(String(localized: "Move \(safeRuleName) up", bundle: L10n.bundle))
+                            Button { model.moveAutoStackRule(rule.id, by: 1) } label: { Image(systemName: "arrow.down") }
+                                .buttonStyle(.borderless)
+                                .disabled(index == autoRules.count - 1)
+                                .accessibilityLabel(String(localized: "Move \(safeRuleName) down", bundle: L10n.bundle))
+                            Button { model.deleteAutoStackRule(rule.id) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(String(localized: "Remove auto-stack rule \(safeRuleName)", bundle: L10n.bundle))
+                        }
+                    }
+                } else {
+                    Text(String(localized: "No smart auto-stack rules configured.", bundle: L10n.bundle))
+                        .foregroundStyle(.secondary)
+                }
+                if model.state.stacks.isEmpty {
+                    Text(String(localized: "Create a saved stack first to route matching copies automatically.", bundle: L10n.bundle))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    let liveStackIDs = model.state.stacks.map(\.id)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField(String(localized: "Rule name", bundle: L10n.bundle), text: $autoRuleDraft.name)
+                            Picker(String(localized: "Target stack", bundle: L10n.bundle), selection: $autoRuleDraft.targetStackID) {
+                                Text(String(localized: "Choose a stack…", bundle: L10n.bundle)).tag(Optional<UUID>.none)
+                                ForEach(model.state.stacks) { stack in
+                                    Text(WinnelStyle.displayText(stack.name)).tag(Optional(stack.id))
+                                }
+                            }
+                            .frame(maxWidth: 180)
+                        }
+                        if autoRuleDraft.targetDeletedNotice {
+                            Text(String(localized: "The previously selected stack was deleted. Choose another stack before adding this rule.", bundle: L10n.bundle))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        HStack(spacing: 8) {
+                            Picker(String(localized: "Type", bundle: L10n.bundle), selection: $autoRuleDraft.kind) {
+                                Text(String(localized: "Any type", bundle: L10n.bundle)).tag(Optional<ClipKind>.none)
+                                ForEach(ClipKind.allCases, id: \.self) { kind in
+                                    Text(kind.label).tag(Optional(kind))
+                                }
+                            }
+                            .frame(maxWidth: 150)
+                            TextField(String(localized: "Source bundle ID (optional)", bundle: L10n.bundle), text: $autoRuleDraft.bundleID)
+                        }
+                        HStack(spacing: 8) {
+                            TextField(String(localized: "URL domain suffix, e.g. github.com", bundle: L10n.bundle), text: $autoRuleDraft.hostSuffix)
+                            TextField(String(localized: "Contains text (optional)", bundle: L10n.bundle), text: $autoRuleDraft.textContains)
+                        }
+                        HStack(spacing: 8) {
+                            TextField(String(localized: "Auto-tags (comma-separated, up to 4)", bundle: L10n.bundle), text: $autoRuleDraft.tags)
+                            Button(String(localized: "Add Auto-Stack Rule", bundle: L10n.bundle)) {
+                                addAutoStackRuleFromForm()
+                            }
+                            .disabled(!autoRuleDraft.canSubmit(liveStackIDs: liveStackIDs, isSubmissionPending: pendingAutoRuleSubmissionID != nil))
+                        }
+                        .onChange(of: autoRuleDraft.name) { _, _ in autoRuleDraftRevision &+= 1 }
+                        .onChange(of: autoRuleDraft.targetStackID) { _, newValue in
+                            if newValue != nil { autoRuleDraft.targetDeletedNotice = false }
+                            autoRuleDraftRevision &+= 1
+                        }
+                        .onChange(of: autoRuleDraft.kind) { _, _ in autoRuleDraftRevision &+= 1 }
+                        .onChange(of: autoRuleDraft.bundleID) { _, _ in autoRuleDraftRevision &+= 1 }
+                        .onChange(of: autoRuleDraft.hostSuffix) { _, _ in autoRuleDraftRevision &+= 1 }
+                        .onChange(of: autoRuleDraft.textContains) { _, _ in autoRuleDraftRevision &+= 1 }
+                        .onChange(of: autoRuleDraft.tags) { _, _ in autoRuleDraftRevision &+= 1 }
+                    }
+                }
+            } header: {
+                Text(String(localized: "Smart Auto-Stack Rules", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "Rules run deterministically on new copies in order from top to bottom. The first matching rule selects the stack; up to 4 auto-tags are combined across matching rules.", bundle: L10n.bundle))
             }
         case .storage:
             Section {
@@ -488,8 +648,102 @@ struct SettingsView: View {
                 Text(String(localized: "Best-effort linear-time pattern filters; use Pause or Ignore Next Copy when handling sensitive secrets. Matched copies are skipped before saving and blocked from {{clipboard}} snippets.", bundle: L10n.bundle))
             }
             Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: Binding(
+                        get: { model.automationControlDisplayEnabled },
+                        set: { enabled in model.updateSettings { $0.automationControlEnabled = enabled ? true : nil } }
+                    )) {
+                        Text(String(localized: "Allow capture control (pause & resume)", bundle: L10n.bundle))
+                        Text(String(localized: "Lets local AppleScript or Shortcuts pause or resume capture. Pausing is allowed even while Winnel is locked.", bundle: L10n.bundle))
+                    }
+                    if model.automationControlPendingJournalCleanup {
+                        HStack(spacing: 8) {
+                            Text(String(localized: "Saved on, but stays disabled until the opt-out journal updates. Turn off to cancel.", bundle: L10n.bundle))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button(String(localized: "Retry", bundle: L10n.bundle)) {
+                                model.retryAutomationJournalReconciliation(for: AutomationRevocationJournal.control)
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .accessibilityLabel(String(localized: "Retry updating capture control opt-out journal", bundle: L10n.bundle))
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: Binding(
+                        get: { model.automationWriteDisplayEnabled },
+                        set: { enabled in model.updateSettings { $0.automationWriteEnabled = enabled ? true : nil } }
+                    )) {
+                        Text(String(localized: "Allow saving text clips (rate-limited)", bundle: L10n.bundle))
+                        Text(String(localized: "Lets local scripts save text clips (max 30/min). Privacy ignore rules are enforced; blocked while locked.", bundle: L10n.bundle))
+                    }
+                    if model.automationWritePendingJournalCleanup {
+                        HStack(spacing: 8) {
+                            Text(String(localized: "Saved on, but stays disabled until the opt-out journal updates. Turn off to cancel.", bundle: L10n.bundle))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button(String(localized: "Retry", bundle: L10n.bundle)) {
+                                model.retryAutomationJournalReconciliation(for: AutomationRevocationJournal.write)
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .accessibilityLabel(String(localized: "Retry updating clip saving opt-out journal", bundle: L10n.bundle))
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: Binding(
+                        get: { model.automationClipboardDisplayEnabled },
+                        set: { enabled in model.updateSettings { $0.automationClipboardEnabled = enabled ? true : nil } }
+                    )) {
+                        Text(String(localized: "Allow clipboard actions (copy latest & run snippet)", bundle: L10n.bundle))
+                        Text(String(localized: "Lets local scripts replace the system clipboard with your latest clip or run a non-interactive snippet (snippets using {{clipboard}} also read eligible plain-text clipboard content under active privacy rules). Blocked while locked.", bundle: L10n.bundle))
+                    }
+                    if model.automationClipboardPendingJournalCleanup {
+                        HStack(spacing: 8) {
+                            Text(String(localized: "Saved on, but stays disabled until the opt-out journal updates. Turn off to cancel.", bundle: L10n.bundle))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button(String(localized: "Retry", bundle: L10n.bundle)) {
+                                model.retryAutomationJournalReconciliation(for: AutomationRevocationJournal.clipboard)
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .accessibilityLabel(String(localized: "Retry updating clipboard actions opt-out journal", bundle: L10n.bundle))
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(isOn: Binding(
+                        get: { model.automationReadDisplayEnabled },
+                        set: { enabled in model.updateSettings { $0.automationReadEnabled = enabled ? true : nil } }
+                    )) {
+                        Text(String(localized: "Allow searching clipboard history", bundle: L10n.bundle))
+                        Text(String(localized: "Lets local scripts query clip metadata and previews. Only enable if you trust local AppleScript callers. Blocked while locked.", bundle: L10n.bundle))
+                    }
+                    if model.automationReadPendingJournalCleanup {
+                        HStack(spacing: 8) {
+                            Text(String(localized: "Saved on, but stays disabled until the opt-out journal updates. Turn off to cancel.", bundle: L10n.bundle))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button(String(localized: "Retry", bundle: L10n.bundle)) {
+                                model.retryAutomationJournalReconciliation(for: AutomationRevocationJournal.read)
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .accessibilityLabel(String(localized: "Retry updating history search opt-out journal", bundle: L10n.bundle))
+                        }
+                    }
+                }
+            } header: {
+                Text(String(localized: "Local Automation (AppleScript / Shortcuts)", bundle: L10n.bundle))
+            } footer: {
+                Text(String(localized: "All automation commands are off by default, run 100% locally via macOS Apple Events, and activate only after settings save. Every content command fails closed while locked, asleep, or in recovery.", bundle: L10n.bundle))
+            }
+            Section {
                 Text(String(localized: "Your library stays on this Mac. Winnel has no account, cloud sync, analytics, AI or automatic crash uploads. Captured payloads, paths, stack names, item notes, tags, local snippets, metadata, search indexes and previews are encrypted at rest with a Keychain key.", bundle: L10n.bundle))
-                Text(String(localized: "Local snippets expand only when you explicitly copy them from Winnel—never by watching your typing in other apps. When a snippet uses {{clipboard}}, it reads plain text only, skips private markers, and requires verified non-excluded capture whenever app exclusions are configured.", bundle: L10n.bundle))
+                Text(String(localized: "Local snippets expand only when you explicitly copy them from Winnel or run a non-interactive snippet through opt-in local automation—never by watching your typing in other apps. When a snippet uses {{clipboard}}, it reads plain text only, skips private markers, and requires verified non-excluded capture whenever app exclusions are configured.", bundle: L10n.bundle))
                 Text(String(localized: "Copy and Paste deliberately replace the system clipboard. Other local apps can observe it. Winnel does not restore an older clipboard later, scrape source pages, fetch remote previews or read arbitrary referenced files. File exports contain references only.", bundle: L10n.bundle))
                 Text(String(localized: "Copies that macOS marks as arriving through Universal Clipboard from your iPhone, iPad or another Mac are not recorded. Winnel asks macOS to keep items it copies for you on this Mac rather than offering them to your other devices.", bundle: L10n.bundle))
                 Text(String(localized: "Unavailable keys or storage failures pause affected work. Winnel never silently stores plaintext or replaces an existing key or library.", bundle: L10n.bundle))
@@ -516,6 +770,17 @@ struct SettingsView: View {
                     get: { model.state.settings.effectiveShowFloatingQueueCard },
                     set: { show in model.updateSettings { $0.showFloatingQueueCard = show } }
                 ))
+                HStack {
+                    Toggle(String(localized: "Enable ephemeral floating Drop Shelf", bundle: L10n.bundle), isOn: Binding(
+                        get: { model.state.settings.effectiveDropShelfEnabled },
+                        set: { enabled in model.updateSettings { $0.dropShelfEnabled = enabled ? nil : false } }
+                    ))
+                    Spacer()
+                    Button(String(localized: "Open Drop Shelf", bundle: L10n.bundle)) {
+                        model.showDropShelf()
+                    }
+                    .disabled(!model.effectiveDropShelfEnabled)
+                }
             } header: {
                 Text(String(localized: "Startup & Interface", bundle: L10n.bundle))
             } footer: {
@@ -533,7 +798,12 @@ struct SettingsView: View {
             }
         }
     }
-    private func setting<Value>(_ keyPath: WritableKeyPath<WinnelCore.Settings, Value>) -> Binding<Value> { Binding(get: { model.state.settings[keyPath: keyPath] }, set: { value in var settings = model.state.settings; settings[keyPath: keyPath] = value; model.updateSettings(settings) }) }
+    private func setting<Value>(_ keyPath: WritableKeyPath<WinnelCore.Settings, Value>) -> Binding<Value> {
+        Binding(
+            get: { model.state.settings[keyPath: keyPath] },
+            set: { value in model.updateSettings { $0[keyPath: keyPath] = value } }
+        )
+    }
     private func captureKindBinding(_ kinds: [ClipKind]) -> Binding<Bool> {
         Binding(
             get: {
@@ -557,7 +827,7 @@ struct SettingsView: View {
         guard retention != model.state.settings.retention else { return }
         if model.itemsRemovedByRetention(retention) > 0 { pendingRetention = retention } else { applyRetention(retention) }
     }
-    private func applyRetention(_ retention: Retention) { var settings = model.state.settings; settings.retention = retention; model.updateSettings(settings) }
+    private func applyRetention(_ retention: Retention) { model.updateSettings { $0.retention = retention } }
     private func requestRecentLimit(_ limit: Int) {
         guard limit != model.state.settings.recentLimit else { return }
         if model.itemsRemovedByRecentLimit(limit) > 0 { pendingRecentLimit = limit } else { applyRecentLimit(limit) }
@@ -574,9 +844,80 @@ struct SettingsView: View {
         guard panel.runModal() == .OK else { return }
         let identifiers = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
         guard !identifiers.isEmpty else { model.status = String(localized: "That app has no bundle identifier to exclude.", bundle: L10n.bundle); return }
-        var settings = model.state.settings; settings.excludedBundleIdentifiers.formUnion(identifiers); model.updateSettings(settings)
+        model.updateSettings { $0.excludedBundleIdentifiers.formUnion(identifiers) }
     }
-    private func addExclusion() { let identifier = exclusion.trimmingCharacters(in: .whitespacesAndNewlines); guard !identifier.isEmpty else { return }; var settings = model.state.settings; settings.excludedBundleIdentifiers.insert(identifier); model.updateSettings(settings); exclusion = "" }
+    private func addExclusion() {
+        let identifier = exclusion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !identifier.isEmpty else { return }
+        model.updateSettings { $0.excludedBundleIdentifiers.insert(identifier) }
+        exclusion = ""
+    }
+    private func resetAutoRuleDraft() {
+        pendingAutoRuleSubmissionID = nil
+        autoRuleDraft.reset()
+    }
+    private func addAutoStackRuleFromForm() {
+        guard pendingAutoRuleSubmissionID == nil else { return }
+        let liveIDs = model.state.stacks.map(\.id)
+        guard let targetStack = autoRuleDraft.resolvedTargetStackID(in: liveIDs) else {
+            autoRuleDraft.reconcileLiveStacks(liveIDs)
+            return
+        }
+        let tags = autoRuleDraft.tags
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let rule = AutoStackRule(
+            name: autoRuleDraft.name,
+            isEnabled: true,
+            sourceBundleID: autoRuleDraft.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : autoRuleDraft.bundleID,
+            kind: autoRuleDraft.kind,
+            urlHostSuffix: autoRuleDraft.hostSuffix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : autoRuleDraft.hostSuffix,
+            textContains: autoRuleDraft.textContains.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : autoRuleDraft.textContains,
+            targetStackID: targetStack,
+            autoTags: tags
+        )
+        let submittedRuleID = rule.id
+        let submittedDraftRev = autoRuleDraftRevision
+        pendingAutoRuleSubmissionID = submittedRuleID
+        let queued = model.addAutoStackRule(rule) { committed in
+            if pendingAutoRuleSubmissionID == submittedRuleID {
+                pendingAutoRuleSubmissionID = nil
+            }
+            if committed && autoRuleDraftRevision == submittedDraftRev {
+                autoRuleDraft.reset()
+            }
+        }
+        if !queued {
+            pendingAutoRuleSubmissionID = nil
+        }
+    }
+    private func autoRuleSummary(_ rule: AutoStackRule) -> String {
+        var parts: [String] = []
+        if let kind = rule.kind { parts.append(kind.label) }
+        if let bundle = rule.sourceBundleID {
+            parts.append(WinnelStyle.displayText(appName(bundle) ?? bundle))
+        }
+        if let host = rule.urlHostSuffix {
+            let safeHost = WinnelStyle.displayText(host)
+            parts.append(String(localized: "host: \(safeHost)", bundle: L10n.bundle))
+        }
+        if let text = rule.textContains {
+            let safeText = WinnelStyle.displayText(text)
+            parts.append(String(localized: "contains \"\(safeText)\"", bundle: L10n.bundle))
+        }
+        let stackName = WinnelStyle.displayText(
+            model.state.stacks.first(where: { $0.id == rule.targetStackID })?.name
+                ?? String(localized: "Missing stack", bundle: L10n.bundle)
+        )
+        let criteria = parts.joined(separator: " · ")
+        var line = String(localized: "\(criteria) → \(stackName)", bundle: L10n.bundle)
+        if !rule.autoTags.isEmpty {
+            let tags = rule.autoTags.map { "#\(WinnelStyle.displayText($0))" }.joined(separator: " ")
+            line += " (\(tags))"
+        }
+        return line
+    }
     private func chooseDirectPasteAllowApp() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.application]; panel.allowsMultipleSelection = true
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true); panel.prompt = String(localized: "Allow", bundle: L10n.bundle); panel.message = String(localized: "Choose apps to allow for Direct Paste.", bundle: L10n.bundle)
@@ -610,7 +951,7 @@ struct SettingsView: View {
     }
     private var clearTitle: String { switch clearing { case .recent: String(localized: "Clear Recent?", bundle: L10n.bundle); case .all: String(localized: "Delete all Winnel data?", bundle: L10n.bundle); case .clipboard: String(localized: "Clear the current system clipboard?", bundle: L10n.bundle); case nil: "" } }
     private var clearButton: String { switch clearing { case .recent: String(localized: "Clear Recent", bundle: L10n.bundle); case .all: String(localized: "Delete All Data", bundle: L10n.bundle); case .clipboard: String(localized: "Clear clipboard", bundle: L10n.bundle); case nil: "" } }
-    private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins, saved stacks and saved snippets remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, notes, tags, stacks, saved snippets, transform chains, smart collections, custom privacy rules, indexes, previews and pending queues from Winnel. Other settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }
+    private var clearMessage: String { switch clearing { case .recent: String(localized: "Clear the recent view and release unsaved content. Pins, saved stacks and saved snippets remain intact.", bundle: L10n.bundle); case .all: String(localized: "Delete all items, notes, tags, stacks, saved snippets, transform chains, smart collections, custom privacy rules, auto-stack rules, indexes, previews and pending queues from Winnel. Other settings may remain. Exports, backups, original files and the system clipboard remain.", bundle: L10n.bundle); case .clipboard: String(localized: "Clear only the clipboard version present when you opened this confirmation. A newer copy will remain untouched.", bundle: L10n.bundle); case nil: "" } }
 }
 
 

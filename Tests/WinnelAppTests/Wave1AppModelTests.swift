@@ -433,7 +433,7 @@ final class Wave1AppModelTests: XCTestCase, @unchecked Sendable {
         let plainSnippetID = UUID()
         let literalOnlySnippetID = UUID()
         let clipSnippetID = UUID()
-        let holdClipSnap = try await repo.ingest(textPayload("Held clip payload"), source: .init(), now: now, sessionIDs: [])
+        let holdClipSnap = try await repo.ingest(textPayload("Held clip payload"), source: .init(), now: Date(), sessionIDs: [])
         let holdClipID = try XCTUnwrap(holdClipSnap.state.items.first?.id)
         let seeded = try await repo.mutate { state in
             state.settings.excludedBundleIdentifiers = ["com.example.secretvault"]

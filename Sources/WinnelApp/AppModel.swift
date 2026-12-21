@@ -1,10 +1,238 @@
 import AppKit
 import Combine
+import CryptoKit
 import ImageIO
 import ServiceManagement
 import WinnelCore
 import WinnelPlatform
 import WinnelStorage
+
+/// Atomic, acknowledged per-vault journal recording ONLY unresolved automation capability opt-out
+/// names (`"control"`, `"write"`, `"clipboard"`, `"read"`) whenever an opt-out settings write is
+/// canceled by Library Lock, sleep, or storage failure before committing to the encrypted manifest.
+///
+/// Stored as a sibling hidden file next to the vault directory (never inside the sealed vault
+/// directory) with mode `0600`, `O_NOFOLLOW`, `fsync` + `F_FULLFSYNC`, atomic POSIX `rename`,
+/// and parent directory `fsync`. Contains zero user content, clipboard data, or vault paths.
+/// Unreadable or corrupted journal state fails closed across all four automation capabilities.
+enum AutomationRevocationJournal {
+    static let control = "control"
+    static let write = "write"
+    static let clipboard = "clipboard"
+    static let read = "read"
+    static let allCapabilities: Set<String> = [control, write, clipboard, read]
+    private static let maxJournalBytes = 4_096
+
+    enum LoadResult: Equatable, Sendable {
+        case loaded(Set<String>)
+        case failed
+    }
+
+    enum PersistenceOutcome: Equatable, Sendable {
+        case succeeded
+        /// Failed strictly before mutating the destination journal path (`unlink`/`rename` did not run).
+        case failedBeforeMutation
+        /// Mutated the destination journal path (`unlink`/`rename` succeeded or file already absent)
+        /// but parent-directory `fsync` failed, so durability of any prior journal entry is no longer guaranteed.
+        case failedAfterMutation
+    }
+
+    private final class HookBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: (@Sendable (_ tmpURL: URL, _ finalURL: URL, _ capabilities: Set<String>) -> Bool)?
+        var value: (@Sendable (_ tmpURL: URL, _ finalURL: URL, _ capabilities: Set<String>) -> Bool)? {
+            get { lock.withLock { handler } }
+            set { lock.withLock { handler = newValue } }
+        }
+    }
+    private final class DirSyncHookBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: (@Sendable (_ finalURL: URL) -> Bool)?
+        var value: (@Sendable (_ finalURL: URL) -> Bool)? {
+            get { lock.withLock { handler } }
+            set { lock.withLock { handler = newValue } }
+        }
+    }
+    private static let testHookBox = HookBox()
+    private static let testDirSyncHookBox = DirSyncHookBox()
+    private static let testUnlinkHookBox = DirSyncHookBox()
+    /// Optional thread-safe test seam invoked after `tmpURL` is flushed and before atomic `rename` to `finalURL`.
+    /// Returning `false` simulates an interrupted or failed persistence write without committing `rename`.
+    static var testBeforeRenameHook: (@Sendable (_ tmpURL: URL, _ finalURL: URL, _ capabilities: Set<String>) -> Bool)? {
+        get { testHookBox.value }
+        set { testHookBox.value = newValue }
+    }
+    /// Optional thread-safe test seam invoked immediately before `unlink` removes an emptied journal file.
+    /// Returning `false` simulates a pre-mutation removal failure (leaving the journal file on disk).
+    static var testBeforeUnlinkHook: (@Sendable (_ finalURL: URL) -> Bool)? {
+        get { testUnlinkHookBox.value }
+        set { testUnlinkHookBox.value = newValue }
+    }
+    /// Optional thread-safe test seam invoked during parent-directory `fsync` (after `unlink`/`rename`).
+    /// Returning `false` simulates a post-mutation directory synchronization failure.
+    static var testSyncParentDirectoryHook: (@Sendable (_ finalURL: URL) -> Bool)? {
+        get { testDirSyncHookBox.value }
+        set { testDirSyncHookBox.value = newValue }
+    }
+
+    static func journalURL(for directory: URL) -> URL {
+        let standardized = directory.standardizedFileURL
+        let parent = standardized.deletingLastPathComponent()
+        let vaultName = standardized.lastPathComponent
+        return parent.appendingPathComponent(".\(vaultName).automation-revocations.json", isDirectory: false)
+    }
+
+    private static func syncParentDirectory(of fileURL: URL) -> Bool {
+        if let hook = testSyncParentDirectoryHook, !hook(fileURL) {
+            return false
+        }
+        let parentPath = fileURL.deletingLastPathComponent().path
+        let dirFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { return false }
+        defer { Darwin.close(dirFD) }
+        return Darwin.fsync(dirFD) == 0
+    }
+
+    static func load(for directory: URL?) -> LoadResult {
+        guard let directory else { return .loaded([]) }
+        let url = journalURL(for: directory)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT ? .loaded([]) : .failed
+        }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= maxJournalBytes else {
+            return .failed
+        }
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buffer = [UInt8](repeating: 0, count: 512)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .failed
+            }
+            if n == 0 { break }
+            if data.count + n > maxJournalBytes { return .failed }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        guard let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return .failed
+        }
+        let set = Set(decoded)
+        guard set.isSubset(of: allCapabilities) else {
+            return .failed
+        }
+        return .loaded(set)
+    }
+
+    private static func persistOutcome(_ capabilities: Set<String>, for directory: URL) -> PersistenceOutcome {
+        let finalURL = journalURL(for: directory)
+        if capabilities.isEmpty {
+            if let hook = testBeforeUnlinkHook, !hook(finalURL) {
+                return .failedBeforeMutation
+            }
+            if Darwin.unlink(finalURL.path) != 0 && errno != ENOENT {
+                return .failedBeforeMutation
+            }
+            return syncParentDirectory(of: finalURL) ? .succeeded : .failedAfterMutation
+        }
+        let sanitized = capabilities.intersection(allCapabilities)
+        guard let data = try? JSONEncoder().encode(Array(sanitized).sorted()) else { return .failedBeforeMutation }
+        let parent = finalURL.deletingLastPathComponent()
+        let tmpURL = parent.appendingPathComponent(".\(directory.standardizedFileURL.lastPathComponent).automation-revocations.tmp.\(UUID().uuidString)", isDirectory: false)
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return .failedBeforeMutation }
+        var renamed = false
+        defer {
+            if !renamed { _ = Darwin.unlink(tmpURL.path) }
+        }
+        let writtenAndSynced: Bool = {
+            defer { Darwin.close(fd) }
+            let wrote = data.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return data.isEmpty }
+                var offset = 0
+                while offset < data.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+            guard wrote else { return false }
+            return Darwin.fsync(fd) == 0 && Darwin.fcntl(fd, F_FULLFSYNC) == 0
+        }()
+        guard writtenAndSynced else { return .failedBeforeMutation }
+        if let hook = testBeforeRenameHook, !hook(tmpURL, finalURL, sanitized) {
+            return .failedBeforeMutation
+        }
+        guard Darwin.rename(tmpURL.path, finalURL.path) == 0 else { return .failedBeforeMutation }
+        renamed = true
+        return syncParentDirectory(of: finalURL) ? .succeeded : .failedAfterMutation
+    }
+
+    @discardableResult
+    static func add(_ capabilities: [String], for directory: URL?) -> Bool {
+        guard let directory, !capabilities.isEmpty else { return true }
+        let existing: Set<String>
+        switch load(for: directory) {
+        case .loaded(let set): existing = set
+        case .failed:
+            // Conservative fail-closed merge: never drop an unreadable prior opt-out.
+            existing = allCapabilities
+        }
+        let next = existing.union(capabilities).intersection(allCapabilities)
+        return persistOutcome(next, for: directory) == .succeeded
+    }
+
+    @discardableResult
+    static func removeWithOutcome(
+        _ capabilities: [String],
+        for directory: URL?,
+        requireSyncWhenAbsent: Bool = true
+    ) -> PersistenceOutcome {
+        guard let directory, !capabilities.isEmpty else { return .succeeded }
+        guard case .loaded(var current) = load(for: directory) else {
+            // Never silently clear an unreadable/corrupted journal via partial removal.
+            return .failedBeforeMutation
+        }
+        let hadTarget = capabilities.contains(where: { current.contains($0) })
+        for cap in capabilities { current.remove(cap) }
+        if !hadTarget {
+            guard requireSyncWhenAbsent else { return .succeeded }
+            // Require successful parent-directory synchronization before accepting an already-empty
+            // or already-updated journal as reconciled (for example after an earlier post-unlink or
+            // post-rename directory fsync failure).
+            return syncParentDirectory(of: journalURL(for: directory)) ? .succeeded : .failedAfterMutation
+        }
+        return persistOutcome(current, for: directory)
+    }
+
+    @discardableResult
+    static func remove(_ capabilities: [String], for directory: URL?, requireSyncWhenAbsent: Bool = false) -> Bool {
+        removeWithOutcome(capabilities, for: directory, requireSyncWhenAbsent: requireSyncWhenAbsent) == .succeeded
+    }
+
+    static func syncDirectory(for directory: URL?) -> Bool {
+        guard let directory else { return true }
+        return syncParentDirectory(of: journalURL(for: directory))
+    }
+
+    @discardableResult
+    static func clear(for directory: URL?) -> Bool {
+        guard let directory else { return true }
+        return persistOutcome([], for: directory) == .succeeded
+    }
+}
 
 enum LibraryScope: Hashable { case recent, pinned, all, snippets, stack(UUID), smartCollection(UUID) }
 /// Central access-state machine for Full Library Lock, strictly independent of `lifecycleSuspended`
@@ -59,9 +287,18 @@ private enum ShortcutSettingsError: Error, Equatable {
 
 private enum SettingsValidationError: Error, Equatable {
     case customRuleLimitExceeded
+    case autoStackRuleLimitExceeded
     case secretPresetLimitExceeded
     case collectionLimitExceeded
     case metadataLimitExceeded
+    case missingAutoStackTarget
+}
+
+private struct AutomationAffirmationIntents {
+    var control = false
+    var write = false
+    var clipboard = false
+    var read = false
 }
 
 /// Captures the full line-preserving explicit OCR result for an image clip so "Save as Clip"
@@ -69,6 +306,7 @@ private enum SettingsValidationError: Error, Equatable {
 struct ExplicitOCRResult: Equatable, Sendable {
     let itemID: UUID
     let fingerprint: String
+    let occurrence: ItemOccurrence
     let text: String
     let truncated: Bool
 }
@@ -120,6 +358,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     private var resetGeneration = 0
     private var recoveryGeneration = 0
     private var captureResumeGeneration = 0
+    private var manualCaptureIntentGeneration: UInt64 = 0
     private var pendingCaptureStopCount = 0
     private static let vaultLockHintDefaultsKey = "org.madeordinary.winnel.vaultLockHint"
     /// Private unpublished authoritative settings used by capture, exclusions, secret rules, and
@@ -145,25 +384,128 @@ struct ExplicitOCRResult: Equatable, Sendable {
     private func rebuildIndexCache() {
         indexCacheGeneration += 1
         indexCache = LibraryIndexCache.build(from: state, revision: appliedRevision)
-        let liveIDs = Set(indexCache.itemsByID.keys)
-        fullTextIndex.prune(retaining: liveIDs)
+        let cacheNow = nowProvider()
+        let eligibleIDs = Set(state.items.filter { isOrdinarilyEligibleStrict($0, at: cacheNow, savedIDs: indexCache.savedIDs) }.map(\.id))
+        fullTextIndex.prune(retaining: eligibleIDs)
         // Do not prune the content-free OCR attempt ledger against the empty redacted lock state;
         // plaintext OCR text is already wiped by `clearCachedTextOnly()`, and unlock prunes expired items.
         if !isLibraryLocked {
             let liveFingerprints = Dictionary(uniqueKeysWithValues: state.items.map { ($0.id, $0.fingerprint) })
             ocrCache.prune(retaining: liveFingerprints)
+            for cachedID in Array(ocrCache.textByID.keys) where !eligibleIDs.contains(cachedID) {
+                _ = ocrCache.removeCachedText(cachedID)
+            }
         }
-        oversizedTruncatedIDs.formIntersection(liveIDs)
+        oversizedTruncatedIDs.formIntersection(eligibleIDs)
         if !attemptedSynthesizedDragOccurrences.isEmpty {
             let liveOccurrences = Set(state.items.map(\.occurrenceToken))
             attemptedSynthesizedDragOccurrences.formIntersection(liveOccurrences)
+        }
+        syncLiveDragAccessGate()
+    }
+
+    private var shouldRedactPublishedState: Bool {
+        isLibraryLocked || (shuttingDown && enforcementSettings.effectiveVaultLockEnabled)
+    }
+
+    /// Evaluates retention duration against committed retention AND any MORE restrictive pending
+    /// retention — never trusting an uncommitted longer retention (e.g. 1h -> 7d) that could roll back.
+    private func effectiveRetentionDurationForEligibility() -> TimeInterval? {
+        if shouldRedactPublishedState {
+            return enforcementSettings.retention.duration
+        }
+        guard let pending = pendingSettings?.retention else {
+            return state.settings.retention.duration
+        }
+        let committed = lastCommittedSettings.retention
+        let committedDur = committed.duration
+        if pending == .ramOnly && committed != .ramOnly {
+            return committedDur
+        }
+        switch (committedDur, pending.duration) {
+        case let (c?, p?): return min(c, p)
+        case let (c?, nil): return c
+        case (nil, let p?): return p
+        case (nil, nil): return nil
+        }
+    }
+
+    /// Centralized ordinary eligibility check against committed retention (plus any stricter pending
+    /// retention) using the model's controllable clock (`nowProvider`).
+    func isOrdinarilyEligibleStrict(_ item: ClipboardItem, at now: Date? = nil, savedIDs cachedSavedIDs: Set<UUID>? = nil) -> Bool {
+        let saved = cachedSavedIDs ?? indexCache.savedIDs
+        if saved.contains(item.id) { return true }
+        guard item.isRecent else { return false }
+        let checkNow = now ?? nowProvider()
+        if let duration = effectiveRetentionDurationForEligibility(),
+           checkNow.timeIntervalSince(item.copiedAt) >= duration {
+            return false
+        }
+        return true
+    }
+
+    /// Synchronizes thread-safe live occurrence & retention-deadline map into `WinnelItemDragID.AccessGate`
+    /// so outstanding ordinary drag providers fail closed on expiry, deletion, mutation, lock, or suspension.
+    private func syncLiveDragAccessGate() {
+        guard !shouldRedactPublishedState, !shuttingDown, !lifecycleSuspended, !isHardRecovery, libraryReady else {
+            WinnelItemDragID.AccessGate.shared.updateLiveItems([:])
+            return
+        }
+        let checkNow = nowProvider()
+        let saved = indexCache.savedIDs
+        let duration = effectiveRetentionDurationForEligibility()
+        var live: [UUID: (occurrence: ItemOccurrence, expiresAt: Date?)] = [:]
+        live.reserveCapacity(state.items.count)
+        for item in state.items where isOrdinarilyEligibleStrict(item, at: checkNow, savedIDs: saved) {
+            let expiresAt: Date? = saved.contains(item.id) ? nil : duration.map { item.copiedAt.addingTimeInterval($0) }
+            live[item.id] = (occurrence: item.occurrenceToken, expiresAt: expiresAt)
+        }
+        WinnelItemDragID.AccessGate.shared.updateLiveItems(live)
+    }
+
+    /// Centralized drag-gate transition: bumps `accessGeneration` (unless disabled), sets the
+    /// unlocked/locked flag, and rebuilds the live-item occurrence/expiry map immediately so
+    /// unchanged snapshots (such as a no-op wake) can never leave `AccessGate` without live entries.
+    private func reopenDragAccessGate(bumpingGeneration: Bool = true) {
+        if bumpingGeneration {
+            accessGeneration &+= 1
+        }
+        let canAuthorize = !shouldRedactPublishedState && !shuttingDown && !lifecycleSuspended && !isHardRecovery && libraryReady
+        if canAuthorize {
+            WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            syncLiveDragAccessGate()
+            if bumpingGeneration && smartCollectionRefreshTask != nil && !editsLocked {
+                refreshSmartCollections()
+            }
+        } else {
+            WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
         }
     }
 
     private func updateSettingsOnly(_ settings: Settings) {
         suppressIndexCacheRebuild = true
-        state.settings = isLibraryLocked ? Self.redactedPresentationState(from: enforcementSettings).settings : settings
+        state.settings = shouldRedactPublishedState ? Self.redactedPresentationState(from: enforcementSettings).settings : settings
         suppressIndexCacheRebuild = false
+        reconcileDropShelfEnablement()
+        syncLiveDragAccessGate()
+        if !shouldRedactPublishedState {
+            let now = nowProvider()
+            let saved = indexCache.savedIDs
+            let eligibleNow = Set(state.items.filter { isOrdinarilyEligibleStrict($0, at: now, savedIDs: saved) }.map(\.id))
+            if !dropShelf.isEmpty {
+                let purged = dropShelf.purgeLibraryItems(
+                    liveItemsByID: indexCache.itemsByID,
+                    isEligible: { [self] item in
+                        isOrdinarilyEligibleStrict(item, at: now, savedIDs: saved)
+                    }
+                )
+                if purged > 0 {
+                    dropShelfGeneration &+= 1
+                }
+            }
+            pruneExpiredOrdinaryPresentationState(eligibleIDs: eligibleNow, liveStackIDs: Set(indexCache.stacksByID.keys))
+        }
+        syncDropShelfDragGate()
     }
     @Published var searchQuery = "" {
         didSet {
@@ -310,6 +652,118 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
     }
     @Published private(set) var lastCopiedItemID: UUID?
+    @Published private(set) var dropShelf = DropShelfState()
+    @Published private(set) var dropShelfSaving = false
+    @Published private(set) var isDropShelfLoading = false
+    @Published private(set) var isStackDropLoading = false
+    @Published private(set) var dropShelfFeedback: String?
+    @Published private(set) var stackDropFeedback: String?
+    /// Content-free indicator surfaced on locked surfaces / quit confirmation when an automation
+    /// privacy opt-out could not yet be written to either the sibling journal or encrypted manifest.
+    @Published private(set) var hasUnpersistedAutomationOptOut = false
+    /// Authoritative single decision computed at the end of `shutdown()` (after any pre-alert lock
+    /// retry) indicating whether termination requires explicit user confirmation vs already finalized.
+    private(set) var shutdownNeedsQuitConfirmation = false
+    private var settingStackDropFeedback = false
+    private let dropShelfBatchLedger = BatchRAMByteLedger(maxBytes: DropShelfState.maxTotalSerializedBytes)
+    private(set) var lastStackDropBatchLedgerForTesting: BatchRAMByteLedger?
+    private(set) var dropShelfGeneration: UInt64 = 0
+    private var dropShelfLoadTasks: [UUID: Task<Void, Never>] = [:]
+    private var dropShelfPendingRequests: [UUID: [ExternalDropPayloadLoader.SynchronousDropRequest]] = [:]
+    private var settlingDropShelfTasks: [UUID: Task<Void, Never>] = [:]
+    private var stackDropLoadTasks: [UUID: Task<Void, Never>] = [:]
+    private var stackDropPendingRequests: [UUID: [ExternalDropPayloadLoader.SynchronousDropRequest]] = [:]
+    private var explicitStackDropCancelIDs: Set<UUID> = []
+    private var stackDropInFlight = false
+    private var lastDropShelfEnabled = true
+    private var pendingUserDisableCaptureCount = 0
+    private var automationPauseInFlight = false
+    private var automationSearchInFlight = false
+    private var automationSaveInFlight = false
+    private var automationJournalUnreadable = false
+    private var automationJournalFailedCapabilities: Set<String> = []
+    private var automationJournalConfirmedCapabilities: Set<String> = []
+    /// Capabilities loaded from an existing sibling opt-out journal on disk whose parent-directory
+    /// `fsync` has NOT yet been positively confirmed in this process. Immediately effective as
+    /// fail-closed revocations, but NOT treated as durably confirmed until `syncDirectory` succeeds.
+    private var automationJournalHydratedUnconfirmedCapabilities: Set<String> = []
+    /// Tracks automation capabilities whose OFF manifest rename is visible in VFS/memory while
+    /// vault-directory `fsync` has not yet been confirmed durable (preventing premature journal
+    /// removal or silent quit without confirmation).
+    private var automationManifestDurabilityUnconfirmedCapabilities: Set<String> = []
+    /// Committed repository revision at which each unconfirmed OFF manifest rename occurred;
+    /// only a confirmed durable commit or explicit directory sync at `>= rev` may discharge it.
+    private var unconfirmedManifestRevisionByCapability: [String: Int] = [:]
+    /// True whenever the repository has reported an unsynchronized vault-directory manifest rename
+    /// (`snapshot.manifestDirSyncPending` / `manifestDurabilityUnconfirmed`) that has not yet been
+    /// positively confirmed by a later durable commit or explicit `confirmManifestDirectorySynced()`.
+    private var vaultManifestDirSyncPending = false
+    /// Highest repository revision for which vault-directory synchronization has been positively
+    /// confirmed in this process.
+    private var lastConfirmedVaultDirSyncRevision = -1
+    /// Highest repository revision for which an unsynchronized vault-directory rename was observed.
+    private var lastUnconfirmedVaultDirSyncRevision = -1
+    /// True once vault-directory synchronization has been positively confirmed in this process
+    /// (via a durable commit or explicit `confirmManifestDirectorySynced()`). Prevents fresh
+    /// startup reconciliation from discarding a sibling opt-out journal before confirming directory durability.
+    private var startupVaultDirSyncConfirmed = false
+    /// Protective pause restoration obligation retained whenever a post-commit automation Resume
+    /// fails (sleep, lock, consent loss, permission denial, or compensating storage failure) until
+    /// persisted durably on disk or superseded by an explicit user capture action.
+    private struct PendingPauseRestoration: Equatable {
+        let capturePaused: Bool?
+        let pauseUntil: Date?
+        let wasExplicitPause: Bool
+        let manualIntentGen: UInt64
+    }
+    private var pendingPauseRestoration: PendingPauseRestoration? = nil
+    @Published private(set) var hasUnpersistedPauseRestoration = false
+    private var inFlightPauseRestorationTask: Task<Void, Never>? = nil
+    private var inFlightWakeSuspensionGen: Int? = nil
+    private var activeWakeTask: Task<Void, Never>? = nil
+    var onExportModalPresentedForTesting: (@MainActor @Sendable () -> Void)?
+    var beforeSmartCollectionComputeForTesting: (@Sendable () async -> Void)?
+    var beforeUnlockCleanupForTesting: (@Sendable () async -> Void)?
+    var idleLockTimerIsValidForTesting: Bool { idleLockTimer?.isValid == true }
+    /// Plaintext export staging URLs whose removal failed after cancellation or error; retained for
+    /// bounded automatic retry during maintenance, wake, unlock, and shutdown.
+    private var pendingExportStagingCleanupURLs: Set<URL> = []
+    @Published private(set) var hasPendingExportStagingCleanup = false
+    private var exportModalExpiryTimer: Timer?
+    var runExportConfirmationModalInTests = false
+    var pendingExportStagingCleanupCountForTesting: Int { pendingExportStagingCleanupURLs.count }
+    /// Backoff state for background `tick()` journal reconciliation so persistent filesystem errors
+    /// do not hammer `F_FULLFSYNC` on `@MainActor` every 30 seconds.
+    private var nextJournalReconcileAttemptAt: Date = .distantPast
+    private var journalReconcileFailureStreak = 0
+    /// Tracks capabilities whose affirmative ON write committed to the encrypted manifest, while
+    /// removing their stale opt-out entry from `AutomationRevocationJournal` failed. Stored with
+    /// the committing `settingsGeneration` so any newer OFF request invalidates stale removal
+    /// retries immediately and unrelated settings edits never undo the committed ON state.
+    private var automationJournalRemovalFailedGen: [String: Int] = [:]
+    /// Latest `settingsGeneration` that explicitly opted out or affirmatively enabled each capability,
+    /// preventing out-of-order completion hooks (e.g. an older OFF resuming after a newer ON) from
+    /// mutating newer journal bookkeeping.
+    private var automationControlLatestMutationGen = 0
+    private var automationWriteLatestMutationGen = 0
+    private var automationClipboardLatestMutationGen = 0
+    private var automationReadLatestMutationGen = 0
+    var onObscureForShutdown: (() -> Void)?
+    private var automationControlGeneration: UInt64 = 0
+    private var automationWriteGeneration: UInt64 = 0
+    private var automationClipboardGeneration: UInt64 = 0
+    private var automationReadGeneration: UInt64 = 0
+    private var automationControlRevokedAtSettingsGen: Int? = nil
+    private var automationWriteRevokedAtSettingsGen: Int? = nil
+    private var automationClipboardRevokedAtSettingsGen: Int? = nil
+    private var automationReadRevokedAtSettingsGen: Int? = nil
+    private var lastAutomationControlAuthorized = false
+    private var lastAutomationWriteAuthorized = false
+    private var lastAutomationClipboardAuthorized = false
+    private var lastAutomationReadAuthorized = false
+    private enum AutomationBlockedError: Error { case captureDisabled, permissionUnavailable }
+    var onShowDropShelf: (() -> Void)?
+    var onHideDropShelf: (() -> Void)?
     @Published var palettePopoverActive = false
     private var copiedBadgeTask: Task<Void, Never>?
     private var copiedSnippetBadgeTask: Task<Void, Never>?
@@ -326,7 +780,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
     }
     @Published var selectionOrder: [UUID] = []
     @Published var queue: PasteQueue? { didSet { scheduleQueueExpiry() } }
-    @Published var status = String(localized: "Capture is off. Enable it when you are ready.", bundle: L10n.bundle)
+    @Published var status = String(localized: "Capture is off. Enable it when you are ready.", bundle: L10n.bundle) {
+        didSet {
+            if !settingStackDropFeedback, !status.isEmpty, let existing = stackDropFeedback, status != existing {
+                stackDropFeedback = nil
+            }
+        }
+    }
     @Published var recoveryMessage: String? {
         didSet {
             if recoveryMessage != oldValue { recoveryGeneration += 1 }
@@ -374,6 +834,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
     @Published private(set) var previewThumbnailImage: NSImage?
     @Published private(set) var previewThumbnailFinished = false
     @Published private(set) var previewLinkAction: PreviewLinkAction?
+    @Published private(set) var previewCodeHighlight: CodeHighlightResult?
+    @Published private(set) var previewSafeHTML: SafeHTMLPreviewResult?
     /// Bounded RAM-only LRU cache of decoded card thumbnails (never written unencrypted to disk).
     @Published private(set) var cardThumbnails: [UUID: NSImage] = [:]
     private var cardThumbnailBytes: [UUID: Int] = [:]
@@ -446,6 +908,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     private var repository: LibraryRepository?
     private let performanceFixture: PerformanceFixtureSeed?
     private var vaultDirectory: URL?
+    private var revocationJournalDirectory: URL? { vaultDirectory ?? repository?.directory }
     private var paletteTarget: WinnelPlatform.PasteTarget?
     /// Live display name of the validated frontmost app captured on palette open; immediately
     /// reverts to `nil` if focus leaves or the target AX element invalidates.
@@ -534,8 +997,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
     private var activeCombinationStackID: UUID?
     private var activeCombinationItemIDs: Set<UUID> = []
     private var activeCombinationOrderedItemIDs: [UUID] = []
+    private var activeCombinationOccurrences: [UUID: ItemOccurrence] = [:]
+    let nowProvider: () -> Date
+    var beforeExportPublishForTesting: (@Sendable () async -> Void)?
     private var activeExportStackID: UUID?
     private var activeExportItemIDs: Set<UUID> = []
+    private var activeExportOccurrences: [UUID: ItemOccurrence] = [:]
     private var activeExportModalAlert: NSAlert?
     private var activeExportModalPreviewView: NSTextView?
     private weak var lastAbortedModalWindow: NSWindow?
@@ -561,8 +1028,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if enforcementSettings.effectiveVaultLockEnabled && !isLibraryLocked {
                 enterLockedState(pausingCapture: false)
             } else {
+                _ = retryPendingAutomationJournalWritesIfNeeded()
                 deviceAuthenticator.cancelActiveAuthentication()
                 authGeneration &+= 1
+                clearDropShelfForLifecycle(hidePanel: true)
+                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
                 invalidateOpenEditorsForLifecycle()
                 invalidateContentOperations()
             }
@@ -611,7 +1081,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
         fullTextIndex: FullTextSearchIndex = FullTextSearchIndex(),
         textRecognizer: any TextRecognizing = VisionTextRecognizer(),
         deviceAuthenticator: any DeviceAuthenticating = LAContextDeviceAuthenticator(),
-        shouldDeferBackgroundOCR: @escaping () -> Bool = { VisionTextRecognizer.shouldDeferBackgroundWork() }
+        shouldDeferBackgroundOCR: @escaping () -> Bool = { VisionTextRecognizer.shouldDeferBackgroundWork() },
+        nowProvider: @escaping () -> Date = { Date() }
     ) {
         precondition(performanceFixture == nil || (fixtureMode && pasteboard?.name.rawValue.hasPrefix("org.madeordinary.winnel.performance.") == true), "Performance data requires its isolated named pasteboard")
         precondition(!fixtureRecovery || (fixtureMode && repository == nil && pasteboard == nil && performanceFixture == nil), "Recovery testing requires its generated temporary vault and named pasteboard")
@@ -619,6 +1090,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         self.textRecognizer = textRecognizer
         self.deviceAuthenticator = deviceAuthenticator
         self.shouldDeferBackgroundOCR = shouldDeferBackgroundOCR
+        self.nowProvider = nowProvider
         self.performanceFixture = performanceFixture
         self.fixtureMode = fixtureMode
         self.fixtureRecovery = fixtureRecovery
@@ -641,12 +1113,21 @@ struct ExplicitOCRResult: Equatable, Sendable {
         pasteboardService = PasteboardService(pasteboard: pasteboard ?? (fixtureMode ? NSPasteboard(name: .init(fixtureBoard)) : .general))
         clipboardAccessStatus = pasteboardService.permissionStatus
         WinnelItemDragID.AccessGate.shared.update(unlocked: !self.isLibraryLocked, generation: self.accessGeneration)
+        hydrateAutomationRevocations(for: self.revocationJournalDirectory)
+    }
+    var hasActivePaletteSearchQuery: Bool {
+        !SearchQuery.parse(searchQuery).isEmpty
+    }
+    var hasActiveLibrarySearchQuery: Bool {
+        !SearchQuery.parse(librarySearchQuery).isEmpty
     }
     var visibleItems: [ClipboardItem] {
         guard !isLibraryLocked else { return [] }
         if libraryScope == .snippets { return [] }
         var items: [ClipboardItem]
-        let hasQuery = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasQuery = hasActivePaletteSearchQuery
+        let filterNow = nowProvider()
+        let filterSaved = indexCache.savedIDs
         if hasQuery {
             if case .stack(let stackID) = libraryScope, let stackMembers = indexCache.stackItemsByStackID[stackID] {
                 let matched = Set(searchResults.map(\.id))
@@ -654,20 +1135,22 @@ struct ExplicitOCRResult: Equatable, Sendable {
             } else if case .smartCollection(let colID) = libraryScope {
                 let colItems = itemsForSmartCollection(colID)
                 let matched = Set(searchResults.map(\.id))
-                items = colItems.filter { matched.contains($0.id) }
+                items = colItems.filter { matched.contains($0.id) && isOrdinarilyEligibleStrict($0, at: filterNow, savedIDs: filterSaved) }
             } else {
-                items = searchResults
+                items = searchResults.filter { isOrdinarilyEligibleStrict($0, at: filterNow, savedIDs: filterSaved) }
             }
         } else {
             switch libraryScope {
-            case .recent: items = indexCache.recentSorted
+            case .recent:
+                items = indexCache.recentSorted.filter { isOrdinarilyEligibleStrict($0, at: filterNow, savedIDs: filterSaved) }
             case .pinned: items = indexCache.pinnedSorted
-            case .all: items = indexCache.allSorted
+            case .all:
+                items = indexCache.allSorted.filter { isOrdinarilyEligibleStrict($0, at: filterNow, savedIDs: filterSaved) }
             case .snippets: items = []
             case .stack(let stackID):
-                items = indexCache.stackItemsByStackID[stackID] ?? indexCache.recentSorted
+                items = indexCache.stackItemsByStackID[stackID] ?? indexCache.recentSorted.filter { isOrdinarilyEligibleStrict($0, at: filterNow, savedIDs: filterSaved) }
             case .smartCollection(let colID):
-                items = itemsForSmartCollection(colID)
+                items = itemsForSmartCollection(colID).filter { isOrdinarilyEligibleStrict($0, at: filterNow, savedIDs: filterSaved) }
             }
         }
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
@@ -679,7 +1162,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     /// used to offer an inline "Search All Items (N)" pivot when a narrower scope has 0 matches.
     var paletteAllScopeMatchCount: Int {
         guard libraryScope != .all, libraryScope != .snippets,
-              !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+              hasActivePaletteSearchQuery else { return 0 }
         var items = searchResults
         if let kindFilter { items = items.filter { $0.kind == kindFilter } }
         if let sourceAppFilter { items = items.filter { $0.source.bundleIdentifier == sourceAppFilter } }
@@ -710,8 +1193,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
         return state.lastUserCopyID.flatMap { indexCache.itemsByID[$0] }
     }
     func dragPayload(for item: ClipboardItem) -> WinnelItemDragID {
-        guard !isLibraryLocked else {
-            return WinnelItemDragID(itemID: item.id, accessGeneration: 0, outboundUTF8: nil, outboundURLData: nil)
+        guard !shouldRedactPublishedState, !shuttingDown, !lifecycleSuspended,
+              isOrdinarilyEligibleStrict(item) else {
+            return WinnelItemDragID(
+                itemID: item.id,
+                accessGeneration: WinnelItemDragID.AccessGate.deniedGenerationSentinel,
+                outboundUTF8: nil,
+                outboundURLData: nil
+            )
         }
         return WinnelItemDragID(
             item: item,
@@ -792,6 +1281,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 provider = KeychainVaultKeyProvider(service: "\(namespace).storage")
             }
             vaultDirectory = directory
+            hydrateAutomationRevocations(for: directory)
             let repo = try LibraryRepository(directory: directory, provider: provider)
             repository = repo
             let snapshot = try await repo.load(now: Date())
@@ -801,15 +1291,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if snapshot.state.settings.effectiveVaultLockEnabled {
                 accessState = .locked
                 isLibraryLocked = true
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+                reopenDragAccessGate()
             } else {
                 accessState = .unlocked
                 isLibraryLocked = false
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+                reopenDragAccessGate()
             }
             apply(snapshot)
+            reopenDragAccessGate(bumpingGeneration: false)
             onSettingsChanged?(enforcementSettings)
             onUpdatePreference?(enforcementSettings.updateChecksEnabled)
             if isLibraryLocked {
@@ -832,7 +1321,10 @@ struct ExplicitOCRResult: Equatable, Sendable {
             } else {
                 resumeIfPermitted()
             }
+            await confirmHydratedJournalDirectorySyncedIfNeeded()
+            _ = await confirmStartupVaultDirSyncForJournalIfNeeded(using: repo)
             if !isLibraryLocked {
+                reconcilePendingAutomationRevocationsIfPossible()
                 scheduleLegacyURLMetadataBackfillIfNeeded()
                 scheduleBackgroundOCRIfNeeded()
                 resetIdleLockTimer()
@@ -848,17 +1340,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if transition.snapshot.state.settings.effectiveVaultLockEnabled {
                 accessState = .locked
                 isLibraryLocked = true
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+                reopenDragAccessGate()
             } else {
                 accessState = .unlocked
                 isLibraryLocked = false
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+                reopenDragAccessGate()
             }
             var presentationSnapshot = transition.snapshot
             _ = presentationSnapshot.state.enforceRetention(now: Date(), sessionRetainedIDs: [])
             apply(presentationSnapshot)
+            reopenDragAccessGate(bumpingGeneration: false)
             onSettingsChanged?(enforcementSettings)
             onUpdatePreference?(enforcementSettings.updateChecksEnabled)
             if isLibraryLocked { onLockStateChanged?(true) }
@@ -869,9 +1360,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if fixtureRecovery { status = String(localized: "Synthetic recovery fixture: the in-memory key is temporarily unavailable. Retry releases only this fixture key. Capture is off.", bundle: L10n.bundle) }
         }
         if retentionTimer == nil {
-            retentionTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.tick() }
             }
+            RunLoop.main.add(timer, forMode: .common)
+            retentionTimer = timer
         }
     }
     /// Only the isolated performance mode calls this. It measures the production
@@ -887,6 +1380,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         editorInvalidationGeneration += 1
         mutationAuthorizationGeneration += 1
         pendingRemoveLastCaptureApproval = nil
+        cancelStackDropLoads(explicitUserAction: false)
         if !forShutdown {
             nonShutdownLifecycleGeneration += 1
         }
@@ -896,14 +1390,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
     ///   images keep their cached OCR and `rebuildIndexCache()` prunes only deleted IDs.
     /// - `clearOCRAttempts`: when `true` (Reset / Delete All Data / Shutdown), also clears the
     ///   content-free attempt ledger; lock/sleep/fail preserve it so wake does not re-scan images.
-    private func invalidateContentOperations(clearOCRCache: Bool = true, clearOCRAttempts: Bool = false) {
+    private func invalidateContentOperations(clearOCRCache: Bool = true, clearOCRAttempts: Bool = false, cancelDrops: Bool = true) {
         contentGeneration += 1; queueGeneration += 1; queueDispatchPending = false
         previewGeneration += 1; combinationGeneration += 1; combinationLoading = false
         exportGeneration += 1
         activeQueuePreparationStackID = nil; activeQueuePreparationIDs.removeAll()
         combinationToken = nil
         activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll()
-        activeExportStackID = nil; activeExportItemIDs.removeAll()
+        activeExportStackID = nil; activeExportItemIDs.removeAll(); activeExportOccurrences.removeAll()
         dismissActiveExportModal()
         for task in contentTasks.values { task.cancel() }
         clipboardCancellationGeneration += 1
@@ -920,7 +1414,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
         queueDispatchGeneration += 1
         queueDispatchPending = false
         queue?.cancel(); queue = nil
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewOCRText = nil; explicitOCRResult = nil; combinationPreview = ""
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewCodeHighlight = nil; previewSafeHTML = nil; previewOCRText = nil; explicitOCRResult = nil; combinationPreview = ""
+        if cancelDrops {
+            dropShelfFeedback = nil
+            stackDropFeedback = nil
+            cancelDropShelfLoads()
+            cancelStackDropLoads(explicitUserAction: false)
+        }
         clearCardThumbnails()
         copiedBadgeTask?.cancel(); lastCopiedItemID = nil
         copiedSnippetBadgeTask?.cancel(); lastCopiedSnippetID = nil
@@ -955,7 +1455,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     private func clearPreviewState() {
         previewGeneration += 1
         contentSlots[.preview]?.task.cancel()
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewOCRText = nil; explicitOCRResult = nil; previewTargetID = nil
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewCodeHighlight = nil; previewSafeHTML = nil; previewOCRText = nil; explicitOCRResult = nil; previewTargetID = nil
     }
     private func clearCardThumbnails() {
         contentSlots[.cardThumbnails]?.task.cancel()
@@ -1006,6 +1506,18 @@ struct ExplicitOCRResult: Equatable, Sendable {
             return result
         } onCancel: { task.cancel() }
     }
+    private func detachedAsyncContent<T: Sendable>(_ action: @escaping @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached {
+            try Task.checkCancellation()
+            return try await action()
+        }
+        return try await withTaskCancellationHandler {
+            let result = try await task.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: { task.cancel() }
+    }
     // Joins tracked work during deterministic fixture verification without polling/sleeps.
     func waitForContentOperations() async {
         let tasks = Array(contentTasks.values)
@@ -1014,6 +1526,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
     func waitForPendingMutations() async {
         let tasks = Array(mutationTasks.values)
         for task in tasks { await task.value }
+        await inFlightPauseRestorationTask?.value
+        await activeWakeTask?.value
     }
     private func trackMutationTask(confirmedRemoval: Bool = false, _ body: @escaping @MainActor () async -> Void) {
         let id = UUID()
@@ -1033,6 +1547,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         await settingsWriteTask?.value
     }
     func waitForCapture() async { await captureTask?.value }
+    var isCaptureInFlightForTesting: Bool { captureTask != nil }
     var queueExpiryDeadline: Date? { queueExpiryTimer?.isValid == true ? queueExpiryTimer?.fireDate : nil }
     /// Synthetic tests drive the recovery classification without corrupting a real vault.
     func simulateFailure(_ error: Error) {
@@ -1055,6 +1570,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         safeSettings.nextShortcutModifiers = authoritative.nextShortcutModifiers
         safeSettings.openPaletteAtPointer = authoritative.openPaletteAtPointer
         safeSettings.showFloatingQueueCard = authoritative.showFloatingQueueCard
+        safeSettings.dropShelfEnabled = authoritative.dropShelfEnabled
         return LibraryState(settings: safeSettings)
     }
 
@@ -1063,17 +1579,74 @@ struct ExplicitOCRResult: Equatable, Sendable {
         UserDefaults.standard.set(enabled, forKey: Self.vaultLockHintDefaultsKey)
     }
 
+    /// Centralizes vault-directory durability confirmation around the exact synchronized revision,
+    /// preserving any newer unresolved markers and preventing stale snapshots from re-marking pending.
+    private func confirmVaultDirSynced(atRevision syncedRev: Int) {
+        startupVaultDirSyncConfirmed = true
+        lastConfirmedVaultDirSyncRevision = max(lastConfirmedVaultDirSyncRevision, syncedRev)
+        for (cap, recordedRev) in unconfirmedManifestRevisionByCapability where lastConfirmedVaultDirSyncRevision >= recordedRev {
+            automationManifestDurabilityUnconfirmedCapabilities.remove(cap)
+            unconfirmedManifestRevisionByCapability.removeValue(forKey: cap)
+        }
+        vaultManifestDirSyncPending = !automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+            || (lastUnconfirmedVaultDirSyncRevision > lastConfirmedVaultDirSyncRevision)
+    }
+
+    /// Updates vault-directory manifest durability tracking whenever ANY authoritative snapshot is
+    /// accepted (including RAM-only fast-path captures and no-op ticks), so a newer non-settings
+    /// snapshot carrying `manifestDirSyncPending == true` can never conceal an unconfirmed OFF rename
+    /// while stale already-confirmed snapshots can never re-mark the directory pending.
+    private func recordSnapshotManifestDurability(
+        _ snapshot: RepositorySnapshot,
+        priorCommitted: Settings
+    ) {
+        let unconfirmed = snapshot.manifestDurabilityUnconfirmed || snapshot.manifestDirSyncPending
+        if unconfirmed {
+            guard snapshot.revision > lastConfirmedVaultDirSyncRevision else { return }
+            vaultManifestDirSyncPending = true
+            lastUnconfirmedVaultDirSyncRevision = max(lastUnconfirmedVaultDirSyncRevision, snapshot.revision)
+            func markOffIfRelevant(_ cap: String, enabledNow: Bool, wasEnabledBefore: Bool) {
+                guard !enabledNow else { return }
+                let tracked = wasEnabledBefore
+                    || automationJournalConfirmedCapabilities.contains(cap)
+                    || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                    || automationJournalFailedCapabilities.contains(cap)
+                    || automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+                    || automationJournalRemovalFailedGen[cap] != nil
+                guard tracked else { return }
+                automationManifestDurabilityUnconfirmedCapabilities.insert(cap)
+                unconfirmedManifestRevisionByCapability[cap] = max(unconfirmedManifestRevisionByCapability[cap] ?? 0, snapshot.revision)
+                if !automationJournalConfirmedCapabilities.contains(cap) {
+                    automationJournalFailedCapabilities.insert(cap)
+                }
+            }
+            markOffIfRelevant(AutomationRevocationJournal.control, enabledNow: snapshot.state.settings.effectiveAutomationControlEnabled, wasEnabledBefore: priorCommitted.effectiveAutomationControlEnabled)
+            markOffIfRelevant(AutomationRevocationJournal.write, enabledNow: snapshot.state.settings.effectiveAutomationWriteEnabled, wasEnabledBefore: priorCommitted.effectiveAutomationWriteEnabled)
+            markOffIfRelevant(AutomationRevocationJournal.clipboard, enabledNow: snapshot.state.settings.effectiveAutomationClipboardEnabled, wasEnabledBefore: priorCommitted.effectiveAutomationClipboardEnabled)
+            markOffIfRelevant(AutomationRevocationJournal.read, enabledNow: snapshot.state.settings.effectiveAutomationReadEnabled, wasEnabledBefore: priorCommitted.effectiveAutomationReadEnabled)
+        } else if snapshot.manifestDirSyncedOnCommit {
+            confirmVaultDirSynced(atRevision: snapshot.revision)
+        }
+    }
+
     private func apply(_ snapshot: RepositorySnapshot) {
         guard snapshot.revision >= appliedRevision else { return }
+        let priorCommitted = lastCommittedSettings
+        recordSnapshotManifestDurability(snapshot, priorCommitted: priorCommitted)
         // Keep authoritative enforcement settings updated even while UI is locked so background
         // capture, app exclusions, secret ignore rules, and retention stay exact.
         enforcementSettings = snapshot.state.settings
         lastCommittedSettings = snapshot.state.settings
+        syncAutomationRevocationGenerations()
+        syncUnpersistedAutomationOptOutFlag()
         syncVaultLockHint(snapshot.state.settings.effectiveVaultLockEnabled)
 
-        if isLibraryLocked {
+        if shouldRedactPublishedState {
             appliedRevision = snapshot.revision
             usageBytes = 0
+            if !dropShelf.isEmpty || dropShelf.reservedInFlightCount > 0 {
+                clearDropShelfForLifecycle(hidePanel: true)
+            }
             let redacted = Self.redactedPresentationState(from: enforcementSettings)
             if state != redacted {
                 inApplySnapshot = true
@@ -1094,7 +1667,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if pendingSettings == nil && pendingSettingsWriteTasks.isEmpty {
                 reconcileLaunchAtLoginToCommitted()
             }
-            if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
+            syncLiveDragAccessGate()
+            if snapshot.manifestDurabilityUnconfirmed && snapshot.revision > lastConfirmedVaultDirSyncRevision {
+                fail(VaultError.manifestDirectorySyncFailed)
+            } else if snapshot.warning && !snapshot.manifestDurabilityUnconfirmed {
+                fail(VaultError.garbageCollectionFailed)
+            }
             return
         }
 
@@ -1102,15 +1680,19 @@ struct ExplicitOCRResult: Equatable, Sendable {
         // hidden in UI even if a no-op mutation returns the authoritative disk snapshot.
         var presentationState = snapshot.state
         if recoveryKind == .storageFull {
-            _ = presentationState.enforceRetention(now: Date(), sessionRetainedIDs: queue?.retainedIDs ?? [])
+            _ = presentationState.enforceRetention(now: Date(), sessionRetainedIDs: [])
         }
 
         // Short-circuit idle no-op snapshots (such as the 30-second retention tick when nothing changed)
-        // so mounted SwiftUI views and searches are not invalidated unnecessarily. If derived searches
-        // were cleared by lock/recovery invalidation, still refresh them once searches are permitted.
+        // so mounted SwiftUI views and searches are not invalidated unnecessarily. Always refresh
+        // the live drag gate and prune any expired ordinary selection/preview/OCR/combine/export/thumbnail state first.
         let canRefreshDerivedSearch = !lifecycleSuspended && !shuttingDown && !editsLocked
         if appliedRevision >= 0, snapshot.revision == appliedRevision, !snapshot.warning,
            pendingSettings == nil, presentationState == state, snapshot.usage == usageBytes {
+            let noopNow = nowProvider()
+            let eligibleNow = Set(state.items.filter { isOrdinarilyEligibleStrict($0, at: noopNow, savedIDs: indexCache.savedIDs) }.map(\.id))
+            pruneExpiredOrdinaryPresentationState(eligibleIDs: eligibleNow, liveStackIDs: Set(indexCache.stacksByID.keys))
+            syncLiveDragAccessGate()
             if derivedSearchInvalidated && canRefreshDerivedSearch {
                 derivedSearchInvalidated = false
                 refreshSearch()
@@ -1136,6 +1718,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
         syncCapturePolicy()
         let liveIDs = Set(indexCache.itemsByID.keys)
+        let applyNow = nowProvider()
+        let ordinarilyEligibleIDs = Set(state.items.filter { isOrdinarilyEligibleStrict($0, at: applyNow, savedIDs: indexCache.savedIDs) }.map(\.id))
         let liveStackIDs = Set(indexCache.stacksByID.keys)
         if let activeQueue = queue {
             let deletedFromQueue = activeQueue.retainedIDs.subtracting(liveIDs)
@@ -1147,46 +1731,34 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 queue = updatedQueue.entries.isEmpty ? nil : updatedQueue
             }
         }
-        let nextSelected = selectedIDs.intersection(liveIDs)
-        if nextSelected != selectedIDs { selectedIDs = nextSelected }
-        let nextOrder = selectionOrder.filter { nextSelected.contains($0) }
-        if nextOrder != selectionOrder { selectionOrder = nextOrder }
-        pruneCardThumbnails(retaining: liveIDs)
-        if let inspected = libraryInspectedItemID, !liveIDs.contains(inspected) {
-            libraryInspectedItemID = nil
+        pruneExpiredOrdinaryPresentationState(eligibleIDs: ordinarilyEligibleIDs, liveStackIDs: liveStackIDs)
+        if !dropShelf.isEmpty {
+            let purgeNow = nowProvider()
+            let purged = dropShelf.purgeLibraryItems(
+                liveItemsByID: indexCache.itemsByID,
+                isEligible: { [self] item in
+                    isOrdinarilyEligibleStrict(item, at: purgeNow, savedIDs: indexCache.savedIDs)
+                }
+            )
+            if purged > 0 {
+                dropShelfGeneration &+= 1
+            }
+            // Always refresh DropShelfDragGate deadlines on apply so retention changes, pinning,
+            // unpinning, or stack membership changes take effect immediately for outbound drags!
+            syncDropShelfDragGate()
         }
-        if let target = previewTargetID, (!liveIDs.contains(target) || (!selectedIDs.contains(target) && libraryInspectedItemID != target)) {
-            clearPreviewState()
-        } else if selectedIDs.isEmpty && libraryInspectedItemID == nil && (previewPayload != nil || previewThumbnailData != nil || previewTargetID != nil) {
-            clearPreviewState()
-        }
-        if let explicit = explicitOCRResult,
-           indexCache.itemsByID[explicit.itemID]?.fingerprint != explicit.fingerprint {
-            explicitOCRResult = nil
-        }
+        syncLiveDragAccessGate()
+        reconcileDropShelfEnablement()
         if pendingSettings == nil && pendingSettingsWriteTasks.isEmpty {
             reconcileLaunchAtLoginToCommitted()
         }
         let queueStackGone = activeQueuePreparationStackID.map { !liveStackIDs.contains($0) } ?? false
-        let queueItemGone = !activeQueuePreparationIDs.isEmpty && !activeQueuePreparationIDs.isSubset(of: liveIDs)
+        let queueItemGone = !activeQueuePreparationIDs.isEmpty && !activeQueuePreparationIDs.isSubset(of: ordinarilyEligibleIDs)
         if queueStackGone || queueItemGone {
             queueGeneration += 1
             activeQueuePreparationStackID = nil
             activeQueuePreparationIDs.removeAll()
             contentSlots[.queuePreparation]?.task.cancel()
-        }
-        let combineStackGone = activeCombinationStackID.map { !liveStackIDs.contains($0) } ?? false
-        let combineItemGone = !activeCombinationItemIDs.isEmpty && !activeCombinationItemIDs.isSubset(of: liveIDs)
-        if combineStackGone || combineItemGone {
-            clearCombinationState()
-        }
-        let exportStackGone = activeExportStackID.map { !liveStackIDs.contains($0) } ?? false
-        let exportItemGone = !activeExportItemIDs.isEmpty && !activeExportItemIDs.isSubset(of: liveIDs)
-        if exportStackGone || exportItemGone {
-            exportGeneration += 1
-            activeExportStackID = nil
-            activeExportItemIDs.removeAll()
-            contentSlots[.exportPreparation]?.task.cancel()
         }
         if case .stack(let stackID) = libraryScope, !liveStackIDs.contains(stackID) {
             libraryScope = .recent
@@ -1220,7 +1792,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
            !state.searchSnippets(librarySearchQuery, folder: librarySnippetFolderFilter).contains(where: { $0.id == libSnippetID }) {
             librarySelectedSnippetID = nil
         }
-        if snapshot.warning { fail(VaultError.garbageCollectionFailed) }
+        if snapshot.manifestDurabilityUnconfirmed && snapshot.revision > lastConfirmedVaultDirSyncRevision {
+            fail(VaultError.manifestDirectorySyncFailed)
+        } else if snapshot.warning && !snapshot.manifestDurabilityUnconfirmed {
+            fail(VaultError.garbageCollectionFailed)
+        }
         if enforcementSettings.effectiveVaultLockEnabled != lastAppliedVaultLockEnabled
             || enforcementSettings.effectiveVaultLockTimeoutMinutes != lastAppliedVaultLockTimeoutMinutes {
             lastAppliedVaultLockEnabled = enforcementSettings.effectiveVaultLockEnabled
@@ -1231,6 +1807,72 @@ struct ExplicitOCRResult: Equatable, Sendable {
         refreshLibrarySearch()
         refreshSmartCollections()
         scheduleBackgroundOCRIfNeeded()
+    }
+
+    /// Prunes ordinary presentation caches (selection, thumbnails, inspector preview, explicit OCR,
+    /// Combination preview, and active Export preparations/modals) against ordinarily eligible items
+    /// and exact occurrences without disturbing any independently authorized active paste queue.
+    private func pruneExpiredOrdinaryPresentationState(eligibleIDs: Set<UUID>, liveStackIDs: Set<UUID>) {
+        fullTextIndex.prune(retaining: eligibleIDs)
+        oversizedTruncatedIDs.formIntersection(eligibleIDs)
+        for cachedID in Array(ocrCache.textByID.keys) where !eligibleIDs.contains(cachedID) {
+            _ = ocrCache.removeCachedText(cachedID)
+        }
+        let filteredSearch = searchResults.filter { eligibleIDs.contains($0.id) }
+        if filteredSearch.count != searchResults.count {
+            searchResults = filteredSearch
+            paletteOCRMatchedIDs.formIntersection(eligibleIDs)
+        }
+        let filteredLibSearch = librarySearchResults.filter { eligibleIDs.contains($0.id) }
+        if filteredLibSearch.count != librarySearchResults.count {
+            librarySearchResults = filteredLibSearch
+            librarySearchMatchIDs.formIntersection(eligibleIDs)
+            libraryOCRMatchedIDs.formIntersection(eligibleIDs)
+        }
+        let nextSelected = selectedIDs.intersection(eligibleIDs)
+        if nextSelected != selectedIDs { selectedIDs = nextSelected }
+        let nextOrder = selectionOrder.filter { nextSelected.contains($0) }
+        if nextOrder != selectionOrder { selectionOrder = nextOrder }
+        pruneCardThumbnails(retaining: eligibleIDs)
+        if let inspected = libraryInspectedItemID, !eligibleIDs.contains(inspected) {
+            libraryInspectedItemID = nil
+        }
+        if let target = previewTargetID, (!eligibleIDs.contains(target) || (!selectedIDs.contains(target) && libraryInspectedItemID != target)) {
+            clearPreviewState()
+        } else if selectedIDs.isEmpty && libraryInspectedItemID == nil && (previewPayload != nil || previewThumbnailData != nil || previewTargetID != nil) {
+            clearPreviewState()
+        }
+        if let explicit = explicitOCRResult {
+            let liveExplicit = indexCache.itemsByID[explicit.itemID]
+            if liveExplicit?.fingerprint != explicit.fingerprint
+                || liveExplicit?.occurrenceToken != explicit.occurrence
+                || !eligibleIDs.contains(explicit.itemID) {
+                explicitOCRResult = nil
+            }
+        }
+        let combineStackGone = activeCombinationStackID.map { !liveStackIDs.contains($0) } ?? false
+        let combineItemGone = (!activeCombinationItemIDs.isEmpty && !activeCombinationItemIDs.isSubset(of: eligibleIDs))
+            || activeCombinationOccurrences.contains { reqID, reqOcc in
+                guard let live = indexCache.itemsByID[reqID] else { return true }
+                return live.occurrenceToken != reqOcc || !eligibleIDs.contains(reqID)
+            }
+        if combineStackGone || combineItemGone {
+            clearCombinationState()
+        }
+        let exportStackGone = activeExportStackID.map { !liveStackIDs.contains($0) } ?? false
+        let exportItemGone = (!activeExportItemIDs.isEmpty && !activeExportItemIDs.isSubset(of: eligibleIDs))
+            || activeExportOccurrences.contains { reqID, reqOcc in
+                guard let live = indexCache.itemsByID[reqID] else { return true }
+                return live.occurrenceToken != reqOcc || !eligibleIDs.contains(reqID)
+            }
+        if exportStackGone || exportItemGone {
+            exportGeneration += 1
+            activeExportStackID = nil
+            activeExportItemIDs.removeAll()
+            activeExportOccurrences.removeAll()
+            contentSlots[.exportPreparation]?.task.cancel()
+            dismissActiveExportModal()
+        }
     }
     /// Clears selection and pending selection-dependent work if an item was hidden by a view filter.
     func reconcilePaletteSelectionToVisible() {
@@ -1247,34 +1889,74 @@ struct ExplicitOCRResult: Equatable, Sendable {
         reconcileVisibleSelection(allowedIDs: [], reset: true)
     }
     func currentSecretIgnoreConfiguration() -> SecretIgnoreConfiguration {
-        let effective = isLibraryLocked ? enforcementSettings : state.settings
-        let presets = effective.effectiveEnabledSecretIgnorePresetIDs
-        let rules = effective.effectiveCustomIgnoreRules
+        let presets: [String]
+        let rules: [ContentIgnoreRule]
+        let maxCompiledRules: Int
+        if shouldRedactPublishedState {
+            presets = Array(Set(enforcementSettings.effectiveEnabledSecretIgnorePresetIDs)).sorted()
+            rules = enforcementSettings.effectiveCustomIgnoreRules
+            maxCompiledRules = ContentIgnoreRule.maxRules
+        } else if pendingSettings != nil {
+            // While a settings write is still pending FIFO commit, enforce the conservative union
+            // of BOTH committed (`lastCommittedSettings`) and requested (`state.settings`) rules so
+            // tightening takes effect immediately while an uncommitted relaxation can never admit
+            // content that would survive a storage rollback. Put committed rules FIRST and allow
+            // up to 64 compiled rules transiently so a 32-rule replacement never truncates committed rules.
+            let committedPresets = lastCommittedSettings.effectiveEnabledSecretIgnorePresetIDs
+            let requestedPresets = state.settings.effectiveEnabledSecretIgnorePresetIDs
+            presets = Array(Set(committedPresets).union(requestedPresets)).sorted()
+            let committedRules = lastCommittedSettings.effectiveCustomIgnoreRules
+            let requestedRules = state.settings.effectiveCustomIgnoreRules
+            if committedRules == requestedRules {
+                rules = requestedRules
+                maxCompiledRules = ContentIgnoreRule.maxRules
+            } else {
+                var mergedRules = committedRules
+                var coveredPatterns = Set(mergedRules.filter(\.isEnabled).map { $0.pattern.lowercased() })
+                for requestedRule in requestedRules where requestedRule.isEnabled {
+                    if coveredPatterns.insert(requestedRule.pattern.lowercased()).inserted {
+                        mergedRules.append(requestedRule)
+                    }
+                }
+                rules = mergedRules
+                maxCompiledRules = ContentIgnoreRule.maxRules * 2
+            }
+        } else {
+            presets = Array(Set(state.settings.effectiveEnabledSecretIgnorePresetIDs)).sorted()
+            rules = state.settings.effectiveCustomIgnoreRules
+            maxCompiledRules = ContentIgnoreRule.maxRules
+        }
         if presets != lastAppliedSecretPresetIDs || rules != lastAppliedCustomIgnoreRules {
             lastAppliedSecretPresetIDs = presets
             lastAppliedCustomIgnoreRules = rules
             secretPolicyRevision &+= 1
-            cachedSecretIgnoreConfig = SecretIgnoreConfiguration(revision: secretPolicyRevision, presetIDs: presets, customRules: rules)
+            cachedSecretIgnoreConfig = SecretIgnoreConfiguration(
+                revision: secretPolicyRevision,
+                presetIDs: presets,
+                customRules: rules,
+                maxCompiledCustomRules: maxCompiledRules
+            )
         }
         return cachedSecretIgnoreConfig
     }
 
     private func syncCapturePolicy() {
-        let active = isLibraryLocked ? enforcementSettings : state.settings
+        let active = shouldRedactPublishedState ? enforcementSettings : state.settings
         pasteboardService.policy.byteLimit = min(max(1, active.captureByteLimit), CapturePolicy.maxByteLimit)
         pasteboardService.policy.skippedKinds = active.effectiveSkippedCaptureKinds
         monitor.exclusions = active.excludedBundleIdentifiers
         monitor.secretIgnore = currentSecretIgnoreConfiguration()
         let allowlist = active.effectiveDirectPasteAllowlist.filter { !PasteTargetLists.isHardDenied($0) }
         targetService.configure(
-            enabled: active.directPasteEnabled && !isLibraryLocked,
+            enabled: active.directPasteEnabled && !shouldRedactPublishedState,
             mode: active.effectiveDirectPasteMode,
             allowlist: allowlist,
             denylist: active.effectiveDirectPasteDenylist
         )
-        if !active.directPasteEnabled || isLibraryLocked {
+        if !active.directPasteEnabled || shouldRedactPublishedState {
             clearPaletteTarget(invalidate: true)
         }
+        syncAutomationRevocationGenerations()
     }
     private func pruneCardThumbnails(retaining liveIDs: Set<UUID>) {
         let stale = Set(cardThumbnails.keys).subtracting(liveIDs)
@@ -1310,6 +1992,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         pendingSettings = nil
         pendingSettingsTouchesCapture = false
         pendingSettingsPausedMonitor = false
+        syncAutomationRevocationGenerations()
         reconcileLaunchAtLoginToCommitted()
         return hadPending
     }
@@ -1321,11 +2004,17 @@ struct ExplicitOCRResult: Equatable, Sendable {
         if (error as? VaultError) == .storageLimit || (error as? LibraryError) == .savedStorageFull || (error as? LibraryError) == .manifestTooLarge {
             recoveryKind = .storageFull
             recoveryMessage = String(localized: "The managed storage budget is full, including encrypted metadata and transaction space. Pins and stacks have been preserved. Open Settings to clear recent history or Saved Stacks to remove items you no longer need, then retry capture.", bundle: L10n.bundle)
-        } else if (error as? VaultError) == .garbageCollectionFailed {
+        } else if (error as? VaultError) == .garbageCollectionFailed || (error as? VaultError) == .manifestDirectorySyncFailed {
             recoveryKind = .cleanupFailed
-            recoveryMessage = incompleteOperation
-                ? String(localized: "Winnel reclaimed space, but couldn't finish removing old encrypted files. Your latest change wasn't saved yet and capture is paused. Retry to finish cleanup.", bundle: L10n.bundle)
-                : String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
+            if (error as? VaultError) == .manifestDirectorySyncFailed {
+                recoveryMessage = incompleteOperation
+                    ? String(localized: "Winnel reclaimed space, but couldn't confirm the updated storage directory on disk. Your latest change wasn't saved yet and capture is paused. Retry to finish.", bundle: L10n.bundle)
+                    : String(localized: "Your change was written, but Winnel couldn't confirm the updated storage directory on disk. Capture is paused. Retry to finish.", bundle: L10n.bundle)
+            } else {
+                recoveryMessage = incompleteOperation
+                    ? String(localized: "Winnel reclaimed space, but couldn't finish removing old encrypted files. Your latest change wasn't saved yet and capture is paused. Retry to finish cleanup.", bundle: L10n.bundle)
+                    : String(localized: "Your change was saved, but Winnel couldn't finish removing old encrypted files. Capture is paused. Retry to finish the cleanup.", bundle: L10n.bundle)
+            }
         } else if (error as? VaultError) == .unsupportedVersion || (error as? ManifestCodecError) == .unsupportedVersion {
             recoveryKind = .unsupportedVersion
             libraryReady = false
@@ -1342,6 +2031,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if unreadable { libraryReady = false; invalidateOpenEditorsForLifecycle() }
             recoveryMessage = unreadable ? String(localized: "Encrypted storage is unavailable or needs recovery. Existing saved content has been preserved. Retry, export the encrypted recovery files, or explicitly reset app data.", bundle: L10n.bundle) : String(localized: "The action could not finish. Existing content is preserved. Check storage and try again.", bundle: L10n.bundle)
         }
+        if isHardRecovery { clearDropShelfForLifecycle(hidePanel: true) }
         invalidateContentOperations()
         cancelPendingSettingsAndReconcileExternalEffects()
         shortcutValidationMessage = nil
@@ -1505,13 +2195,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let startContentGen = contentGeneration
         let indexGen = fullTextIndex.generation
 
-        let itemsSnapshot = indexCache.allSorted
+        let startNow = nowProvider()
+        let savedIDs = indexCache.savedIDs
+        let itemsSnapshot = indexCache.allSorted.filter { isOrdinarilyEligibleStrict($0, at: startNow, savedIDs: savedIDs) }
+        let eligibleSnapshotIDs = Set(itemsSnapshot.map(\.id))
         let itemsByID = indexCache.itemsByID
         let stackNames = indexCache.stackNamesByItemID
-        let savedIDs = indexCache.savedIDs
-        let truncatedIDs = indexCache.truncatedItemIDs
-        let cachedTextSnapshot = fullTextIndex.searchableTextByID
-        let cachedOCRSnapshot = ocrCache.textByID
+        let truncatedIDs = indexCache.truncatedItemIDs.filter { eligibleSnapshotIDs.contains($0) }
+        let cachedTextSnapshot = fullTextIndex.searchableTextByID.filter { eligibleSnapshotIDs.contains($0.key) }
+        let cachedOCRSnapshot = ocrCache.textByID.filter { eligibleSnapshotIDs.contains($0.key) }
         let ocrRev = ocrCache.revision
         let uncachedIDs = fullTextIndex.uncachedIDs(from: truncatedIDs)
         let shouldDebounceOversizedOnly = !uncachedIDs.isEmpty
@@ -1559,6 +2251,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
 
             let prepared = SearchEngine.prepare(parsed: parsed)
+            let stateOffsets = self.indexCache.stateOffsetByID
             // Step 1: Score all metadata + already-cached full texts + OCR text OFF the MainActor.
             let initialResult: ([UUID: SearchEngine.RankedMatch], [UUID]) = await Task.detached(priority: .userInitiated) {
                 let matches = SearchEngine.rank(
@@ -1567,7 +2260,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     stackNamesByItemID: stackNames,
                     savedIDs: savedIDs,
                     fullTextByID: cachedTextSnapshot,
-                    ocrTextByID: cachedOCRSnapshot
+                    ocrTextByID: cachedOCRSnapshot,
+                    originalOffsetsByID: stateOffsets
                 )
                 var byID: [UUID: SearchEngine.RankedMatch] = [:]
                 byID.reserveCapacity(matches.count)
@@ -1586,7 +2280,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
 
             @MainActor func publish(complete: Bool) {
-                let detailed = SearchEngine.sortRankedDetailed(Array(rankedByID.values))
+                let publishNow = self.nowProvider()
+                let liveSaved = self.indexCache.savedIDs
+                let liveRanked = rankedByID.values.filter { match in
+                    guard let live = self.indexCache.itemsByID[match.item.id],
+                          live.occurrenceToken == match.item.occurrenceToken else { return false }
+                    return self.isOrdinarilyEligibleStrict(live, at: publishNow, savedIDs: liveSaved)
+                }
+                let detailed = SearchEngine.sortRankedDetailed(liveRanked, lastUserCopyID: self.state.lastUserCopyID)
                 let sorted = detailed.map(\.item)
                 let ocrHitIDs = Set(detailed.filter(\.matchedInOCR).map(\.item.id))
                 switch surface {
@@ -1625,7 +2326,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
             var processedSincePublish = 0
             for id in uncachedIDs {
                 guard isCurrentWorker() else { return }
-                guard let item = itemsByID[id] else { continue }
+                guard let item = itemsByID[id],
+                      let liveBefore = self.indexCache.itemsByID[id],
+                      liveBefore.occurrenceToken == item.occurrenceToken,
+                      self.isOrdinarilyEligibleStrict(liveBefore, at: self.nowProvider(), savedIDs: self.indexCache.savedIDs) else {
+                    rankedByID.removeValue(forKey: id)
+                    continue
+                }
                 let textForItem: String?
                 if self.fullTextIndex.isCached(id) {
                     self.fullTextIndex.touch(id)
@@ -1633,7 +2340,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 } else {
                     let fetched: (text: String?, plainText: String?, explicitURL: String?, revision: Int)?
                     do {
-                        fetched = try await repo.payloadTextForSearch(id)
+                        fetched = try await repo.payloadTextForSearch(id, expectedOccurrence: item.occurrenceToken)
                     } catch is CancellationError {
                         return
                     } catch {
@@ -1641,7 +2348,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         return
                     }
                     guard isCurrentWorker() else { return }
-                    guard let fetched else { continue }
+                    guard let fetched else {
+                        rankedByID.removeValue(forKey: id)
+                        continue
+                    }
+                    guard let liveAfter = self.indexCache.itemsByID[id],
+                          liveAfter.occurrenceToken == item.occurrenceToken,
+                          self.isOrdinarilyEligibleStrict(liveAfter, at: self.nowProvider(), savedIDs: self.indexCache.savedIDs) else {
+                        rankedByID.removeValue(forKey: id)
+                        continue
+                    }
                     textForItem = fetched.text
                     let stored = self.fullTextIndex.storeIfRoom(fetched.text, plainText: fetched.plainText, explicitURL: fetched.explicitURL, for: id)
                     if !stored && FullTextSearchIndex.estimatedMemoryBytes(for: fetched.text, plainText: fetched.plainText, explicitURL: fetched.explicitURL) > self.fullTextIndex.maxSingleEntryBytes {
@@ -1652,6 +2368,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 if let hydratedText = textForItem, !hydratedText.isEmpty {
                     let itemStacks = stackNames[id] ?? []
                     let itemOCR = cachedOCRSnapshot[id] ?? item.ocrText
+                    let itemOffset = stateOffsets[id] ?? 0
                     let match: SearchEngine.RankedMatch? = await Task.detached(priority: .userInitiated) {
                         SearchEngine.rankItem(
                             item,
@@ -1659,10 +2376,18 @@ struct ExplicitOCRResult: Equatable, Sendable {
                             itemStacks: itemStacks,
                             savedIDs: savedIDs,
                             hydratedText: hydratedText,
-                            ocrText: itemOCR
+                            ocrText: itemOCR,
+                            originalOffset: itemOffset
                         )
                     }.value
                     guard isCurrentWorker() else { return }
+                    guard let liveAfterRank = self.indexCache.itemsByID[id],
+                          liveAfterRank.occurrenceToken == item.occurrenceToken,
+                          self.isOrdinarilyEligibleStrict(liveAfterRank, at: self.nowProvider(), savedIDs: self.indexCache.savedIDs) else {
+                        rankedByID.removeValue(forKey: id)
+                        self.fullTextIndex.remove(id)
+                        continue
+                    }
                     if let match {
                         let existing = rankedByID[id]
                         let shouldReplace = existing == nil
@@ -1703,22 +2428,36 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let query = searchQuery
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lifecycleSuspended, !shuttingDown, !editsLocked else { searchResults = []; paletteOCRMatchedIDs = []; paletteSearchComplete = true; autoSelectPending = false; return }
+        let searchNow = nowProvider()
+        let savedIDs = indexCache.savedIDs
+        let eligibleRecent = indexCache.recentSorted.filter { isOrdinarilyEligibleStrict($0, at: searchNow, savedIDs: savedIDs) }
         if trimmed.isEmpty {
-            searchResults = indexCache.recentSorted
+            searchResults = eligibleRecent
             paletteOCRMatchedIDs = []
             paletteSearchComplete = true
             autoSelectFirstIfPending()
             return
         }
         let parsed = SearchQuery.parse(trimmed)
-        let needsFullText = parsed.needsFullPayloadText && !indexCache.truncatedItemIDs.isEmpty
+        if parsed.isEmpty {
+            searchResults = eligibleRecent
+            paletteOCRMatchedIDs = []
+            paletteSearchComplete = true
+            autoSelectFirstIfPending()
+            return
+        }
+        let eligibleAll = indexCache.allSorted.filter { isOrdinarilyEligibleStrict($0, at: searchNow, savedIDs: savedIDs) }
+        let eligibleIDs = Set(eligibleAll.map(\.id))
+        let needsFullText = parsed.needsFullPayloadText && indexCache.truncatedItemIDs.contains(where: { eligibleIDs.contains($0) })
         if !needsFullText {
             let detailed = SearchEngine.searchDetailed(
                 parsed: parsed,
-                items: indexCache.allSorted,
+                items: eligibleAll,
                 stackNamesByItemID: indexCache.stackNamesByItemID,
-                savedIDs: indexCache.savedIDs,
-                ocrTextByID: ocrCache.textByID
+                savedIDs: savedIDs,
+                ocrTextByID: ocrCache.textByID,
+                lastUserCopyID: state.lastUserCopyID,
+                originalOffsetsByID: indexCache.stateOffsetByID
             )
             searchResults = detailed.map(\.item)
             paletteOCRMatchedIDs = Set(detailed.filter(\.matchedInOCR).map(\.item.id))
@@ -1739,10 +2478,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
         // Fast metadata-only provisional preview while off-MainActor full-text scoring + hydration runs.
         let provisional = SearchEngine.searchDetailed(
             parsed: parsed,
-            items: indexCache.allSorted,
+            items: eligibleAll,
             stackNamesByItemID: indexCache.stackNamesByItemID,
-            savedIDs: indexCache.savedIDs,
-            ocrTextByID: ocrCache.textByID
+            savedIDs: savedIDs,
+            ocrTextByID: ocrCache.textByID,
+            lastUserCopyID: state.lastUserCopyID,
+            originalOffsetsByID: indexCache.stateOffsetByID
         )
         searchResults = provisional.map(\.item)
         paletteOCRMatchedIDs = Set(provisional.filter(\.matchedInOCR).map(\.item.id))
@@ -1764,14 +2505,27 @@ struct ExplicitOCRResult: Equatable, Sendable {
             return
         }
         let parsed = SearchQuery.parse(trimmed)
-        let needsFullText = parsed.needsFullPayloadText && !indexCache.truncatedItemIDs.isEmpty
+        if parsed.isEmpty {
+            librarySearchResults = []
+            librarySearchMatchIDs = []
+            libraryOCRMatchedIDs = []
+            librarySearchComplete = true
+            return
+        }
+        let searchNow = nowProvider()
+        let savedIDs = indexCache.savedIDs
+        let eligibleAll = indexCache.allSorted.filter { isOrdinarilyEligibleStrict($0, at: searchNow, savedIDs: savedIDs) }
+        let eligibleIDs = Set(eligibleAll.map(\.id))
+        let needsFullText = parsed.needsFullPayloadText && indexCache.truncatedItemIDs.contains(where: { eligibleIDs.contains($0) })
         if !needsFullText {
             let detailed = SearchEngine.searchDetailed(
                 parsed: parsed,
-                items: indexCache.allSorted,
+                items: eligibleAll,
                 stackNamesByItemID: indexCache.stackNamesByItemID,
-                savedIDs: indexCache.savedIDs,
-                ocrTextByID: ocrCache.textByID
+                savedIDs: savedIDs,
+                ocrTextByID: ocrCache.textByID,
+                lastUserCopyID: state.lastUserCopyID,
+                originalOffsetsByID: indexCache.stateOffsetByID
             )
             let immediate = detailed.map(\.item)
             librarySearchResults = immediate
@@ -1782,10 +2536,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
         let provisional = SearchEngine.searchDetailed(
             parsed: parsed,
-            items: indexCache.allSorted,
+            items: eligibleAll,
             stackNamesByItemID: indexCache.stackNamesByItemID,
-            savedIDs: indexCache.savedIDs,
-            ocrTextByID: ocrCache.textByID
+            savedIDs: savedIDs,
+            ocrTextByID: ocrCache.textByID,
+            lastUserCopyID: state.lastUserCopyID,
+            originalOffsetsByID: indexCache.stateOffsetByID
         )
         let items = provisional.map(\.item)
         librarySearchResults = items
@@ -1815,6 +2571,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     /// an established queue keeps its approved snapshot.
     func prepareForPaletteOpen() {
         recordUserActivity()
+        clearStackDropFeedback()
         palettePreviewVisible = false
         selectionCursorID = nil
         reconcileVisibleSelection(allowedIDs: [], reset: true)
@@ -1968,17 +2725,21 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         && $0.searchTextSynthesized == true
                         && $0.searchTextTruncated != true
                         && $0.payloadByteCount <= 65_536
+                        && self.isOrdinarilyEligibleStrict($0, at: self.nowProvider(), savedIDs: self.indexCache.savedIDs)
                         && !self.fullTextIndex.isCached($0.id)
                         && !self.attemptedSynthesizedDragOccurrences.contains($0.occurrenceToken)
                 }) else { return }
                 let occurrence = nextItem.occurrenceToken
                 self.attemptedSynthesizedDragOccurrences.insert(occurrence)
                 do {
-                    if let fetched = try await repository.payloadTextForSearch(nextItem.id) {
+                    if let fetched = try await repository.payloadTextForSearch(nextItem.id, expectedOccurrence: occurrence) {
                         guard !Task.isCancelled,
                               self.contentOperationIsCurrent(startContentGen),
                               self.fullTextIndex.generation == indexGen,
-                              !self.shuttingDown, !self.lifecycleSuspended else { return }
+                              !self.shuttingDown, !self.lifecycleSuspended,
+                              let liveAfter = self.indexCache.itemsByID[nextItem.id],
+                              liveAfter.occurrenceToken == occurrence,
+                              self.isOrdinarilyEligibleStrict(liveAfter, at: self.nowProvider(), savedIDs: self.indexCache.savedIDs) else { return }
                         let stored = self.fullTextIndex.storeIfRoom(fetched.text, plainText: fetched.plainText, explicitURL: fetched.explicitURL, for: nextItem.id)
                         if !stored { return }
                     }
@@ -2063,7 +2824,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     _ = state.deleteIfUnchanged(occurrence)
                 }
                 let removed = !snapshot.state.items.contains(where: { $0.id == occurrence.id })
-                if removed { self.invalidateContentOperations(clearOCRCache: false) }
+                if removed { self.invalidateContentOperations(clearOCRCache: false, cancelDrops: false) }
                 self.apply(snapshot)
                 if !snapshot.warning {
                     self.status = removed
@@ -2109,7 +2870,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     _ = state.deleteIfUnchanged(approval.occurrence)
                 }
                 let removed = !snapshot.state.items.contains(where: { $0.id == approval.id })
-                if removed { self.invalidateContentOperations(clearOCRCache: false) }
+                if removed { self.invalidateContentOperations(clearOCRCache: false, cancelDrops: false) }
                 self.apply(snapshot)
                 if !snapshot.warning {
                     self.status = removed
@@ -2142,6 +2903,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if activeExportStackID == nil {
                 exportGeneration += 1
                 activeExportItemIDs.removeAll()
+                activeExportOccurrences.removeAll()
                 contentSlots[.exportPreparation]?.task.cancel()
             }
             if activeQueuePreparationStackID == nil {
@@ -2153,9 +2915,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             clipboardCancellationGeneration += 1
         }
         guard reset || previousFirst != selectedItems.first?.id else { return }
-        previewGeneration += 1
-        contentSlots[.preview]?.task.cancel()
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewTargetID = nil
+        clearPreviewState()
         if hadPreviewDemand, let next = selectedItems.first?.id { loadPreview(next) }
     }
     private func clearCombinationState() {
@@ -2164,6 +2924,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         activeCombinationStackID = nil
         activeCombinationItemIDs.removeAll()
         activeCombinationOrderedItemIDs.removeAll()
+        activeCombinationOccurrences.removeAll()
         combinationPreview = ""
         combinationLoading = false
         contentSlots[.combination]?.task.cancel()
@@ -2172,8 +2933,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
         guard !isLibraryLocked else { return }
         guard libraryReady, recoveryMessage == nil else { status = String(localized: "Resolve storage recovery before enabling capture.", bundle: L10n.bundle); return }
         acknowledgeUserPresence()
+        pendingPauseRestoration = nil
+        hasUnpersistedPauseRestoration = false
         captureControlGeneration += 1
         captureResumeGeneration += 1
+        manualCaptureIntentGeneration &+= 1
         let generation = captureControlGeneration
         Task {
             guard let repository else { return }
@@ -2193,21 +2957,31 @@ struct ExplicitOCRResult: Equatable, Sendable {
     }
     func disableCapture() {
         guard !isLibraryLocked else { return }
+        pendingPauseRestoration = nil
+        hasUnpersistedPauseRestoration = false
         captureControlGeneration += 1
+        manualCaptureIntentGeneration &+= 1
         let expectedResumeGen = captureResumeGeneration
         pendingCaptureStopCount += 1
+        pendingUserDisableCaptureCount += 1
         monitor.stop()
         perform(
             allowDuringSuspension: true,
             captureStopResumeGeneration: expectedResumeGen,
-            onComplete: { [weak self] in self?.pendingCaptureStopCount = max(0, (self?.pendingCaptureStopCount ?? 1) - 1) },
+            onComplete: { [weak self] in
+                self?.pendingCaptureStopCount = max(0, (self?.pendingCaptureStopCount ?? 1) - 1)
+                self?.pendingUserDisableCaptureCount = max(0, (self?.pendingUserDisableCaptureCount ?? 1) - 1)
+            },
             { $0.settings.captureEnabled = false; $0.settings.capturePaused = false; $0.settings.pauseUntil = nil },
             success: String(localized: "Capture is off.", bundle: L10n.bundle)
         )
     }
     func pause(until: Date? = nil) {
         guard !isLibraryLocked else { return }
+        pendingPauseRestoration = nil
+        hasUnpersistedPauseRestoration = false
         captureControlGeneration += 1
+        manualCaptureIntentGeneration &+= 1
         let expectedResumeGen = captureResumeGeneration
         explicitPause = (until == nil)
         pendingCaptureStopCount += 1
@@ -2238,6 +3012,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
         guard !isLibraryLocked else { return }
         guard recoveryMessage == nil, state.settings.captureEnabled else { return }
         acknowledgeUserPresence()
+        pendingPauseRestoration = nil
+        hasUnpersistedPauseRestoration = false
+        manualCaptureIntentGeneration &+= 1
         resumeCapture()
     }
     /// Ends only a lock or sleep suspension whose wake or unlock notice was missed. The saved
@@ -2259,8 +3036,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 guard let repository else { return }
                 let snapshot = try await repository.mutate { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
                 guard generation == captureControlGeneration, !screenLocked, !lifecycleSuspended, !isLibraryLocked, !shuttingDown else { return }
+                reopenDragAccessGate()
                 apply(snapshot)
+                reopenDragAccessGate(bumpingGeneration: false)
+                _ = await executePendingPauseRestorationIfNeeded()
                 resumeIfPermitted()
+                journalReconcileFailureStreak = 0
+                nextJournalReconcileAttemptAt = .distantPast
+                await reconcilePendingAutomationRevocationsAndVaultSyncIfPossible()
+                await retryPendingExportStagingCleanup()
                 scheduleLegacyURLMetadataBackfillIfNeeded()
                 hydrateSynthesizedTextDragMetadataIfNeeded()
             } catch {
@@ -2275,7 +3059,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
         recordUserActivity()
         guard lifecycleSuspended || screenLocked else { return }
         screenLocked = false; lifecycleSuspended = false
-        if !isLibraryLocked { accessState = .unlocked }
+        if !isLibraryLocked {
+            accessState = .unlocked
+            reopenDragAccessGate()
+            if derivedSearchInvalidated && !shuttingDown && !editsLocked {
+                derivedSearchInvalidated = false
+                refreshSearch()
+                refreshLibrarySearch()
+                refreshSmartCollections()
+            }
+        }
     }
     func captureSkipped(_ reason: CaptureSkipReason) {
         guard captureState == .active, recoveryMessage == nil else { return }
@@ -2293,7 +3086,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     }
     private func resumeIfPermitted() {
         syncCapturePolicy()
-        let active = isLibraryLocked ? enforcementSettings : state.settings
+        let active = shouldRedactPublishedState ? enforcementSettings : state.settings
         monitor.exclusions = active.excludedBundleIdentifiers
         guard !lifecycleSuspended else {
             if monitor.state != .suspended { monitor.suspend() }
@@ -2306,7 +3099,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             monitor.pause()
             return
         }
-        guard !explicitPause else { monitor.pause(); return }
+        guard !explicitPause, pendingPauseRestoration == nil else { monitor.pause(); return }
         if active.capturePaused == true && active.pauseUntil == nil { monitor.pause(); if !isLibraryLocked { status = String(localized: "Capture paused until you resume.", bundle: L10n.bundle) } }
         else if let deadline = active.pauseUntil, deadline > Date() { monitor.pause() }
         else {
@@ -2331,11 +3124,471 @@ struct ExplicitOCRResult: Equatable, Sendable {
             status = clipboardAccessStatus == .denied ? String(localized: "Clipboard access was not granted. Capture remains paused.", bundle: L10n.bundle) : String(localized: "Choose Allow in macOS for automatic capture, then recheck access. Capture remains paused.", bundle: L10n.bundle)
         }
     }
-    func updateSettings(_ transform: (inout Settings) -> Void) {
-        var settings = state.settings; transform(&settings); updateSettings(settings)
+    private func hydrateAutomationRevocations(for directory: URL?) {
+        switch AutomationRevocationJournal.load(for: directory) {
+        case .loaded(let pending):
+            automationJournalUnreadable = false
+            guard !pending.isEmpty else { return }
+            // Cold-loaded journal entries are immediately effective as fail-closed revocations,
+            // but are NOT promoted to `automationJournalConfirmedCapabilities` until their parent
+            // directory `fsync` is positively confirmed in this process (preventing a locked quit
+            // after an earlier post-rename journal dir-sync failure from skipping manifest fallback).
+            // Preserve unresolved same-process durability failures and still-current affirmative-
+            // removal generations across Storage Retry.
+            for cap in pending {
+                if !automationJournalConfirmedCapabilities.contains(cap)
+                    && !automationJournalFailedCapabilities.contains(cap)
+                    && automationJournalRemovalFailedGen[cap] == nil {
+                    automationJournalHydratedUnconfirmedCapabilities.insert(cap)
+                }
+            }
+            if pending.contains(AutomationRevocationJournal.control)
+                && automationControlRevokedAtSettingsGen == nil
+                && automationJournalRemovalFailedGen[AutomationRevocationJournal.control] == nil {
+                automationControlRevokedAtSettingsGen = 0
+            }
+            if pending.contains(AutomationRevocationJournal.write)
+                && automationWriteRevokedAtSettingsGen == nil
+                && automationJournalRemovalFailedGen[AutomationRevocationJournal.write] == nil {
+                automationWriteRevokedAtSettingsGen = 0
+            }
+            if pending.contains(AutomationRevocationJournal.clipboard)
+                && automationClipboardRevokedAtSettingsGen == nil
+                && automationJournalRemovalFailedGen[AutomationRevocationJournal.clipboard] == nil {
+                automationClipboardRevokedAtSettingsGen = 0
+            }
+            if pending.contains(AutomationRevocationJournal.read)
+                && automationReadRevokedAtSettingsGen == nil
+                && automationJournalRemovalFailedGen[AutomationRevocationJournal.read] == nil {
+                automationReadRevokedAtSettingsGen = 0
+            }
+            syncAutomationRevocationGenerations()
+            syncUnpersistedAutomationOptOutFlag()
+        case .failed:
+            // Fail closed across all four automation capabilities when the opt-out journal cannot be read.
+            automationJournalUnreadable = true
+            if automationControlRevokedAtSettingsGen == nil { automationControlRevokedAtSettingsGen = 0 }
+            if automationWriteRevokedAtSettingsGen == nil { automationWriteRevokedAtSettingsGen = 0 }
+            if automationClipboardRevokedAtSettingsGen == nil { automationClipboardRevokedAtSettingsGen = 0 }
+            if automationReadRevokedAtSettingsGen == nil { automationReadRevokedAtSettingsGen = 0 }
+            syncAutomationRevocationGenerations()
+            syncUnpersistedAutomationOptOutFlag()
+        }
+    }
+
+    /// Confirms parent-directory durability for any cold-loaded sibling opt-out journal entries
+    /// (works even while Library Lock is active because the sibling journal requires no vault key).
+    private func confirmHydratedJournalDirectorySyncedIfNeeded() async {
+        guard !automationJournalHydratedUnconfirmedCapabilities.isEmpty else { return }
+        let dir = revocationJournalDirectory
+        let pending = automationJournalHydratedUnconfirmedCapabilities
+        let synced = await Task.detached(priority: .utility) {
+            AutomationRevocationJournal.syncDirectory(for: dir)
+        }.value
+        if synced {
+            let stillPending = automationJournalHydratedUnconfirmedCapabilities.intersection(pending)
+            automationJournalHydratedUnconfirmedCapabilities.subtract(stillPending)
+            automationJournalConfirmedCapabilities.formUnion(stillPending)
+        }
+        syncUnpersistedAutomationOptOutFlag()
+    }
+
+    /// Confirms vault-directory durability before removing any sibling opt-out journal entries
+    /// based on an apparently-OFF manifest (preventing loss of the only durable opt-out record if
+    /// an earlier rename succeeded without directory `fsync`). Also works while Library Lock is
+    /// active because syncing the vault directory descriptor requires no vault key.
+    @discardableResult
+    private func confirmStartupVaultDirSyncForJournalIfNeeded(using repo: LibraryRepository) async -> Bool {
+        let hasTrackedJournal = automationJournalUnreadable
+            || !automationJournalConfirmedCapabilities.isEmpty
+            || !automationJournalHydratedUnconfirmedCapabilities.isEmpty
+            || !automationJournalFailedCapabilities.isEmpty
+            || !automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+            || !automationJournalRemovalFailedGen.isEmpty
+        if !hasTrackedJournal && !vaultManifestDirSyncPending {
+            startupVaultDirSyncConfirmed = true
+            return true
+        }
+        let needsSync = !startupVaultDirSyncConfirmed
+            || vaultManifestDirSyncPending
+            || !automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+        guard needsSync else { return true }
+        if let syncedRev = await repo.confirmManifestDirectorySynced() {
+            confirmVaultDirSynced(atRevision: syncedRev)
+            syncUnpersistedAutomationOptOutFlag()
+            return true
+        } else {
+            // Vault directory sync failed: mark OFF capabilities that rely on the journal as
+            // manifest-durability-unconfirmed so reconciliation preserves the sibling journal and
+            // locked quit cannot proceed without confirmation.
+            vaultManifestDirSyncPending = true
+            lastUnconfirmedVaultDirSyncRevision = max(lastUnconfirmedVaultDirSyncRevision, appliedRevision)
+            let committed = isLibraryLocked ? enforcementSettings : lastCommittedSettings
+            func markIfOff(_ cap: String, enabled: Bool) {
+                guard !enabled else { return }
+                if automationJournalUnreadable
+                    || automationJournalConfirmedCapabilities.contains(cap)
+                    || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                    || automationJournalFailedCapabilities.contains(cap)
+                    || automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+                    || automationJournalRemovalFailedGen[cap] != nil {
+                    automationManifestDurabilityUnconfirmedCapabilities.insert(cap)
+                    unconfirmedManifestRevisionByCapability[cap] = max(unconfirmedManifestRevisionByCapability[cap] ?? 0, appliedRevision)
+                    if !automationJournalConfirmedCapabilities.contains(cap) {
+                        automationJournalFailedCapabilities.insert(cap)
+                    }
+                }
+            }
+            markIfOff(AutomationRevocationJournal.control, enabled: committed.effectiveAutomationControlEnabled)
+            markIfOff(AutomationRevocationJournal.write, enabled: committed.effectiveAutomationWriteEnabled)
+            markIfOff(AutomationRevocationJournal.clipboard, enabled: committed.effectiveAutomationClipboardEnabled)
+            markIfOff(AutomationRevocationJournal.read, enabled: committed.effectiveAutomationReadEnabled)
+            syncUnpersistedAutomationOptOutFlag()
+            return false
+        }
+    }
+
+    private func reconcilePendingAutomationRevocationsAndVaultSyncIfPossible(targetCapability: String? = nil) async {
+        await confirmHydratedJournalDirectorySyncedIfNeeded()
+        if let repo = repository, !editsLockedExcludingLock, !lifecycleSuspended, !shuttingDown {
+            _ = await confirmStartupVaultDirSyncForJournalIfNeeded(using: repo)
+        }
+        reconcilePendingAutomationRevocationsIfPossible(targetCapability: targetCapability)
+    }
+
+    /// Explicit user-triggered retry for pending automation opt-out journal reconciliation (Settings).
+    func retryAutomationJournalReconciliation(for capability: String? = nil) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown else { return }
+        journalReconcileFailureStreak = 0
+        nextJournalReconcileAttemptAt = .distantPast
+        let needsAsyncDirSync = !automationJournalHydratedUnconfirmedCapabilities.isEmpty
+            || !startupVaultDirSyncConfirmed
+            || vaultManifestDirSyncPending
+            || !automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+        if needsAsyncDirSync {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.retryAutomationJournalReconciliationAsync(for: capability)
+            }
+            return
+        }
+        reconcilePendingAutomationRevocationsIfPossible(targetCapability: capability)
+        updateRetryAutomationJournalStatus(for: capability)
+    }
+
+    func retryAutomationJournalReconciliationAsync(for capability: String? = nil) async {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown else { return }
+        journalReconcileFailureStreak = 0
+        nextJournalReconcileAttemptAt = .distantPast
+        await reconcilePendingAutomationRevocationsAndVaultSyncIfPossible(targetCapability: capability)
+        updateRetryAutomationJournalStatus(for: capability)
+    }
+
+    private func updateRetryAutomationJournalStatus(for capability: String?) {
+        let pendingCleared: Bool
+        if let capability {
+            pendingCleared = automationJournalRemovalFailedGen[capability] == nil
+                && !automationJournalUnreadable
+                && !automationJournalFailedCapabilities.contains(capability)
+                && !automationJournalHydratedUnconfirmedCapabilities.contains(capability)
+                && !automationManifestDurabilityUnconfirmedCapabilities.contains(capability)
+                && !vaultManifestDirSyncPending
+        } else {
+            pendingCleared = automationJournalRemovalFailedGen.isEmpty
+                && !automationJournalUnreadable
+                && !hasUnpersistedAutomationOptOut
+                && automationJournalHydratedUnconfirmedCapabilities.isEmpty
+                && automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+                && !vaultManifestDirSyncPending
+        }
+        if pendingCleared {
+            status = String(localized: "Automation opt-out journal updated.", bundle: L10n.bundle)
+        } else {
+            status = String(localized: "Could not update automation opt-out journal; affected capabilities remain disabled until reconciled.", bundle: L10n.bundle)
+        }
+    }
+
+    /// Updates the content-free locked/quit durability indicator whenever unresolved opt-out
+    /// journal persistence state changes. Excludes capabilities whose journal entry is already
+    /// durably persisted on disk (including failed re-enable removals, where relaunch is fail-closed).
+    private func syncUnpersistedAutomationOptOutFlag() {
+        let committed = isLibraryLocked ? enforcementSettings : lastCommittedSettings
+        func isUnpersisted(_ cap: String, committedEnabled: Bool) -> Bool {
+            let hydratedWithoutVaultSync = automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                && (!startupVaultDirSyncConfirmed || vaultManifestDirSyncPending)
+            let needsDurability = committedEnabled
+                || automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+                || hydratedWithoutVaultSync
+            guard needsDurability, !automationJournalConfirmedCapabilities.contains(cap) else { return false }
+            return automationJournalFailedCapabilities.contains(cap)
+                || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                || automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+        }
+        let hasUnpersisted =
+            isUnpersisted(AutomationRevocationJournal.control, committedEnabled: committed.effectiveAutomationControlEnabled)
+            || isUnpersisted(AutomationRevocationJournal.write, committedEnabled: committed.effectiveAutomationWriteEnabled)
+            || isUnpersisted(AutomationRevocationJournal.clipboard, committedEnabled: committed.effectiveAutomationClipboardEnabled)
+            || isUnpersisted(AutomationRevocationJournal.read, committedEnabled: committed.effectiveAutomationReadEnabled)
+        hasUnpersistedAutomationOptOut = hasUnpersisted
+    }
+
+    /// Retries persisting ONLY unresolved automation opt-outs (skipping capabilities already
+    /// positively confirmed durable in the per-vault sibling journal so a redundant rewrite
+    /// failure cannot falsely mark a durable opt-out as unpersisted).
+    @discardableResult
+    private func retryPendingAutomationJournalWritesIfNeeded() -> Bool {
+        var hydratedSynced = true
+        if !automationJournalHydratedUnconfirmedCapabilities.isEmpty {
+            if AutomationRevocationJournal.syncDirectory(for: revocationJournalDirectory) {
+                automationJournalConfirmedCapabilities.formUnion(automationJournalHydratedUnconfirmedCapabilities)
+                automationJournalFailedCapabilities.subtract(automationJournalHydratedUnconfirmedCapabilities)
+                automationJournalHydratedUnconfirmedCapabilities.removeAll()
+            } else {
+                hydratedSynced = false
+            }
+        }
+        var needed: [String] = []
+        let committed = isLibraryLocked ? enforcementSettings : lastCommittedSettings
+        func check(_ cap: String, revokedGen: Int?, committedEnabled: Bool) {
+            let needsDurability = committedEnabled || automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+            if (revokedGen != nil
+                    || automationJournalFailedCapabilities.contains(cap)
+                    || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                    || automationManifestDurabilityUnconfirmedCapabilities.contains(cap))
+                && !automationJournalConfirmedCapabilities.contains(cap)
+                && automationJournalRemovalFailedGen[cap] == nil
+                && needsDurability {
+                needed.append(cap)
+            }
+        }
+        check(AutomationRevocationJournal.control, revokedGen: automationControlRevokedAtSettingsGen, committedEnabled: committed.effectiveAutomationControlEnabled)
+        check(AutomationRevocationJournal.write, revokedGen: automationWriteRevokedAtSettingsGen, committedEnabled: committed.effectiveAutomationWriteEnabled)
+        check(AutomationRevocationJournal.clipboard, revokedGen: automationClipboardRevokedAtSettingsGen, committedEnabled: committed.effectiveAutomationClipboardEnabled)
+        check(AutomationRevocationJournal.read, revokedGen: automationReadRevokedAtSettingsGen, committedEnabled: committed.effectiveAutomationReadEnabled)
+        guard !needed.isEmpty else {
+            syncUnpersistedAutomationOptOutFlag()
+            return hydratedSynced
+        }
+        let persisted = AutomationRevocationJournal.add(needed, for: revocationJournalDirectory)
+        if persisted {
+            automationJournalConfirmedCapabilities.formUnion(needed)
+            automationJournalHydratedUnconfirmedCapabilities.subtract(needed)
+            automationJournalFailedCapabilities.subtract(needed)
+        } else {
+            automationJournalFailedCapabilities.formUnion(needed)
+        }
+        syncUnpersistedAutomationOptOutFlag()
+        return persisted && hydratedSynced
+    }
+
+    /// Reconciles any unresolved automation opt-outs into the encrypted manifest through FIFO
+    /// (and retries any still-current failed affirmative journal removals) as soon as the library
+    /// is unlocked, writable, and idle — preventing canceled opt-outs from silently reopening.
+    private func reconcilePendingAutomationRevocationsIfPossible(targetCapability: String? = nil) {
+        let writesOK = retryPendingAutomationJournalWritesIfNeeded()
+        // Retry failed affirmative re-enable removals ONLY when no newer opt-out has superseded them
+        // and the committed manifest still has the capability ON.
+        var pendingRemovals: [String] = []
+        func matchesTarget(_ cap: String) -> Bool { targetCapability == nil || targetCapability == cap }
+        if matchesTarget(AutomationRevocationJournal.control),
+           automationJournalRemovalFailedGen[AutomationRevocationJournal.control] != nil,
+           automationControlRevokedAtSettingsGen == nil,
+           !automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.control),
+           lastCommittedSettings.effectiveAutomationControlEnabled,
+           (pendingSettings?.effectiveAutomationControlEnabled ?? true) {
+            pendingRemovals.append(AutomationRevocationJournal.control)
+        }
+        if matchesTarget(AutomationRevocationJournal.write),
+           automationJournalRemovalFailedGen[AutomationRevocationJournal.write] != nil,
+           automationWriteRevokedAtSettingsGen == nil,
+           !automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.write),
+           lastCommittedSettings.effectiveAutomationWriteEnabled,
+           (pendingSettings?.effectiveAutomationWriteEnabled ?? true) {
+            pendingRemovals.append(AutomationRevocationJournal.write)
+        }
+        if matchesTarget(AutomationRevocationJournal.clipboard),
+           automationJournalRemovalFailedGen[AutomationRevocationJournal.clipboard] != nil,
+           automationClipboardRevokedAtSettingsGen == nil,
+           !automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.clipboard),
+           lastCommittedSettings.effectiveAutomationClipboardEnabled,
+           (pendingSettings?.effectiveAutomationClipboardEnabled ?? true) {
+            pendingRemovals.append(AutomationRevocationJournal.clipboard)
+        }
+        if matchesTarget(AutomationRevocationJournal.read),
+           automationJournalRemovalFailedGen[AutomationRevocationJournal.read] != nil,
+           automationReadRevokedAtSettingsGen == nil,
+           !automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.read),
+           lastCommittedSettings.effectiveAutomationReadEnabled,
+           (pendingSettings?.effectiveAutomationReadEnabled ?? true) {
+            pendingRemovals.append(AutomationRevocationJournal.read)
+        }
+        var hadJournalFailure = !writesOK
+        if !pendingRemovals.isEmpty {
+            switch AutomationRevocationJournal.removeWithOutcome(pendingRemovals, for: revocationJournalDirectory) {
+            case .succeeded:
+                for cap in pendingRemovals {
+                    automationJournalRemovalFailedGen.removeValue(forKey: cap)
+                    automationJournalConfirmedCapabilities.remove(cap)
+                    automationJournalHydratedUnconfirmedCapabilities.remove(cap)
+                    automationJournalFailedCapabilities.remove(cap)
+                }
+                syncAutomationRevocationGenerations()
+            case .failedAfterMutation:
+                // Journal unlink/rename already ran before directory fsync failed: invalidate
+                // prior durability confirmations so a newer opt-out cannot rely on a deleted entry.
+                automationJournalConfirmedCapabilities.subtract(pendingRemovals)
+                automationJournalHydratedUnconfirmedCapabilities.subtract(pendingRemovals)
+                hadJournalFailure = true
+            case .failedBeforeMutation:
+                hadJournalFailure = true
+            }
+            syncUnpersistedAutomationOptOutFlag()
+        }
+        guard libraryReady, !editsLocked, !lifecycleSuspended, !shuttingDown,
+              (recoveryMessage == nil || recoveryKind == .cleanupFailed),
+              pendingSettingsWriteTasks.isEmpty else {
+            recordJournalReconcileBackoff(failed: hadJournalFailure)
+            return
+        }
+        let needsControl = (automationJournalUnreadable || automationControlRevokedAtSettingsGen != nil || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.control)) && lastCommittedSettings.effectiveAutomationControlEnabled
+        let needsWrite = (automationJournalUnreadable || automationWriteRevokedAtSettingsGen != nil || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.write)) && lastCommittedSettings.effectiveAutomationWriteEnabled
+        let needsClipboard = (automationJournalUnreadable || automationClipboardRevokedAtSettingsGen != nil || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.clipboard)) && lastCommittedSettings.effectiveAutomationClipboardEnabled
+        let needsRead = (automationJournalUnreadable || automationReadRevokedAtSettingsGen != nil || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.read)) && lastCommittedSettings.effectiveAutomationReadEnabled
+        guard needsControl || needsWrite || needsClipboard || needsRead else {
+            if automationJournalUnreadable {
+                // Every capability is already OFF in the committed manifest; safely clear the corrupt journal
+                // ONLY if vault-directory sync has been confirmed in this process and no unconfirmed rename remains.
+                if startupVaultDirSyncConfirmed && !vaultManifestDirSyncPending && automationManifestDurabilityUnconfirmedCapabilities.isEmpty,
+                   AutomationRevocationJournal.clear(for: revocationJournalDirectory) {
+                    automationJournalUnreadable = false
+                    automationJournalFailedCapabilities.removeAll()
+                    automationJournalConfirmedCapabilities.removeAll()
+                    automationJournalHydratedUnconfirmedCapabilities.removeAll()
+                    automationJournalRemovalFailedGen.removeAll()
+                } else {
+                    hadJournalFailure = true
+                }
+                syncUnpersistedAutomationOptOutFlag()
+                recordJournalReconcileBackoff(failed: hadJournalFailure)
+                return
+            }
+            // Clear stale journal entries ONLY for capabilities that are durably OFF in the manifest
+            // (requiring confirmed vault-directory synchronization in this process) AND actually have
+            // tracked journal state. If vault-directory sync is still pending, record failure so
+            // backoff does not reset while making no progress.
+            var resolved: [String] = []
+            var blockedByUnconfirmedVaultSync = false
+            func considerResolved(_ cap: String, committedEnabled: Bool) {
+                guard matchesTarget(cap), !committedEnabled else { return }
+                let hasTrackedState = automationJournalConfirmedCapabilities.contains(cap)
+                    || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                    || automationJournalFailedCapabilities.contains(cap)
+                    || automationJournalRemovalFailedGen[cap] != nil
+                guard hasTrackedState else { return }
+                guard startupVaultDirSyncConfirmed,
+                      !vaultManifestDirSyncPending,
+                      !automationManifestDurabilityUnconfirmedCapabilities.contains(cap) else {
+                    blockedByUnconfirmedVaultSync = true
+                    return
+                }
+                resolved.append(cap)
+            }
+            considerResolved(AutomationRevocationJournal.control, committedEnabled: lastCommittedSettings.effectiveAutomationControlEnabled)
+            considerResolved(AutomationRevocationJournal.write, committedEnabled: lastCommittedSettings.effectiveAutomationWriteEnabled)
+            considerResolved(AutomationRevocationJournal.clipboard, committedEnabled: lastCommittedSettings.effectiveAutomationClipboardEnabled)
+            considerResolved(AutomationRevocationJournal.read, committedEnabled: lastCommittedSettings.effectiveAutomationReadEnabled)
+            if blockedByUnconfirmedVaultSync || vaultManifestDirSyncPending {
+                hadJournalFailure = true
+            }
+            if !resolved.isEmpty {
+                let requireDirSyncWhenAbsent = resolved.contains(where: { automationJournalRemovalFailedGen[$0] != nil })
+                switch AutomationRevocationJournal.removeWithOutcome(resolved, for: revocationJournalDirectory, requireSyncWhenAbsent: requireDirSyncWhenAbsent) {
+                case .succeeded:
+                    for cap in resolved {
+                        automationJournalFailedCapabilities.remove(cap)
+                        automationJournalConfirmedCapabilities.remove(cap)
+                        automationJournalHydratedUnconfirmedCapabilities.remove(cap)
+                        automationJournalRemovalFailedGen.removeValue(forKey: cap)
+                    }
+                    syncAutomationRevocationGenerations()
+                case .failedAfterMutation:
+                    automationJournalConfirmedCapabilities.subtract(resolved)
+                    automationJournalHydratedUnconfirmedCapabilities.subtract(resolved)
+                    for cap in resolved {
+                        automationJournalRemovalFailedGen[cap] = settingsGeneration
+                    }
+                    hadJournalFailure = true
+                case .failedBeforeMutation:
+                    for cap in resolved {
+                        automationJournalRemovalFailedGen[cap] = settingsGeneration
+                    }
+                    hadJournalFailure = true
+                }
+            }
+            syncUnpersistedAutomationOptOutFlag()
+            recordJournalReconcileBackoff(failed: hadJournalFailure)
+            return
+        }
+        recordJournalReconcileBackoff(failed: hadJournalFailure)
+        updateSettings { settings in
+            if needsControl { settings.automationControlEnabled = nil }
+            if needsWrite { settings.automationWriteEnabled = nil }
+            if needsClipboard { settings.automationClipboardEnabled = nil }
+            if needsRead { settings.automationReadEnabled = nil }
+        }
+    }
+
+    private func recordJournalReconcileBackoff(failed: Bool) {
+        if failed {
+            journalReconcileFailureStreak = min(journalReconcileFailureStreak + 1, 5)
+            let delay = min(300.0, 30.0 * pow(2.0, Double(journalReconcileFailureStreak - 1)))
+            nextJournalReconcileAttemptAt = nowProvider().addingTimeInterval(delay)
+        } else {
+            journalReconcileFailureStreak = 0
+            nextJournalReconcileAttemptAt = .distantPast
+        }
+    }
+
+    private func applyAutomationRevocationLatches(to settings: inout Settings) {
+        if automationControlRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationControlEnabled ?? false) {
+            settings.automationControlEnabled = nil
+        }
+        if automationWriteRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationWriteEnabled ?? false) {
+            settings.automationWriteEnabled = nil
+        }
+        if automationClipboardRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationClipboardEnabled ?? false) {
+            settings.automationClipboardEnabled = nil
+        }
+        if automationReadRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationReadEnabled ?? false) {
+            settings.automationReadEnabled = nil
+        }
+    }
+
+    func updateSettings(_ transform: (inout Settings) -> Void, onCommitStatus: String? = nil, onSettled: (@MainActor (Bool) -> Void)? = nil) {
+        var settings = state.settings
+        applyAutomationRevocationLatches(to: &settings)
+        let before = settings
+        transform(&settings)
+        let intents = AutomationAffirmationIntents(
+            control: settings.effectiveAutomationControlEnabled && !before.effectiveAutomationControlEnabled,
+            write: settings.effectiveAutomationWriteEnabled && !before.effectiveAutomationWriteEnabled,
+            clipboard: settings.effectiveAutomationClipboardEnabled && !before.effectiveAutomationClipboardEnabled,
+            read: settings.effectiveAutomationReadEnabled && !before.effectiveAutomationReadEnabled
+        )
+        updateSettings(settings, isShortcutEdit: false, automationAffirmations: intents, onCommitStatus: onCommitStatus, onSettled: onSettled)
     }
     private func updateShortcutSettings(_ transform: (inout Settings) -> Void) {
-        var settings = state.settings; transform(&settings); updateSettings(settings, isShortcutEdit: true)
+        var settings = state.settings
+        applyAutomationRevocationLatches(to: &settings)
+        let before = settings
+        transform(&settings)
+        let intents = AutomationAffirmationIntents(
+            control: settings.effectiveAutomationControlEnabled && !before.effectiveAutomationControlEnabled,
+            write: settings.effectiveAutomationWriteEnabled && !before.effectiveAutomationWriteEnabled,
+            clipboard: settings.effectiveAutomationClipboardEnabled && !before.effectiveAutomationClipboardEnabled,
+            read: settings.effectiveAutomationReadEnabled && !before.effectiveAutomationReadEnabled
+        )
+        updateSettings(settings, isShortcutEdit: true, automationAffirmations: intents, onCommitStatus: nil, onSettled: nil)
     }
     private func loginChoice(_ enabled: Bool, previous: Bool) -> Bool {
         guard enabled != previous else { return enabled }
@@ -2344,11 +3597,25 @@ struct ExplicitOCRResult: Equatable, Sendable {
         catch { status = String(localized: "Launch at login could not be changed. Use a packaged app and review macOS Login Items.", bundle: L10n.bundle); return previous }
     }
     func updateSettings(_ requested: Settings, isShortcutEdit: Bool = false) {
-        guard !editsLocked else { status = String(localized: "Settings are locked until Winnel can open your library.", bundle: L10n.bundle); return }
+        updateSettings(requested, isShortcutEdit: isShortcutEdit, automationAffirmations: nil, onCommitStatus: nil, onSettled: nil)
+    }
+    private func updateSettings(
+        _ requested: Settings,
+        isShortcutEdit: Bool,
+        automationAffirmations: AutomationAffirmationIntents?,
+        onCommitStatus: String?,
+        onSettled: (@MainActor (Bool) -> Void)?
+    ) {
+        guard !editsLocked else {
+            status = String(localized: "Settings are locked until Winnel can open your library.", bundle: L10n.bundle)
+            onSettled?(false)
+            return
+        }
         let baseline = state.settings
         let promotesRAM = (lastCommittedSettings.retention == .ramOnly || baseline.retention == .ramOnly) && requested.retention != .ramOnly
         if promotesRAM && (lifecycleSuspended || shuttingDown) {
             status = String(localized: "Resume after lock or sleep before switching from RAM-only retention.", bundle: L10n.bundle)
+            onSettled?(false)
             return
         }
         settingsGeneration += 1; let settingsWrite = settingsGeneration
@@ -2356,14 +3623,135 @@ struct ExplicitOCRResult: Equatable, Sendable {
         // Withdrawing update consent takes effect at once, before the write commits.
         if !requested.updateChecksEnabled { onUpdatePreference?(false) }
         var settings = requested
+        var affirmations: AutomationAffirmationIntents
+        if let automationAffirmations {
+            affirmations = automationAffirmations
+        } else {
+            // Direct full-Settings caller: never allow a stale rolled-back `true` copied from
+            // `state.settings` to clear a revocation latch without an explicit false -> true change.
+            var derived = AutomationAffirmationIntents()
+            if automationControlRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationControlEnabled ?? false) {
+                if requested.effectiveAutomationControlEnabled && !baseline.effectiveAutomationControlEnabled {
+                    derived.control = true
+                } else if requested.effectiveAutomationControlEnabled {
+                    settings.automationControlEnabled = nil
+                }
+            }
+            if automationWriteRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationWriteEnabled ?? false) {
+                if requested.effectiveAutomationWriteEnabled && !baseline.effectiveAutomationWriteEnabled {
+                    derived.write = true
+                } else if requested.effectiveAutomationWriteEnabled {
+                    settings.automationWriteEnabled = nil
+                }
+            }
+            if automationClipboardRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationClipboardEnabled ?? false) {
+                if requested.effectiveAutomationClipboardEnabled && !baseline.effectiveAutomationClipboardEnabled {
+                    derived.clipboard = true
+                } else if requested.effectiveAutomationClipboardEnabled {
+                    settings.automationClipboardEnabled = nil
+                }
+            }
+            if automationReadRevokedAtSettingsGen != nil && !(pendingSettings?.effectiveAutomationReadEnabled ?? false) {
+                if requested.effectiveAutomationReadEnabled && !baseline.effectiveAutomationReadEnabled {
+                    derived.read = true
+                } else if requested.effectiveAutomationReadEnabled {
+                    settings.automationReadEnabled = nil
+                }
+            }
+            affirmations = derived
+        }
+        // Fail closed: refuse re-enabling any capability whose opt-out journal state could not be verified or persisted.
+        var blockedByJournalFailure = false
+        if (automationJournalUnreadable || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.control)) && settings.effectiveAutomationControlEnabled {
+            settings.automationControlEnabled = nil
+            affirmations.control = false
+            blockedByJournalFailure = true
+        }
+        if (automationJournalUnreadable || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.write)) && settings.effectiveAutomationWriteEnabled {
+            settings.automationWriteEnabled = nil
+            affirmations.write = false
+            blockedByJournalFailure = true
+        }
+        if (automationJournalUnreadable || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.clipboard)) && settings.effectiveAutomationClipboardEnabled {
+            settings.automationClipboardEnabled = nil
+            affirmations.clipboard = false
+            blockedByJournalFailure = true
+        }
+        if (automationJournalUnreadable || automationJournalFailedCapabilities.contains(AutomationRevocationJournal.read)) && settings.effectiveAutomationReadEnabled {
+            settings.automationReadEnabled = nil
+            affirmations.read = false
+            blockedByJournalFailure = true
+        }
+        if blockedByJournalFailure {
+            status = String(localized: "Automation opt-out journal could not be verified; affected capabilities remain disabled.", bundle: L10n.bundle)
+        }
         let previousLaunchAtLogin = state.settings.launchAtLogin
         settings.launchAtLogin = loginChoice(requested.launchAtLogin, previous: previousLaunchAtLogin)
         if settings.launchAtLogin != previousLaunchAtLogin {
             launchAtLoginAppliedValue = settings.launchAtLogin
         }
         let committedSettings = settings
+        // Record latest explicit OFF / affirmative-ON mutation generation per capability so out-of-order
+        // completion hooks can never overwrite newer journal bookkeeping.
+        if affirmations.control { automationControlLatestMutationGen = settingsWrite }
+        if affirmations.write { automationWriteLatestMutationGen = settingsWrite }
+        if affirmations.clipboard { automationClipboardLatestMutationGen = settingsWrite }
+        if affirmations.read { automationReadLatestMutationGen = settingsWrite }
+        // Latch any automation consent opt-out against this exact `settingsGeneration`, invalidate
+        // any obsolete pending journal-removal retry IMMEDIATELY before journal I/O, and record
+        // the opt-out durably in `AutomationRevocationJournal`.
+        var journalAdditions: [String] = []
+        if !settings.effectiveAutomationControlEnabled {
+            automationControlLatestMutationGen = settingsWrite
+            automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.control)
+            automationControlRevokedAtSettingsGen = settingsWrite
+            automationControlGeneration &+= 1
+            if lastCommittedSettings.effectiveAutomationControlEnabled || baseline.effectiveAutomationControlEnabled {
+                journalAdditions.append(AutomationRevocationJournal.control)
+            }
+        }
+        if !settings.effectiveAutomationWriteEnabled {
+            automationWriteLatestMutationGen = settingsWrite
+            automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.write)
+            automationWriteRevokedAtSettingsGen = settingsWrite
+            automationWriteGeneration &+= 1
+            if lastCommittedSettings.effectiveAutomationWriteEnabled || baseline.effectiveAutomationWriteEnabled {
+                journalAdditions.append(AutomationRevocationJournal.write)
+            }
+        }
+        if !settings.effectiveAutomationClipboardEnabled {
+            automationClipboardLatestMutationGen = settingsWrite
+            automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.clipboard)
+            automationClipboardRevokedAtSettingsGen = settingsWrite
+            automationClipboardGeneration &+= 1
+            if lastCommittedSettings.effectiveAutomationClipboardEnabled || baseline.effectiveAutomationClipboardEnabled {
+                journalAdditions.append(AutomationRevocationJournal.clipboard)
+            }
+        }
+        if !settings.effectiveAutomationReadEnabled {
+            automationReadLatestMutationGen = settingsWrite
+            automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.read)
+            automationReadRevokedAtSettingsGen = settingsWrite
+            automationReadGeneration &+= 1
+            if lastCommittedSettings.effectiveAutomationReadEnabled || baseline.effectiveAutomationReadEnabled {
+                journalAdditions.append(AutomationRevocationJournal.read)
+            }
+        }
+        if !journalAdditions.isEmpty {
+            let persisted = AutomationRevocationJournal.add(journalAdditions, for: revocationJournalDirectory)
+            if !persisted {
+                automationJournalFailedCapabilities.formUnion(journalAdditions)
+                status = String(localized: "Could not durably record automation opt-out; affected capabilities remain disabled until saved.", bundle: L10n.bundle)
+            } else {
+                automationJournalConfirmedCapabilities.formUnion(journalAdditions)
+                automationJournalFailedCapabilities.subtract(journalAdditions)
+            }
+            syncUnpersistedAutomationOptOutFlag()
+        }
         if settings.captureEnabled != baseline.captureEnabled || settings.capturePaused != baseline.capturePaused || settings.pauseUntil != baseline.pauseUntil {
             pendingSettingsTouchesCapture = true
+            pendingPauseRestoration = nil
+            hasUnpersistedPauseRestoration = false
         }
         pendingSettings = settings
         updateSettingsOnly(settings)
@@ -2379,7 +3767,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
             settings.captureByteLimit != baseline.captureByteLimit ||
             settings.effectiveSkippedCaptureKinds != baseline.effectiveSkippedCaptureKinds ||
             settings.effectiveEnabledSecretIgnorePresetIDs != baseline.effectiveEnabledSecretIgnorePresetIDs ||
-            settings.effectiveCustomIgnoreRules != baseline.effectiveCustomIgnoreRules
+            settings.effectiveCustomIgnoreRules != baseline.effectiveCustomIgnoreRules ||
+            settings.effectiveAllowAutoStackInRAMOnly != baseline.effectiveAllowAutoStackInRAMOnly ||
+            settings.effectiveAutoStackRules != baseline.effectiveAutoStackRules
         // Withdrawing background OCR takes effect immediately; enabling activates only post-commit.
         if !settings.effectiveAutomaticImageOCREnabled {
             backgroundOCRWorkerID = nil
@@ -2399,14 +3789,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let startResetGen = resetGeneration
         let settingsTaskID = UUID()
         let task = Task { [weak self] in
-            guard let self else { return }
+            var didCommit = false
             defer {
-                self.pendingSettingsWriteTasks.removeValue(forKey: settingsTaskID)
-                if self.pendingSettings == nil && self.pendingSettingsWriteTasks.isEmpty {
+                onSettled?(didCommit)
+                self?.pendingSettingsWriteTasks.removeValue(forKey: settingsTaskID)
+                self?.syncAutomationRevocationGenerations()
+                if let self, self.pendingSettings == nil && self.pendingSettingsWriteTasks.isEmpty {
                     self.reconcileLaunchAtLoginToCommitted()
                 }
             }
-            guard let repository = self.repository else { return }
+            guard let self, let repository = self.repository else { return }
             do {
                 let snapshot = try await repository.mutate(
                     isStillAuthorized: { [weak self] in
@@ -2450,6 +3842,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     if merged.effectiveCustomIgnoreRules.count > ContentIgnoreRule.maxRules {
                         throw SettingsValidationError.customRuleLimitExceeded
                     }
+                    if merged.effectiveAutoStackRules.count > AutoStackRule.maxRules {
+                        throw SettingsValidationError.autoStackRuleLimitExceeded
+                    }
                     if merged.effectiveEnabledSecretIgnorePresetIDs.count > 64 {
                         throw SettingsValidationError.secretPresetLimitExceeded
                     }
@@ -2457,6 +3852,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         || merged.effectiveDirectPasteAllowlist.count > 4_096
                         || merged.effectiveDirectPasteDenylist.count > 4_096 {
                         throw SettingsValidationError.collectionLimitExceeded
+                    }
+                    let existingRuleIDs = Set(state.settings.effectiveAutoStackRules.map(\.id))
+                    let liveStackIDs = Set(state.stacks.map(\.id))
+                    for rule in merged.effectiveAutoStackRules where !existingRuleIDs.contains(rule.id) {
+                        guard liveStackIDs.contains(rule.targetStackID) else {
+                            throw SettingsValidationError.missingAutoStackTarget
+                        }
                     }
                     state.settings = merged
                     if state.wave1MetadataBytes > previousMetadataBytes,
@@ -2467,6 +3869,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     _ = state.enforceRetention(now: Date(), sessionRetainedIDs: retainedQueueIDs)
                 }
                 if let beforeSettingsApply { await beforeSettingsApply() }
+                self.pendingSettingsWriteTasks.removeValue(forKey: settingsTaskID)
                 if settingsWrite == settingsGeneration {
                     pendingSettings = nil
                     pendingSettingsTouchesCapture = false
@@ -2476,12 +3879,224 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         syncCapturePolicy()
                     }
                 }
+                // Clear a revocation latch ONLY when an explicit affirmative settings transaction
+                // generated strictly AFTER the opt-out commits DURABLY to disk (vault-directory
+                // `fsync` confirmed and no pending directory sync carried on the repository) AND the
+                // sibling journal update succeeds. Record unconfirmed manifest durability by committed
+                // repository revision BEFORE checking settings-generation currency so superseded or
+                // delayed completions (even behind a newer RAM-only snapshot) can never drop an
+                // unresolved OFF commit, and reject obsolete snapshots from discharging newer markers.
+                let didSyncManifestOnDisk = snapshot.manifestDirSyncedOnCommit
+                let snapshotUnconfirmed = snapshot.manifestDurabilityUnconfirmed || snapshot.manifestDirSyncPending
+                let isStaleUnconfirmed = snapshotUnconfirmed && snapshot.revision <= lastConfirmedVaultDirSyncRevision
+                if !snapshotUnconfirmed && didSyncManifestOnDisk {
+                    confirmVaultDirSynced(atRevision: snapshot.revision)
+                } else if snapshotUnconfirmed && !isStaleUnconfirmed {
+                    vaultManifestDirSyncPending = true
+                    lastUnconfirmedVaultDirSyncRevision = max(lastUnconfirmedVaultDirSyncRevision, snapshot.revision)
+                }
+                let manifestSyncedDurably = (!snapshotUnconfirmed || isStaleUnconfirmed)
+                    && !vaultManifestDirSyncPending
+                    && (didSyncManifestOnDisk || startupVaultDirSyncConfirmed)
+                    && snapshot.revision >= appliedRevision
+                var offJournalRemovals: [String] = []
+                var affirmativeRemovals: [String] = []
+                @MainActor func processCapabilityCompletion(
+                    _ cap: String,
+                    enabledInSnapshot: Bool,
+                    wasEnabledBefore: Bool,
+                    affirmed: Bool,
+                    latestMutGen: Int,
+                    revokedGen: inout Int?
+                ) {
+                    let hasTrackedJournalOrPending = journalAdditions.contains(cap)
+                        || automationJournalConfirmedCapabilities.contains(cap)
+                        || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                        || automationJournalFailedCapabilities.contains(cap)
+                        || automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+                        || automationJournalRemovalFailedGen[cap] != nil
+                    // 1. Committed-revision durability bookkeeping (independent of superseded
+                    //    settings generations AND newer non-committing RAM-only snapshots!):
+                    if snapshotUnconfirmed {
+                        if snapshot.revision > lastConfirmedVaultDirSyncRevision && !enabledInSnapshot
+                            && (wasEnabledBefore || hasTrackedJournalOrPending) {
+                            automationManifestDurabilityUnconfirmedCapabilities.insert(cap)
+                            unconfirmedManifestRevisionByCapability[cap] = max(unconfirmedManifestRevisionByCapability[cap] ?? 0, snapshot.revision)
+                            if !automationJournalConfirmedCapabilities.contains(cap) {
+                                automationJournalFailedCapabilities.insert(cap)
+                            }
+                        }
+                    } else if manifestSyncedDurably,
+                              lastConfirmedVaultDirSyncRevision >= (unconfirmedManifestRevisionByCapability[cap] ?? 0) {
+                        automationManifestDurabilityUnconfirmedCapabilities.remove(cap)
+                        unconfirmedManifestRevisionByCapability.removeValue(forKey: cap)
+                    }
+
+                    // 2. Journal cleanup / affirmative-enable removal (currency-guarded per capability):
+                    let isCurrent = settingsWrite >= latestMutGen
+                        && (revokedGen.map({ settingsWrite >= $0 }) ?? true)
+                        && (automationJournalRemovalFailedGen[cap].map({ settingsWrite >= $0 }) ?? true)
+                    let durableForCleanup = manifestSyncedDurably
+                        && !automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+                    if !enabledInSnapshot {
+                        guard isCurrent else { return }
+                        if durableForCleanup {
+                            if hasTrackedJournalOrPending {
+                                offJournalRemovals.append(cap)
+                            } else {
+                                automationJournalFailedCapabilities.remove(cap)
+                                automationJournalConfirmedCapabilities.remove(cap)
+                                automationJournalHydratedUnconfirmedCapabilities.remove(cap)
+                                automationJournalRemovalFailedGen.removeValue(forKey: cap)
+                            }
+                        }
+                    } else if settingsWrite >= latestMutGen,
+                              ((affirmed && revokedGen.map({ settingsWrite > $0 }) == true)
+                                || (revokedGen == nil && automationJournalRemovalFailedGen[cap] != nil)) {
+                        if durableForCleanup {
+                            affirmativeRemovals.append(cap)
+                        } else {
+                            // Do not discard journal entries on an unconfirmed manifest rename.
+                            automationJournalRemovalFailedGen[cap] = settingsWrite
+                            revokedGen = nil
+                        }
+                    }
+                }
+                processCapabilityCompletion(
+                    AutomationRevocationJournal.control,
+                    enabledInSnapshot: snapshot.state.settings.effectiveAutomationControlEnabled,
+                    wasEnabledBefore: lastCommittedSettings.effectiveAutomationControlEnabled,
+                    affirmed: affirmations.control,
+                    latestMutGen: automationControlLatestMutationGen,
+                    revokedGen: &automationControlRevokedAtSettingsGen
+                )
+                processCapabilityCompletion(
+                    AutomationRevocationJournal.write,
+                    enabledInSnapshot: snapshot.state.settings.effectiveAutomationWriteEnabled,
+                    wasEnabledBefore: lastCommittedSettings.effectiveAutomationWriteEnabled,
+                    affirmed: affirmations.write,
+                    latestMutGen: automationWriteLatestMutationGen,
+                    revokedGen: &automationWriteRevokedAtSettingsGen
+                )
+                processCapabilityCompletion(
+                    AutomationRevocationJournal.clipboard,
+                    enabledInSnapshot: snapshot.state.settings.effectiveAutomationClipboardEnabled,
+                    wasEnabledBefore: lastCommittedSettings.effectiveAutomationClipboardEnabled,
+                    affirmed: affirmations.clipboard,
+                    latestMutGen: automationClipboardLatestMutationGen,
+                    revokedGen: &automationClipboardRevokedAtSettingsGen
+                )
+                processCapabilityCompletion(
+                    AutomationRevocationJournal.read,
+                    enabledInSnapshot: snapshot.state.settings.effectiveAutomationReadEnabled,
+                    wasEnabledBefore: lastCommittedSettings.effectiveAutomationReadEnabled,
+                    affirmed: affirmations.read,
+                    latestMutGen: automationReadLatestMutationGen,
+                    revokedGen: &automationReadRevokedAtSettingsGen
+                )
+                var affirmativeJournalFailure = false
+                if automationJournalUnreadable {
+                    let allCommittedOff = !snapshot.state.settings.effectiveAutomationControlEnabled
+                        && !snapshot.state.settings.effectiveAutomationWriteEnabled
+                        && !snapshot.state.settings.effectiveAutomationClipboardEnabled
+                        && !snapshot.state.settings.effectiveAutomationReadEnabled
+                    if manifestSyncedDurably && automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+                        && settingsWrite == settingsGeneration && allCommittedOff
+                        && AutomationRevocationJournal.clear(for: revocationJournalDirectory) {
+                        automationJournalUnreadable = false
+                        automationJournalFailedCapabilities.removeAll()
+                        automationJournalConfirmedCapabilities.removeAll()
+                        automationJournalHydratedUnconfirmedCapabilities.removeAll()
+                        automationJournalRemovalFailedGen.removeAll()
+                    }
+                } else {
+                    if !offJournalRemovals.isEmpty {
+                        let requireDirSyncWhenAbsent = offJournalRemovals.contains(where: { automationJournalRemovalFailedGen[$0] != nil })
+                        switch AutomationRevocationJournal.removeWithOutcome(offJournalRemovals, for: revocationJournalDirectory, requireSyncWhenAbsent: requireDirSyncWhenAbsent) {
+                        case .succeeded:
+                            for cap in offJournalRemovals {
+                                automationJournalFailedCapabilities.remove(cap)
+                                automationJournalConfirmedCapabilities.remove(cap)
+                                automationJournalHydratedUnconfirmedCapabilities.remove(cap)
+                                automationJournalRemovalFailedGen.removeValue(forKey: cap)
+                            }
+                        case .failedAfterMutation:
+                            automationJournalConfirmedCapabilities.subtract(offJournalRemovals)
+                            automationJournalHydratedUnconfirmedCapabilities.subtract(offJournalRemovals)
+                            for cap in offJournalRemovals {
+                                automationJournalFailedCapabilities.remove(cap)
+                                automationJournalRemovalFailedGen[cap] = settingsWrite
+                            }
+                        case .failedBeforeMutation:
+                            for cap in offJournalRemovals {
+                                automationJournalFailedCapabilities.remove(cap)
+                                automationJournalRemovalFailedGen[cap] = settingsWrite
+                            }
+                        }
+                    }
+                    if !affirmativeRemovals.isEmpty {
+                        let removalOutcome = AutomationRevocationJournal.removeWithOutcome(affirmativeRemovals, for: revocationJournalDirectory, requireSyncWhenAbsent: true)
+                        switch removalOutcome {
+                        case .succeeded:
+                            if affirmativeRemovals.contains(AutomationRevocationJournal.control) {
+                                automationControlRevokedAtSettingsGen = nil
+                                automationJournalFailedCapabilities.remove(AutomationRevocationJournal.control)
+                                automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.control)
+                                automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.control)
+                                automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.control)
+                            }
+                            if affirmativeRemovals.contains(AutomationRevocationJournal.write) {
+                                automationWriteRevokedAtSettingsGen = nil
+                                automationJournalFailedCapabilities.remove(AutomationRevocationJournal.write)
+                                automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.write)
+                                automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.write)
+                                automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.write)
+                            }
+                            if affirmativeRemovals.contains(AutomationRevocationJournal.clipboard) {
+                                automationClipboardRevokedAtSettingsGen = nil
+                                automationJournalFailedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                                automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                                automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                                automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.clipboard)
+                            }
+                            if affirmativeRemovals.contains(AutomationRevocationJournal.read) {
+                                automationReadRevokedAtSettingsGen = nil
+                                automationJournalFailedCapabilities.remove(AutomationRevocationJournal.read)
+                                automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.read)
+                                automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.read)
+                                automationJournalRemovalFailedGen.removeValue(forKey: AutomationRevocationJournal.read)
+                            }
+                        case .failedBeforeMutation, .failedAfterMutation:
+                            if removalOutcome == .failedAfterMutation {
+                                automationJournalConfirmedCapabilities.subtract(affirmativeRemovals)
+                                automationJournalHydratedUnconfirmedCapabilities.subtract(affirmativeRemovals)
+                            }
+                            for cap in affirmativeRemovals {
+                                automationJournalRemovalFailedGen[cap] = settingsWrite
+                                if cap == AutomationRevocationJournal.control { automationControlRevokedAtSettingsGen = nil }
+                                if cap == AutomationRevocationJournal.write { automationWriteRevokedAtSettingsGen = nil }
+                                if cap == AutomationRevocationJournal.clipboard { automationClipboardRevokedAtSettingsGen = nil }
+                                if cap == AutomationRevocationJournal.read { automationReadRevokedAtSettingsGen = nil }
+                            }
+                            affirmativeJournalFailure = true
+                        }
+                    }
+                }
+                journalReconcileFailureStreak = 0
+                nextJournalReconcileAttemptAt = .distantPast
+                didCommit = true
+                syncUnpersistedAutomationOptOutFlag()
                 apply(snapshot)
                 // A newer write supersedes this one: only the latest may publish its effects.
                 guard settingsWrite == settingsGeneration else { return }
                 reconcileLaunchAtLoginToCommitted()
                 onUpdatePreference?(state.settings.updateChecksEnabled)
                 guard recoveryMessage == nil else { return }
+                if affirmativeJournalFailure {
+                    status = String(localized: "Could not update automation opt-out journal; affected capabilities remain disabled until reconciled.", bundle: L10n.bundle)
+                } else if let onCommitStatus {
+                    status = onCommitStatus
+                }
                 let committedShortcutsMatchRequest =
                     lastCommittedSettings.paletteShortcutKeyCode == committedSettings.paletteShortcutKeyCode &&
                     lastCommittedSettings.paletteShortcutModifiers == committedSettings.paletteShortcutModifiers &&
@@ -2530,12 +4145,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 switch validationError {
                 case .customRuleLimitExceeded:
                     status = String(localized: "You can save up to 32 custom privacy ignore rules.", bundle: L10n.bundle)
+                case .autoStackRuleLimitExceeded:
+                    status = String(localized: "You can save up to 32 smart auto-stack rules.", bundle: L10n.bundle)
                 case .secretPresetLimitExceeded:
                     status = String(localized: "Too many secret ignore presets are configured.", bundle: L10n.bundle)
                 case .collectionLimitExceeded:
                     status = String(localized: "That app list has reached Winnel's maximum limit of 4,096 entries.", bundle: L10n.bundle)
                 case .metadataLimitExceeded:
                     status = String(localized: "That setting exceeds Winnel's encrypted metadata limit. Shorten notes, snippets, or custom rules first.", bundle: L10n.bundle)
+                case .missingAutoStackTarget:
+                    status = String(localized: "That saved stack is no longer available.", bundle: L10n.bundle)
                 }
             } catch LibraryError.manifestTooLarge {
                 guard settingsWrite == settingsGeneration else { return }
@@ -2668,6 +4287,37 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
             result.customIgnoreRules = merged.isEmpty ? nil : merged
         }
+        if requested.allowAutoStackInRAMOnly != baseline.allowAutoStackInRAMOnly { result.allowAutoStackInRAMOnly = requested.allowAutoStackInRAMOnly }
+        if requested.dropShelfEnabled != baseline.dropShelfEnabled { result.dropShelfEnabled = requested.dropShelfEnabled }
+        if requested.automationControlEnabled != baseline.automationControlEnabled { result.automationControlEnabled = requested.automationControlEnabled }
+        if requested.automationWriteEnabled != baseline.automationWriteEnabled { result.automationWriteEnabled = requested.automationWriteEnabled }
+        if requested.automationClipboardEnabled != baseline.automationClipboardEnabled { result.automationClipboardEnabled = requested.automationClipboardEnabled }
+        if requested.automationReadEnabled != baseline.automationReadEnabled { result.automationReadEnabled = requested.automationReadEnabled }
+        if requested.effectiveAutoStackRules != baseline.effectiveAutoStackRules {
+            let baseByID = Dictionary(uniqueKeysWithValues: baseline.effectiveAutoStackRules.map { ($0.id, $0) })
+            let reqByID = Dictionary(uniqueKeysWithValues: requested.effectiveAutoStackRules.map { ($0.id, $0) })
+            var merged = result.effectiveAutoStackRules
+            merged.removeAll { baseByID[$0.id] != nil && reqByID[$0.id] == nil }
+            for rule in requested.effectiveAutoStackRules {
+                if let idx = merged.firstIndex(where: { $0.id == rule.id }) {
+                    if baseByID[rule.id] != rule { merged[idx] = rule }
+                } else if baseByID[rule.id] == nil {
+                    merged.append(rule)
+                }
+            }
+            // Preserve explicit user reordering when the same baseline rule IDs were reordered.
+            let baseOrder = baseline.effectiveAutoStackRules.map(\.id)
+            let reqOrder = requested.effectiveAutoStackRules.map(\.id)
+            if baseOrder != reqOrder && Set(baseOrder) == Set(reqOrder) {
+                let rankByID = Dictionary(uniqueKeysWithValues: reqOrder.enumerated().map { ($1, $0) })
+                merged.sort { lhs, rhs in
+                    let lRank = rankByID[lhs.id] ?? Int.max
+                    let rRank = rankByID[rhs.id] ?? Int.max
+                    return lRank < rRank
+                }
+            }
+            result.autoStackRules = merged.isEmpty ? nil : merged
+        }
         return result
     }
     func finishOnboarding(capture: Bool? = nil, directPaste: Bool, launchAtLogin: Bool, updates: Bool) {
@@ -2767,22 +4417,32 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
     }
     func loadPreview(_ id: UUID) {
-        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewOCRText = nil; previewGeneration += 1
+        previewPayload = nil; previewThumbnailData = nil; previewThumbnailImage = nil; previewThumbnailFinished = false; previewLinkAction = nil; previewCodeHighlight = nil; previewSafeHTML = nil; previewOCRText = nil; previewGeneration += 1
         previewTargetID = nil
         let generation = previewGeneration
-        let targetItem = indexCache.itemsByID[id] ?? state.items.first { $0.id == id }
-        let itemKind = targetItem?.kind
+        guard let targetItem = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+              isOrdinarilyEligibleStrict(targetItem) else {
+            return
+        }
+        let expectedOccurrence = targetItem.occurrenceToken
+        let itemKind = targetItem.kind
+        let fallbackPreviewText = targetItem.textPreview
         let isImage = itemKind == .image
         let isURL = itemKind == .url
+        let isFiles = itemKind == .files
         let scheduledBefore = contentSlots[.preview]?.id
         runContentOperation(kind: .preview) { operation in
             // A load that ends without publishing releases the target so reselecting retries.
             defer { if self.previewGeneration == generation, self.previewPayload == nil, self.previewTargetID == id { self.previewTargetID = nil } }
             do {
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation else { return }
-                guard let payload = try await self.repository?.payloadIfLive(id) else { return }
+                guard let payload = try await self.repository?.payloadIfLive(
+                    id,
+                    requiringOccurrence: expectedOccurrence,
+                    requireOrdinarilyEligible: true
+                ) else { return }
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation else { return }
-                let (preview, thumbnail, linkAction) = try await self.detachedContent { () -> (ClipPayload, Data?, PreviewLinkAction?) in
+                let (preview, thumbnail, linkAction, codeHighlight, safeHTML) = try await self.detachedContent { () -> (ClipPayload, Data?, PreviewLinkAction?, CodeHighlightResult?, SafeHTMLPreviewResult?) in
                     let preview = Self.resolvingFileMetadata(payload)
                     try Task.checkCancellation()
                     let bytes = isImage ? payload.representations.first { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) }?.data : nil
@@ -2797,21 +4457,48 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     } else {
                         linkAction = nil
                     }
-                    return (preview, thumbnail, linkAction)
+                    let codeHighlight: CodeHighlightResult?
+                    let safeHTML: SafeHTMLPreviewResult?
+                    if !isImage && !isURL && !isFiles {
+                        let excerpt = preview.boundedPlainText()
+                        let rawText = excerpt?.text ?? fallbackPreviewText
+                        if let text = excerpt?.text, excerpt?.isTruncated == false, ColorLiteral(hexLiteral: text) != nil {
+                            safeHTML = nil
+                            codeHighlight = nil
+                        } else if SafeHTMLPreview.looksLikeHTML(rawText) {
+                            let renderedHTML = SafeHTMLPreview.render(rawText)
+                            safeHTML = renderedHTML
+                            // Precompute HTML source highlight off `@MainActor` so toggling
+                            // HTML Source never runs the tokenizer inside SwiftUI's `body`.
+                            codeHighlight = CodeHighlighter.highlight(renderedHTML.sourceSnippet, language: .html)
+                        } else {
+                            safeHTML = nil
+                            codeHighlight = CodeHighlighter.highlight(rawText)
+                        }
+                    } else {
+                        safeHTML = nil
+                        codeHighlight = nil
+                    }
+                    try Task.checkCancellation()
+                    return (preview, thumbnail, linkAction, codeHighlight, safeHTML)
                 }
                 guard self.contentOperationIsCurrent(operation), self.previewGeneration == generation,
-                      self.selectedItems.first?.id == id || self.libraryInspectedItemID == id else { return }
-                let currentItem = self.indexCache.itemsByID[id] ?? self.state.items.first { $0.id == id }
+                      self.selectedItems.first?.id == id || self.libraryInspectedItemID == id,
+                      let currentItem = self.indexCache.itemsByID[id] ?? self.state.items.first(where: { $0.id == id }),
+                      currentItem.occurrenceToken == expectedOccurrence,
+                      self.isOrdinarilyEligibleStrict(currentItem) else { return }
                 let resolvedOCR: String?
-                if let currentItem, let explicit = self.explicitOCRResult,
-                   explicit.itemID == id, explicit.fingerprint == currentItem.fingerprint {
+                if let explicit = self.explicitOCRResult,
+                   explicit.itemID == id,
+                   explicit.fingerprint == currentItem.fingerprint,
+                   explicit.occurrence == expectedOccurrence {
                     resolvedOCR = explicit.text
                 } else {
-                    resolvedOCR = currentItem.flatMap { self.recognizedText(for: $0) }
+                    resolvedOCR = self.recognizedText(for: currentItem)
                 }
                 self.previewThumbnailData = thumbnail
                 self.previewThumbnailImage = thumbnail.flatMap { NSImage(data: $0) }
-                self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewOCRText = resolvedOCR; self.previewPayload = preview
+                self.previewThumbnailFinished = true; self.previewLinkAction = linkAction; self.previewCodeHighlight = codeHighlight; self.previewSafeHTML = safeHTML; self.previewOCRText = resolvedOCR; self.previewPayload = preview
             }
             catch { if self.contentOperationIsCurrent(operation) { self.fail(error) } }
         }
@@ -2825,6 +4512,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
         } else {
             previewLinkAction = nil
         }
+        previewCodeHighlight = nil
+        previewSafeHTML = nil
         previewPayload = payload; previewTargetID = id
     }
     /// Diagnostics render synthetic image cards without a repository.
@@ -2841,7 +4530,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         return token
     }
     /// Requests a bounded RAM-only thumbnail for a visible image card. Deduplicated, FIFO-capped,
-    /// checked against live manifest membership inside the repository and again before publication.
+    /// bound to exact occurrence and strict ordinary eligibility inside FIFO and before publication.
     func requestCardThumbnail(_ id: UUID) {
         if cardThumbnails[id] != nil {
             cardThumbnailOrder.removeAll { $0 == id }
@@ -2850,7 +4539,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
         guard !pendingThumbnailSet.contains(id), inFlightThumbnailID != id,
               contentOperationIsCurrent(contentGeneration),
-              state.items.first(where: { $0.id == id })?.kind == .image else { return }
+              let item = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+              item.kind == .image,
+              isOrdinarilyEligibleStrict(item) else { return }
         if pendingThumbnailIDs.count >= Self.maxPendingThumbnails {
             let dropped = pendingThumbnailIDs.removeFirst()
             pendingThumbnailSet.remove(dropped)
@@ -2872,12 +4563,23 @@ struct ExplicitOCRResult: Equatable, Sendable {
             while !pendingThumbnailIDs.isEmpty && contentOperationIsCurrent(operation) {
                 let id = pendingThumbnailIDs.removeFirst()
                 pendingThumbnailSet.remove(id)
-                guard cardThumbnails[id] == nil, state.items.contains(where: { $0.id == id }) else { continue }
+                guard cardThumbnails[id] == nil,
+                      let targetItem = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+                      targetItem.kind == .image,
+                      isOrdinarilyEligibleStrict(targetItem) else { continue }
+                let expectedOccurrence = targetItem.occurrenceToken
                 inFlightThumbnailID = id
                 defer { if inFlightThumbnailID == id { inFlightThumbnailID = nil } }
                 do {
-                    guard let payload = try await repository?.payloadIfLive(id) else { continue }
-                    guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }) else { continue }
+                    guard let payload = try await repository?.payloadIfLive(
+                        id,
+                        requiringOccurrence: expectedOccurrence,
+                        requireOrdinarilyEligible: true
+                    ) else { continue }
+                    guard contentOperationIsCurrent(operation),
+                          let liveAfterRead = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+                          liveAfterRead.occurrenceToken == expectedOccurrence,
+                          isOrdinarilyEligibleStrict(liveAfterRead) else { continue }
                     let decoded: (Data, Int)? = try await detachedContent {
                         guard let bytes = payload.representations.first(where: { ["public.png", "public.tiff", "public.jpeg"].contains($0.type) })?.data,
                               let png = CapturePolicy().thumbnail(bytes, maximumDimension: 256) else { return nil }
@@ -2891,7 +4593,10 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         }
                         return (png, decodedBytes)
                     }
-                    guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }),
+                    guard contentOperationIsCurrent(operation),
+                          let liveBeforeStore = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+                          liveBeforeStore.occurrenceToken == expectedOccurrence,
+                          isOrdinarilyEligibleStrict(liveBeforeStore),
                           let (png, decodedBytes) = decoded, let image = NSImage(data: png) else { continue }
                     storeCardThumbnail(image, bytes: decodedBytes, for: id)
                 } catch is CancellationError {
@@ -3030,7 +4735,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
             return
         }
         recordUserActivity()
-        guard let item = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }) else {
+        guard let item = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+              isOrdinarilyEligibleStrict(item) else {
             status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
             return
         }
@@ -3074,9 +4780,20 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     status = String(localized: "Saved references changed. Review affected stacks before deleting.", bundle: L10n.bundle)
                     return
                 }
+                guard let validated = try await detachedContent({ PasteboardService.ValidatedOutboundPayload(payload: payload) }) else {
+                    if contentOperationIsCurrent(operation) {
+                        status = String(localized: "Clipboard write failed. Item was kept.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard contentOperationIsCurrent(operation), ownsClipboard(token), explicitClipboardCancellationGeneration == explicitCancelGen else { return }
                 guard let liveItem = state.items.first(where: { $0.id == id }),
                       liveItem.occurrenceToken == occurrence else {
                     status = String(localized: "Item changed before Copy & Delete. Try again.", bundle: L10n.bundle)
+                    return
+                }
+                guard isOrdinarilyEligibleStrict(liveItem) else {
+                    status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
                     return
                 }
                 if let approval = savedApproval {
@@ -3089,7 +4806,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     status = String(localized: "Item was saved before deletion; confirm Delete Everywhere instead.", bundle: L10n.bundle)
                     return
                 }
-                guard pasteboardService.write(payload) else {
+                guard pasteboardService.write(validated) else {
                     status = String(localized: "Clipboard write failed. Item was kept.", bundle: L10n.bundle)
                     return
                 }
@@ -3181,17 +4898,28 @@ struct ExplicitOCRResult: Equatable, Sendable {
     func copyColorFormat(_ id: UUID, format: ColorFormat, dismissPalette: Bool = false) {
         cancelPendingClipboardAction()
         let token = claimClipboard()
-        guard let item = state.items.first(where: { $0.id == id }), [.text, .richText].contains(item.kind) else { return }
+        guard let item = state.items.first(where: { $0.id == id }),
+              [.text, .richText].contains(item.kind),
+              isOrdinarilyEligibleStrict(item) else { return }
+        let expectedOccurrence = item.occurrenceToken
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
-                guard let payload = try await repository?.payloadIfLive(id) else { return }
+                guard let payload = try await repository?.payloadIfLive(
+                    id,
+                    requiringOccurrence: expectedOccurrence,
+                    requireOrdinarilyEligible: true
+                ) else { return }
                 let converted: ClipPayload? = try await detachedContent {
                     guard payload.fileReferences.isEmpty, let text = payload.plainText,
                           let color = ColorLiteral(hexLiteral: text) else { return nil }
                     let formatted = color.formatted(format)
                     return ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(formatted.utf8))])
                 }
-                guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }), ownsClipboard(token) else { return }
+                guard contentOperationIsCurrent(operation),
+                      let live = state.items.first(where: { $0.id == id }),
+                      live.occurrenceToken == expectedOccurrence,
+                      isOrdinarilyEligibleStrict(live),
+                      ownsClipboard(token) else { return }
                 guard let converted else {
                     status = String(localized: "This item is not a recognized hex color.", bundle: L10n.bundle)
                     return
@@ -3210,11 +4938,21 @@ struct ExplicitOCRResult: Equatable, Sendable {
     /// Opens a link clip's complete captured `public.url` representation after validating HTTP(S) host or mailto.
     /// Requires a decodable `public.url` representation and never falls back to companion plain text.
     func openLinkItem(_ id: UUID) {
-        guard let item = state.items.first(where: { $0.id == id }), item.kind == .url else { return }
+        guard let item = state.items.first(where: { $0.id == id }),
+              item.kind == .url,
+              isOrdinarilyEligibleStrict(item) else { return }
+        let expectedOccurrence = item.occurrenceToken
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
-                guard let payload = try await repository?.payloadIfLive(id) else { return }
-                guard contentOperationIsCurrent(operation), state.items.contains(where: { $0.id == id }) else { return }
+                guard let payload = try await repository?.payloadIfLive(
+                    id,
+                    requiringOccurrence: expectedOccurrence,
+                    requireOrdinarilyEligible: true
+                ) else { return }
+                guard contentOperationIsCurrent(operation),
+                      let live = state.items.first(where: { $0.id == id }),
+                      live.occurrenceToken == expectedOccurrence,
+                      isOrdinarilyEligibleStrict(live) else { return }
                 guard let raw = payload.explicitURLString, let url = LocalLinkInfo.validatedOpenURL(raw) else {
                     status = String(localized: "This link cannot be opened safely.", bundle: L10n.bundle)
                     return
@@ -3233,7 +4971,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         useItem(item.id, paste: paste, plainText: plainText, transform: nil, requireSelectionMatch: true, dismissPalette: true)
     }
     private enum TransformAttempt: Sendable {
-        case payload(ClipPayload)
+        case payload(PasteboardService.ValidatedOutboundPayload)
         case keepOriginal
         case noPlainText
         case transformFailed(TextTransformError)
@@ -3245,11 +4983,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
               chain.resolvedSteps != nil else { return }
         useItem(itemID, paste: false, plainText: true, transform: nil, transformChain: chain, requireSelectionMatch: false, dismissPalette: dismissPalette)
     }
-    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool?, transform: TextTransform?, transformChain: SavedTransformChain? = nil, requireSelectionMatch: Bool, dismissPalette: Bool) {
+    private func useItem(_ itemID: UUID, paste: Bool, plainText: Bool?, transform: TextTransform?, transformChain: SavedTransformChain? = nil, requireSelectionMatch: Bool, dismissPalette: Bool, requireOrdinarilyEligible: Bool = true, shelfAuthorization: (@MainActor () -> Bool)? = nil) {
         recordUserActivity()
         cancelPendingClipboardAction()
         let token = claimClipboard()
         guard !isLibraryLocked, let item = state.items.first(where: { $0.id == itemID }) else { return }
+        if requireOrdinarilyEligible, !isOrdinarilyEligibleStrict(item) {
+            status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+            return
+        }
+        let expectedOccurrence = item.occurrenceToken
         // Distinguish explicit user Plain Text request from automatic Plain Text by Default.
         let hasTransform = (transform != nil || transformChain != nil)
         let automaticPlainText = (plainText == nil) && !hasTransform && effectivePlainTextByDefault && canCopyPlainText(item)
@@ -3261,7 +5004,27 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let expected = paletteTarget
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
-                guard var payload = try await repository?.payloadIfLive(itemID) else { return }
+                guard var payload = try await repository?.payloadIfLive(
+                    itemID,
+                    requiringOccurrence: expectedOccurrence,
+                    requireOrdinarilyEligible: requireOrdinarilyEligible,
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            return self.contentOperationIsCurrent(operation)
+                                && self.ownsClipboard(token)
+                                && (shelfAuthorization?() ?? true)
+                        }
+                    }
+                ) else {
+                    if contentOperationIsCurrent(operation), ownsClipboard(token),
+                       (!requireSelectionMatch || selectionRevision == selection),
+                       (shelfAuthorization?() ?? true) {
+                        status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                var validatedPayload: PasteboardService.ValidatedOutboundPayload? = nil
                 var convertedToPlainText = false
                 if needsText {
                     let original = payload
@@ -3316,12 +5079,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
                             finalText = candidate
                         }
                         let result = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(finalText.utf8))])
-                        guard let size = CapturePolicy().serializedSize(result), size <= PasteboardService.maxOutboundBytes else { return .outboundTooLarge }
-                        return .payload(result)
+                        guard let validated = PasteboardService.ValidatedOutboundPayload(payload: result) else { return .outboundTooLarge }
+                        return .payload(validated)
                     }
                     switch attempt {
                     case .payload(let converted):
-                        payload = converted
+                        validatedPayload = converted
+                        payload = converted.payload
                         convertedToPlainText = true
                     case .keepOriginal:
                         convertedToPlainText = false
@@ -3353,14 +5117,34 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         return
                     }
                 }
+                let finalValidated: PasteboardService.ValidatedOutboundPayload
+                if let existing = validatedPayload {
+                    finalValidated = existing
+                } else {
+                    let rawForValidation = payload
+                    guard let checked = try await detachedContent({ PasteboardService.ValidatedOutboundPayload(payload: rawForValidation) }) else {
+                        if contentOperationIsCurrent(operation), (!requireSelectionMatch || selectionRevision == selection) {
+                            status = String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                        }
+                        return
+                    }
+                    finalValidated = checked
+                }
                 let selectionValid = !requireSelectionMatch || (selectionRevision == selection && selectedIDs == [itemID])
-                guard contentOperationIsCurrent(operation), selectionValid, state.items.contains(where: { $0.id == itemID }), ownsClipboard(token) else { return }
+                let shelfValid = shelfAuthorization?() ?? true
+                let liveBeforeWrite = state.items.first(where: { $0.id == itemID })
+                let occurrenceValid = liveBeforeWrite?.occurrenceToken == expectedOccurrence
+                let eligibilityValid = !requireOrdinarilyEligible
+                    || (liveBeforeWrite.map { isOrdinarilyEligibleStrict($0) } ?? false)
+                guard contentOperationIsCurrent(operation), selectionValid, shelfValid, occurrenceValid, eligibilityValid, ownsClipboard(token) else {
+                    if contentOperationIsCurrent(operation), selectionValid, shelfValid, ownsClipboard(token), (!occurrenceValid || !eligibilityValid) {
+                        status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 if paste {
-                    guard let receipt = pasteboardService.writeReturningReceipt(payload) else {
-                        let fits = (CapturePolicy().serializedSize(payload) ?? Int.max) <= PasteboardService.maxOutboundBytes
-                        status = fits
-                            ? String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle)
-                            : String(localized: "Clipboard write failed.", bundle: L10n.bundle)
+                    guard let receipt = pasteboardService.writeReturningReceipt(finalValidated) else {
+                        status = String(localized: "Clipboard changed. Paste canceled; copy the selected item again when ready.", bundle: L10n.bundle)
                         return
                     }
                     markRecentlyCopied(itemID)
@@ -3370,7 +5154,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         return
                     }
                     if state.settings.directPasteEnabled, let expected {
-                        let isSingleLine = PastePolicy.isSingleLineTextPayload(payload)
+                        let isSingleLine = finalValidated.isSingleLineText
                         let result = await targetService.waitForModifiersThenDispatch(to: expected, isSingleLineText: isSingleLine, isCurrent: { [self] in
                             contentOperationIsCurrent(operation) && ownsClipboard(token) && state.settings.directPasteEnabled && pasteboardService.matchesWriteReceipt(receipt)
                         })
@@ -3399,12 +5183,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         onFeedback?(.copied)
                     }
                 } else {
-                    guard pasteboardService.write(payload) else { status = String(localized: "Clipboard write failed.", bundle: L10n.bundle); return }
+                    guard pasteboardService.write(finalValidated) else { status = String(localized: "Clipboard write failed.", bundle: L10n.bundle); return }
                     markRecentlyCopied(itemID)
                     if dismissPalette { onDismissPalette?() }
                     status = convertedToPlainText ? String(localized: "Copied as plain text.", bundle: L10n.bundle) : String(localized: "Copied.", bundle: L10n.bundle)
                     onFeedback?(convertedToPlainText ? .copiedPlain : .copied)
                 }
+            } catch is CancellationError {
+                return
             } catch { if contentOperationIsCurrent(operation) { fail(error) } }
         }
     }
@@ -3420,10 +5206,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
         recordUserActivity()
         cancelPendingClipboardAction()
         let token = claimClipboard()
-        guard state.items.contains(where: { $0.id == id }) else {
+        guard let targetItem = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+              isOrdinarilyEligibleStrict(targetItem) else {
             status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
             return
         }
+        let expectedOccurrence = targetItem.occurrenceToken
         let explicitCancelGen = explicitClipboardCancellationGeneration
         let mutationGen = mutationAuthorizationGeneration
         let opGen = contentGeneration
@@ -3435,12 +5223,22 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 return
             }
             do {
-                let result = try await repository.pinAndLoadPayload(id, now: Date(), sessionRetainedIDs: retainedQueueIDs, isStillAuthorized: { [weak self] in
-                    await MainActor.run {
-                        guard let self else { return false }
-                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                let result = try await repository.pinAndLoadPayload(
+                    id,
+                    expectedOccurrence: expectedOccurrence,
+                    now: nil,
+                    sessionRetainedIDs: retainedQueueIDs,
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            return !self.shuttingDown
+                                && !self.lifecycleSuspended
+                                && !self.editsLocked
+                                && self.mutationAuthorizationGeneration == mutationGen
+                                && self.promotedSourcesStillStrictlyEligible([id: expectedOccurrence])
+                        }
                     }
-                })
+                )
                 self.apply(result.snapshot)
                 guard !self.shuttingDown, !self.lifecycleSuspended, self.contentOperationIsCurrent(opGen),
                       self.ownsClipboard(token), self.explicitClipboardCancellationGeneration == explicitCancelGen else {
@@ -3449,7 +5247,28 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     }
                     return
                 }
-                guard self.pasteboardService.write(result.payload) else {
+                guard let validated = try await self.detachedContent({ PasteboardService.ValidatedOutboundPayload(payload: result.payload) }) else {
+                    if !result.snapshot.warning, self.contentOperationIsCurrent(opGen) {
+                        self.status = String(localized: "Item pinned, but the clipboard write failed.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard !self.shuttingDown, !self.lifecycleSuspended, self.contentOperationIsCurrent(opGen),
+                      self.ownsClipboard(token), self.explicitClipboardCancellationGeneration == explicitCancelGen else {
+                    if !result.snapshot.warning, !self.shuttingDown, !self.lifecycleSuspended, self.mutationAuthorizationGeneration == mutationGen {
+                        self.status = String(localized: "Item pinned. Clipboard write was canceled or superseded.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard let liveAfterValidation = self.state.items.first(where: { $0.id == id }),
+                      liveAfterValidation.occurrenceToken == expectedOccurrence,
+                      liveAfterValidation.isPinned else {
+                    if !result.snapshot.warning, !self.shuttingDown, !self.lifecycleSuspended, self.contentOperationIsCurrent(opGen) {
+                        self.status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                guard self.pasteboardService.write(validated) else {
                     if !result.snapshot.warning {
                         self.status = String(localized: "Item pinned, but the clipboard write failed.", bundle: L10n.bundle)
                     }
@@ -3759,7 +5578,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
     }
     private enum SnippetRenderAttempt: Sendable {
-        case payload(ClipPayload)
+        case payload(PasteboardService.ValidatedOutboundPayload)
         case renderFailed(SnippetRenderError)
         case outboundTooLarge
     }
@@ -3815,6 +5634,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let capturedPromptValues = promptValues
         let needsClipboard = tokens.contains(.clipboard)
         let invocationChangeCount: Int? = needsClipboard ? pasteboardService.changeCount : nil
+        // Preserve invocation-time, committed, and pending exclusions AND invocation-time Secret
+        // Ignore Rules through BOTH provider read and final clipboard publication (matching
+        // `automationRunSnippet`) so removing an exclusion or secret rule while waiting on a
+        // predecessor or FIFO check can never admit previously blocked clipboard content.
+        let invocationExclusions = enforcementSettings.excludedBundleIdentifiers
+            .union(lastCommittedSettings.excludedBundleIdentifiers)
+            .union(pendingSettings?.excludedBundleIdentifiers ?? [])
+            .union(state.settings.excludedBundleIdentifiers)
+        let invocationSecretConfig = currentSecretIgnoreConfiguration()
         let cancelGen = clipboardCancellationGeneration
         runContentOperation(kind: .clipboard) { [self] operation in
             do {
@@ -3847,7 +5675,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         status = String(localized: "Clipboard changed before snippet could read it. Try again.", bundle: L10n.bundle)
                         return
                     }
-                    guard monitor.permitsSnippetClipboard(changeCount: expectedCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
+                    let effectiveExclusionsAtRead = invocationExclusions
+                        .union(enforcementSettings.excludedBundleIdentifiers)
+                        .union(lastCommittedSettings.excludedBundleIdentifiers)
+                        .union(pendingSettings?.excludedBundleIdentifiers ?? [])
+                        .union(state.settings.excludedBundleIdentifiers)
+                    guard monitor.permitsSnippetClipboard(changeCount: expectedCount, currentExclusions: effectiveExclusionsAtRead) else {
                         status = monitor.isIgnoredChangeCount(expectedCount)
                             ? String(localized: "Current clipboard was skipped by Ignore Next Copy and cannot be inserted into {{clipboard}}.", bundle: L10n.bundle)
                             : String(localized: "Current clipboard cannot be inserted into {{clipboard}} under your active privacy rules.", bundle: L10n.bundle)
@@ -3864,12 +5697,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     }
                     switch readResult {
                     case let .text(text, changeCount):
-                        // Always evaluate active Secret Ignore Rules directly on the actual clipboard text
-                        // (covering paused, disabled, or not-yet-polled capture generations).
+                        // Always evaluate BOTH invocation-time and current Secret Ignore Rules
+                        // off `@MainActor` directly on the actual clipboard text (covering paused,
+                        // disabled, or concurrent rule removal while waiting on a predecessor).
                         let secretConfig = currentSecretIgnoreConfiguration()
                         secretPolicyRevAtRead = secretConfig.revision
-                        if secretConfig.isActive {
-                            let matchedSecret = try await detachedContent { secretConfig.matches(text) }
+                        if invocationSecretConfig.isActive || secretConfig.isActive {
+                            let matchedSecret = try await detachedContent {
+                                (invocationSecretConfig.isActive && invocationSecretConfig.matches(text))
+                                    || (secretConfig.isActive && secretConfig.matches(text))
+                            }
                             guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
                             if matchedSecret {
                                 status = String(localized: "Current clipboard matched a privacy rule and was not inserted into {{clipboard}}.", bundle: L10n.bundle)
@@ -3912,26 +5749,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         return .renderFailed(err)
                     }
                     let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(rendered.utf8))])
-                    guard let size = CapturePolicy().serializedSize(payload), size <= PasteboardService.maxOutboundBytes else {
+                    guard let validated = PasteboardService.ValidatedOutboundPayload(payload: payload) else {
                         return .outboundTooLarge
                     }
-                    return .payload(payload)
+                    return .payload(validated)
                 }
                 guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
-                if let repository {
-                    guard await repository.snippetMatchesInFIFO(reviewedSnippet) else {
-                        if contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen {
-                            status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
-                        }
-                        return
-                    }
-                    guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
-                }
-                guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
-                    status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
-                    return
-                }
-                let payload: ClipPayload
+                let payload: PasteboardService.ValidatedOutboundPayload
                 switch attempt {
                 case .payload(let built):
                     payload = built
@@ -3942,15 +5766,58 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     status = String(localized: "Current clipboard could not be inserted into {{clipboard}}.", bundle: L10n.bundle)
                     return
                 }
-                if let expectedWriteCount = readChangeCount {
-                    let currentSecret = currentSecretIgnoreConfiguration()
-                    if currentSecret.revision != secretPolicyRevAtRead {
-                        if currentSecret.isActive, let text = clipboardText, currentSecret.matches(text) {
-                            status = String(localized: "Current clipboard matched a privacy rule and was not inserted into {{clipboard}}.", bundle: L10n.bundle)
-                            return
+                // Bounded off-main secret-policy rescan + final FIFO snippet check so ZERO unchecked
+                // interval exists between the last policy revision verification and `writeIfUnchanged`.
+                var finalSnippetAndPolicyVerified = false
+                for _ in 0..<3 {
+                    if readChangeCount != nil, let text = clipboardText {
+                        let currentSecret = currentSecretIgnoreConfiguration()
+                        if currentSecret.revision != secretPolicyRevAtRead {
+                            let scannedRev = currentSecret.revision
+                            if currentSecret.isActive {
+                                let matchedFinalSecret = try await detachedContent { currentSecret.matches(text) }
+                                guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                                if matchedFinalSecret {
+                                    status = String(localized: "Current clipboard matched a privacy rule and was not inserted into {{clipboard}}.", bundle: L10n.bundle)
+                                    return
+                                }
+                            }
+                            secretPolicyRevAtRead = scannedRev
                         }
                     }
-                    guard monitor.permitsSnippetClipboard(changeCount: expectedWriteCount, currentExclusions: state.settings.excludedBundleIdentifiers) else {
+                    if let repository {
+                        guard await repository.snippetMatchesInFIFO(reviewedSnippet) else {
+                            if contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen {
+                                status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                            }
+                            return
+                        }
+                        guard contentOperationIsCurrent(operation), ownsClipboard(token), clipboardCancellationGeneration == cancelGen else { return }
+                    }
+                    guard state.effectiveSnippets.first(where: { $0.id == id }) == reviewedSnippet else {
+                        status = String(localized: "That snippet changed before it could be copied. Try again.", bundle: L10n.bundle)
+                        return
+                    }
+                    if readChangeCount == nil || currentSecretIgnoreConfiguration().revision == secretPolicyRevAtRead {
+                        finalSnippetAndPolicyVerified = true
+                        break
+                    }
+                }
+                guard finalSnippetAndPolicyVerified else {
+                    status = String(localized: "Privacy rules changed while preparing snippet. Try again.", bundle: L10n.bundle)
+                    return
+                }
+                if let expectedWriteCount = readChangeCount {
+                    guard currentSecretIgnoreConfiguration().revision == secretPolicyRevAtRead else {
+                        status = String(localized: "Privacy rules changed while preparing snippet. Try again.", bundle: L10n.bundle)
+                        return
+                    }
+                    let effectiveExclusionsAtWrite = invocationExclusions
+                        .union(enforcementSettings.excludedBundleIdentifiers)
+                        .union(lastCommittedSettings.excludedBundleIdentifiers)
+                        .union(pendingSettings?.excludedBundleIdentifiers ?? [])
+                        .union(state.settings.excludedBundleIdentifiers)
+                    guard monitor.permitsSnippetClipboard(changeCount: expectedWriteCount, currentExclusions: effectiveExclusionsAtWrite) else {
                         status = monitor.isIgnoredChangeCount(expectedWriteCount)
                             ? String(localized: "Current clipboard was skipped by Ignore Next Copy and cannot be inserted into {{clipboard}}.", bundle: L10n.bundle)
                             : String(localized: "Current clipboard cannot be inserted into {{clipboard}} under your active privacy rules.", bundle: L10n.bundle)
@@ -3993,14 +5860,41 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
         }
     }
+    /// Verifies that every source occurrence targeted by a promotion (`pinItem`, `setPinned`,
+    /// `copyAndPinItem`, `createStack`, `addItems`, library-to-stack drop) is still live, unchanged,
+    /// and strictly eligible against committed AND any stricter pending retention at the final
+    /// pre-rename authorization boundary.
+    private func promotedSourcesStillStrictlyEligible(
+        _ requiredOccurrences: [UUID: ItemOccurrence],
+        requireRecentIDs: Set<UUID> = []
+    ) -> Bool {
+        let checkNow = nowProvider()
+        let saved = indexCache.savedIDs
+        for (itemID, occ) in requiredOccurrences {
+            guard let live = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+                  live.occurrenceToken == occ,
+                  (!requireRecentIDs.contains(itemID) || live.isRecent),
+                  isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved) else {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Idempotently pins an item without ever unpinning if clicked twice or already pinned elsewhere,
-    /// gated by lifecycle and edit authorization so lock/sleep/reset cannot promote RAM-only clips.
+    /// gated by lifecycle, edit, and strict pending-retention authorization.
     func pinItem(_ id: UUID) {
         guard !shuttingDown, !lifecycleSuspended else { return }
         guard !editsLocked else {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
             return
         }
+        guard let target = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+              isOrdinarilyEligibleStrict(target) else {
+            status = String(localized: "This item expired or was deleted before it could be pinned.", bundle: L10n.bundle)
+            return
+        }
+        let requiredOccurrences = [id: target.occurrenceToken]
         let mutationGen = mutationAuthorizationGeneration
         let retainedQueueIDs = queue?.retainedIDs ?? []
         let now = Date()
@@ -4014,10 +5908,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
                     await MainActor.run {
                         guard let self else { return false }
-                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                        return !self.shuttingDown
+                            && !self.lifecycleSuspended
+                            && !self.editsLocked
+                            && self.mutationAuthorizationGeneration == mutationGen
+                            && self.promotedSourcesStillStrictlyEligible(requiredOccurrences)
                     }
                 }) { state in
-                    guard state.items.contains(where: { $0.id == id }) else { throw LibraryError.missingItem }
+                    guard let live = state.items.first(where: { $0.id == id }),
+                          live.occurrenceToken == requiredOccurrences[id] else { throw LibraryError.missingItem }
                     _ = try state.setPinned(id, true, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
                 self.apply(snapshot)
@@ -4053,6 +5952,17 @@ struct ExplicitOCRResult: Equatable, Sendable {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
             return
         }
+        let requiredOccurrences: [UUID: ItemOccurrence]
+        if desiredPinned {
+            guard let target = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+                  isOrdinarilyEligibleStrict(target) else {
+                status = String(localized: "This item expired or was deleted before it could be pinned.", bundle: L10n.bundle)
+                return
+            }
+            requiredOccurrences = [id: target.occurrenceToken]
+        } else {
+            requiredOccurrences = [:]
+        }
         let mutationGen = mutationAuthorizationGeneration
         let removalGen = nonShutdownLifecycleGeneration
         let retainedQueueIDs = confirmedRemoval ? [] : (queue?.retainedIDs ?? [])
@@ -4070,10 +5980,22 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         if confirmedRemoval {
                             return !self.lifecycleSuspended && !self.editsLocked && self.nonShutdownLifecycleGeneration == removalGen
                         }
-                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                        guard !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen else {
+                            return false
+                        }
+                        if desiredPinned {
+                            return self.promotedSourcesStillStrictlyEligible(requiredOccurrences)
+                        }
+                        return true
                     }
                 }) { state in
-                    guard state.items.contains(where: { $0.id == id }) else { return }
+                    guard let live = state.items.first(where: { $0.id == id }) else {
+                        if desiredPinned { throw LibraryError.missingItem }
+                        return
+                    }
+                    if desiredPinned, let expected = requiredOccurrences[id], live.occurrenceToken != expected {
+                        throw LibraryError.missingItem
+                    }
                     _ = try state.setPinned(id, desiredPinned, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
                 self.apply(snapshot)
@@ -4084,6 +6006,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     if genMatches || Self.makesLibraryUnreadable(transition.cause) {
                         self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
                     }
+                }
+            } catch LibraryError.missingItem {
+                let current = await repository.currentSnapshot()
+                if self.mutationAuthorizationGeneration == mutationGen {
+                    if current.revision > self.appliedRevision {
+                        self.apply(current)
+                    }
+                    self.status = String(localized: "This item expired or was deleted before it could be pinned.", bundle: L10n.bundle)
                 }
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
@@ -4098,9 +6028,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
     }
     func createStack(name: String) {
-        let ids = selectedItems.map(\.id)
+        let itemsToAdd = selectedItems
+        let ids = itemsToAdd.map(\.id)
         guard !shuttingDown, !lifecycleSuspended else { return }
         guard !editsLocked else { status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle); return }
+        guard itemsToAdd.allSatisfy({ isOrdinarilyEligibleStrict($0) }) else {
+            status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            return
+        }
+        let requiredOccurrences = Dictionary(uniqueKeysWithValues: itemsToAdd.map { ($0.id, $0.occurrenceToken) })
         let mutationGen = mutationAuthorizationGeneration
         trackMutationTask { [weak self] in
             guard let self else { return }
@@ -4109,10 +6045,17 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
                     await MainActor.run {
                         guard let self else { return false }
-                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                        return !self.shuttingDown
+                            && !self.lifecycleSuspended
+                            && !self.editsLocked
+                            && self.mutationAuthorizationGeneration == mutationGen
+                            && self.promotedSourcesStillStrictlyEligible(requiredOccurrences)
                     }
                 }) { state in
-                    guard ids.allSatisfy({ id in state.items.contains(where: { $0.id == id }) }) else {
+                    guard ids.allSatisfy({ id in
+                        guard let live = state.items.first(where: { $0.id == id }) else { return false }
+                        return live.occurrenceToken == requiredOccurrences[id]
+                    }) else {
                         throw StaleSelectionError.expired
                     }
                     _ = try state.createStack(name: name, itemIDs: ids)
@@ -4124,6 +6067,10 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 if !(transition.cause is CancellationError),
                    (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
                     self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
+            } catch LibraryError.missingItem {
+                if self.mutationAuthorizationGeneration == mutationGen {
+                    self.status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
                 }
             } catch StaleSelectionError.expired {
                 self.status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
@@ -4154,6 +6101,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             exportGeneration += 1
             activeExportStackID = nil
             activeExportItemIDs.removeAll()
+            activeExportOccurrences.removeAll()
             contentSlots[.exportPreparation]?.task.cancel()
         }
         if activeQueuePreparationStackID == id {
@@ -4172,6 +6120,17 @@ struct ExplicitOCRResult: Equatable, Sendable {
             status = String(localized: "Edits are locked until Winnel can open your library.", bundle: L10n.bundle)
             return
         }
+        var requiredOccurrences: [UUID: ItemOccurrence] = [:]
+        requiredOccurrences.reserveCapacity(ids.count)
+        for itemID in ids {
+            guard let live = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+                  isOrdinarilyEligibleStrict(live) else {
+                status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                return
+            }
+            requiredOccurrences[itemID] = live.occurrenceToken
+        }
+        let frozenOccurrences = requiredOccurrences
         let mutationGen = mutationAuthorizationGeneration
         let retainedQueueIDs = queue?.retainedIDs ?? []
         let now = Date()
@@ -4185,13 +6144,25 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
                     await MainActor.run {
                         guard let self else { return false }
-                        return !self.shuttingDown && !self.lifecycleSuspended && !self.editsLocked && self.mutationAuthorizationGeneration == mutationGen
+                        return !self.shuttingDown
+                            && !self.lifecycleSuspended
+                            && !self.editsLocked
+                            && self.mutationAuthorizationGeneration == mutationGen
+                            && self.promotedSourcesStillStrictlyEligible(frozenOccurrences)
                     }
                 }) { state in
-                    guard let stack = state.stacks.first(where: { $0.id == id }) else { return }
+                    guard let stack = state.stacks.first(where: { $0.id == id }) else {
+                        throw LibraryError.missingStack
+                    }
                     var members = stack.memberships
-                    for itemID in ids where state.items.contains(where: { $0.id == itemID }) && !members.contains(where: { $0.itemID == itemID }) {
-                        members.append(.init(itemID: itemID))
+                    for itemID in ids {
+                        guard let live = state.items.first(where: { $0.id == itemID }),
+                              live.occurrenceToken == frozenOccurrences[itemID] else {
+                            throw LibraryError.missingItem
+                        }
+                        if !members.contains(where: { $0.itemID == itemID }) {
+                            members.append(.init(itemID: itemID))
+                        }
                     }
                     _ = try state.setMemberships(id, memberships: members, now: now, sessionRetainedIDs: retainedQueueIDs)
                 }
@@ -4202,6 +6173,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 if !(transition.cause is CancellationError),
                    (self.mutationAuthorizationGeneration == mutationGen || Self.makesLibraryUnreadable(transition.cause)) {
                     self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
+            } catch LibraryError.missingStack {
+                if self.mutationAuthorizationGeneration == mutationGen {
+                    self.status = String(localized: "That saved stack is no longer available.", bundle: L10n.bundle)
+                }
+            } catch LibraryError.missingItem {
+                if self.mutationAuthorizationGeneration == mutationGen {
+                    self.status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
                 }
             } catch LibraryError.manifestTooLarge {
                 self.status = String(localized: "That edit exceeds Winnel's encrypted metadata limit. Shorten notes/snippets or remove older entries first.", bundle: L10n.bundle)
@@ -4226,7 +6205,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     func deleteEverywhere(_ id: UUID) { deleteEverywhere([id]) }
     func deleteEverywhere(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        invalidateContentOperations(clearOCRCache: false)
+        invalidateContentOperations(clearOCRCache: false, cancelDrops: false)
         perform(confirmedRemoval: true, { state in for id in ids { state.deleteEverywhere(id) } }, success: ids.count == 1 ? String(localized: "Deleted from all app locations.", bundle: L10n.bundle) : String(localized: "Deleted \(ids.count) items from all app locations.", bundle: L10n.bundle))
     }
     /// Runs the real library mutation on a copy so confirmations name exactly what would be removed.
@@ -4267,7 +6246,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     func itemsRemovedByRecentLimit(_ limit: Int) -> Int {
         itemsRemovedByPolicyChange(recentLimit: limit)
     }
-    func clearRecent() { invalidateContentOperations(clearOCRCache: false); perform(confirmedRemoval: true, { _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
+    func clearRecent() { invalidateContentOperations(clearOCRCache: false, cancelDrops: false); perform(confirmedRemoval: true, { _ = $0.clearRecent() }, success: String(localized: "Recent history cleared. Saved items remain.", bundle: L10n.bundle)) }
     func makeClearRecentWindow(since cutoff: Date, title: String) -> ClearRecentWindow {
         let occurrences = Set(state.items.filter { $0.isRecent && $0.copiedAt >= cutoff }.map(\.occurrenceToken))
         return ClearRecentWindow(title: title, approvedOccurrences: occurrences)
@@ -4277,7 +6256,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
     }
     func clearRecent(_ window: ClearRecentWindow) {
         guard !window.approvedOccurrences.isEmpty else { return }
-        invalidateContentOperations(clearOCRCache: false)
+        invalidateContentOperations(clearOCRCache: false, cancelDrops: false)
         let occurrences = window.approvedOccurrences
         perform(confirmedRemoval: true, { _ = $0.clearRecent(matching: occurrences) }, success: String(localized: "Matching recent history cleared. Saved items remain.", bundle: L10n.bundle))
     }
@@ -4331,7 +6310,24 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let startAuthGen = expectedAuth ?? authGeneration
         let startRecoveryGen = expectedRecovery ?? recoveryGeneration
         cancelPendingSettingsAndReconcileExternalEffects()
+        clearDropShelfForLifecycle(hidePanel: true)
         captureControlGeneration += 1; explicitPause = true; invalidateOpenEditorsForLifecycle(); invalidateContentOperations(clearOCRAttempts: true); monitor.pause()
+        let startControlRev = automationControlRevokedAtSettingsGen
+        let startWriteRev = automationWriteRevokedAtSettingsGen
+        let startClipboardRev = automationClipboardRevokedAtSettingsGen
+        let startReadRev = automationReadRevokedAtSettingsGen
+        var revokedForReset: Set<String>
+        switch AutomationRevocationJournal.load(for: revocationJournalDirectory) {
+        case .loaded(let set): revokedForReset = set
+        case .failed: revokedForReset = AutomationRevocationJournal.allCapabilities
+        }
+        if automationJournalUnreadable { revokedForReset.formUnion(AutomationRevocationJournal.allCapabilities) }
+        revokedForReset.formUnion(automationJournalFailedCapabilities)
+        if startControlRev != nil { revokedForReset.insert(AutomationRevocationJournal.control) }
+        if startWriteRev != nil { revokedForReset.insert(AutomationRevocationJournal.write) }
+        if startClipboardRev != nil { revokedForReset.insert(AutomationRevocationJournal.clipboard) }
+        if startReadRev != nil { revokedForReset.insert(AutomationRevocationJournal.read) }
+        let frozenRevokedForReset = revokedForReset
         let recoverySeed = fixtureRecoverySeed
         trackMutationTask(confirmedRemoval: true) { [weak self] in
             guard let self else { return }
@@ -4339,6 +6335,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 guard let repository = self.repository else { self.status = String(localized: "The storage directory cannot safely be opened. Close other Winnel instances or restore directory access, then retry.", bundle: L10n.bundle); return }
                 let resetSnapshot = try await repository.reset(
                     pausingCapture: true,
+                    revokedAutomationCapabilities: frozenRevokedForReset,
                     isStillAuthorized: { [weak self] in
                         await MainActor.run {
                             guard let self else { return false }
@@ -4371,10 +6368,95 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 if !preserveNewerLock {
                     self.isLibraryLocked = false
                     self.accessState = .unlocked
-                    self.accessGeneration &+= 1
-                    WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: self.accessGeneration)
+                    self.reopenDragAccessGate()
                 }
+                // Clear ONLY revocations resolved by this atomic reset (never wiping a newer opt-out
+                // that arrived while reset was in flight, and consuming journal removal outcomes so
+                // a failed removal stays tracked for any subsequent affirmative ON edit!).
+                var resolvedJournal: [String] = []
+                @MainActor func collectResetResolved(_ cap: String, enabledAfterReset: Bool, startRev: Int?, currentRev: inout Int?) {
+                    guard !enabledAfterReset, currentRev == startRev else { return }
+                    currentRev = nil
+                    if frozenRevokedForReset.contains(cap)
+                        || self.automationJournalConfirmedCapabilities.contains(cap)
+                        || self.automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                        || self.automationJournalFailedCapabilities.contains(cap)
+                        || self.automationManifestDurabilityUnconfirmedCapabilities.contains(cap)
+                        || self.automationJournalRemovalFailedGen[cap] != nil {
+                        resolvedJournal.append(cap)
+                    }
+                }
+                collectResetResolved(AutomationRevocationJournal.control, enabledAfterReset: resetSnapshot.state.settings.effectiveAutomationControlEnabled, startRev: startControlRev, currentRev: &self.automationControlRevokedAtSettingsGen)
+                collectResetResolved(AutomationRevocationJournal.write, enabledAfterReset: resetSnapshot.state.settings.effectiveAutomationWriteEnabled, startRev: startWriteRev, currentRev: &self.automationWriteRevokedAtSettingsGen)
+                collectResetResolved(AutomationRevocationJournal.clipboard, enabledAfterReset: resetSnapshot.state.settings.effectiveAutomationClipboardEnabled, startRev: startClipboardRev, currentRev: &self.automationClipboardRevokedAtSettingsGen)
+                collectResetResolved(AutomationRevocationJournal.read, enabledAfterReset: resetSnapshot.state.settings.effectiveAutomationReadEnabled, startRev: startReadRev, currentRev: &self.automationReadRevokedAtSettingsGen)
+                let resetManifestSynced = !resetSnapshot.manifestDurabilityUnconfirmed && !resetSnapshot.manifestDirSyncPending && resetSnapshot.manifestDirSyncedOnCommit
+                if !resetManifestSynced {
+                    self.vaultManifestDirSyncPending = true
+                    self.automationManifestDurabilityUnconfirmedCapabilities.formUnion(resolvedJournal)
+                    for cap in resolvedJournal {
+                        self.unconfirmedManifestRevisionByCapability[cap] = max(self.unconfirmedManifestRevisionByCapability[cap] ?? 0, resetSnapshot.revision)
+                        if !self.automationJournalConfirmedCapabilities.contains(cap) {
+                            self.automationJournalFailedCapabilities.insert(cap)
+                        }
+                    }
+                } else if self.automationJournalUnreadable {
+                    self.vaultManifestDirSyncPending = false
+                    self.startupVaultDirSyncConfirmed = true
+                    self.lastConfirmedVaultDirSyncRevision = max(self.lastConfirmedVaultDirSyncRevision, resetSnapshot.revision)
+                    let allOff = !resetSnapshot.state.settings.effectiveAutomationControlEnabled
+                        && !resetSnapshot.state.settings.effectiveAutomationWriteEnabled
+                        && !resetSnapshot.state.settings.effectiveAutomationClipboardEnabled
+                        && !resetSnapshot.state.settings.effectiveAutomationReadEnabled
+                    if allOff && AutomationRevocationJournal.clear(for: self.revocationJournalDirectory) {
+                        self.automationJournalUnreadable = false
+                        self.automationJournalFailedCapabilities.removeAll()
+                        self.automationJournalConfirmedCapabilities.removeAll()
+                        self.automationJournalHydratedUnconfirmedCapabilities.removeAll()
+                        self.automationManifestDurabilityUnconfirmedCapabilities.removeAll()
+                        self.unconfirmedManifestRevisionByCapability.removeAll()
+                        self.automationJournalRemovalFailedGen.removeAll()
+                    }
+                } else if !resolvedJournal.isEmpty {
+                    self.vaultManifestDirSyncPending = false
+                    self.startupVaultDirSyncConfirmed = true
+                    self.lastConfirmedVaultDirSyncRevision = max(self.lastConfirmedVaultDirSyncRevision, resetSnapshot.revision)
+                    self.automationManifestDurabilityUnconfirmedCapabilities.subtract(resolvedJournal)
+                    for cap in resolvedJournal { self.unconfirmedManifestRevisionByCapability.removeValue(forKey: cap) }
+                    let requireDirSyncWhenAbsent = resolvedJournal.contains(where: { self.automationJournalRemovalFailedGen[$0] != nil })
+                    switch AutomationRevocationJournal.removeWithOutcome(resolvedJournal, for: self.revocationJournalDirectory, requireSyncWhenAbsent: requireDirSyncWhenAbsent) {
+                    case .succeeded:
+                        for cap in resolvedJournal {
+                            self.automationJournalFailedCapabilities.remove(cap)
+                            self.automationJournalConfirmedCapabilities.remove(cap)
+                            self.automationJournalHydratedUnconfirmedCapabilities.remove(cap)
+                            self.automationJournalRemovalFailedGen.removeValue(forKey: cap)
+                        }
+                    case .failedAfterMutation:
+                        self.automationJournalConfirmedCapabilities.subtract(resolvedJournal)
+                        self.automationJournalHydratedUnconfirmedCapabilities.subtract(resolvedJournal)
+                        for cap in resolvedJournal {
+                            self.automationJournalFailedCapabilities.remove(cap)
+                            self.automationJournalRemovalFailedGen[cap] = self.settingsGeneration
+                        }
+                    case .failedBeforeMutation:
+                        for cap in resolvedJournal {
+                            self.automationJournalFailedCapabilities.remove(cap)
+                            self.automationJournalRemovalFailedGen[cap] = self.settingsGeneration
+                        }
+                    }
+                } else {
+                    self.vaultManifestDirSyncPending = false
+                    self.startupVaultDirSyncConfirmed = true
+                    self.lastConfirmedVaultDirSyncRevision = max(self.lastConfirmedVaultDirSyncRevision, resetSnapshot.revision)
+                    self.automationManifestDurabilityUnconfirmedCapabilities.removeAll()
+                    self.unconfirmedManifestRevisionByCapability.removeAll()
+                }
+                self.syncAutomationRevocationGenerations()
+                self.syncUnpersistedAutomationOptOutFlag()
                 self.apply(resetSnapshot)
+                if !preserveNewerLock { self.reopenDragAccessGate(bumpingGeneration: false) }
+                await self.reconcilePendingAutomationRevocationsAndVaultSyncIfPossible()
                 if wasLocked && !self.isLibraryLocked { self.onLockStateChanged?(false) }
                 self.onSettingsChanged?(self.state.settings)
                 self.onUpdatePreference?(self.effectiveUpdateChecksEnabled)
@@ -4406,7 +6488,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
             stack = nil
         }
         let items = stack.map(stackItems) ?? selectedItems
+        guard !items.isEmpty, items.allSatisfy({ isOrdinarilyEligibleStrict($0) }) else {
+            status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            return
+        }
         let requiredIDs = Set(items.map(\.id))
+        let requiredOccurrences = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.occurrenceToken) })
         queueGeneration += 1; let generation = queueGeneration
         activeQueuePreparationStackID = stackID
         activeQueuePreparationIDs = requiredIDs
@@ -4418,25 +6505,51 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 }
             }
             let sourceValid: () -> Bool = {
-                (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) &&
-                requiredIDs.isSubset(of: Set(self.state.items.map(\.id)))
+                guard stackID == nil || self.state.stacks.contains(where: { $0.id == stackID }) else { return false }
+                let checkNow = self.nowProvider()
+                let saved = self.indexCache.savedIDs
+                return requiredOccurrences.allSatisfy { reqID, reqOcc in
+                    guard let live = self.indexCache.itemsByID[reqID] ?? self.state.items.first(where: { $0.id == reqID }) else { return false }
+                    return live.occurrenceToken == reqOcc && self.isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved)
+                }
             }
             do { guard let repository else { return }; var entries: [QueueEntry] = []; var bytes = 0
             for item in items {
-                guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else { return }
+                guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else {
+                    if contentOperationIsCurrent(operation), queueGeneration == generation, !sourceValid() {
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Queue exceeds the 64 MiB session limit.", bundle: L10n.bundle); return }
-                guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
+                guard let payload = try await repository.payloadIfLive(
+                    item.id,
+                    requiringOccurrence: item.occurrenceToken,
+                    requiringOccurrences: requiredOccurrences,
+                    requiringStack: stackID,
+                    requireOrdinarilyEligible: true
+                ) else {
                     if contentOperationIsCurrent(operation), queueGeneration == generation {
                         status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
                     }
                     return
                 }
-                guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else { return }
+                guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid() else {
+                    if contentOperationIsCurrent(operation), queueGeneration == generation, !sourceValid() {
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 entries.append(.init(item: item, payload: payload))
             }
-            guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid(), !entries.isEmpty else { return }
+            guard contentOperationIsCurrent(operation), queueGeneration == generation, sourceValid(), !entries.isEmpty else {
+                if contentOperationIsCurrent(operation), queueGeneration == generation, !sourceValid() {
+                    status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                }
+                return
+            }
             queueDispatchGeneration += 1; queueDispatchPending = false
-            queue = .init(entries: entries, mode: mode, now: Date()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
+            queue = .init(entries: entries, mode: mode, now: nowProvider()); status = mode == .paste ? String(localized: "Queue ready. Next validates your target and sends one paste request.", bundle: L10n.bundle) : String(localized: "Queue ready. Each Next copies one item; paste it with Command-V.", bundle: L10n.bundle)
         } catch { if contentOperationIsCurrent(operation), queueGeneration == generation { fail(error) } } }
     }
     /// Expires the queue at its actual idle deadline rather than on the next maintenance tick,
@@ -4456,6 +6569,19 @@ struct ExplicitOCRResult: Equatable, Sendable {
         status = String(localized: "Queue cancelled after five minutes without interaction.", bundle: L10n.bundle)
         return true
     }
+    /// Changes the active queue's Copy/Paste mode while invalidating any pending detached queue
+    /// dispatch so an in-flight Copy or Paste can never execute or advance under an obsolete mode.
+    func setQueueMode(_ mode: ItemAction) {
+        guard !expireQueue(), queue != nil else { return }
+        guard queue?.mode != mode else {
+            queue?.interact(now: Date())
+            return
+        }
+        queueDispatchGeneration += 1
+        queueDispatchPending = false
+        queue?.mode = mode
+        queue?.interact(now: Date())
+    }
     func nextInQueue() {
         guard !expireQueue(), !queueDispatchPending, let entry = queue?.current else { return }
         let token = claimClipboard()
@@ -4463,21 +6589,29 @@ struct ExplicitOCRResult: Equatable, Sendable {
         if mode == .paste { syncCapturePolicy() }
         let target = mode == .paste ? targetService.captureTarget() : nil
         runContentOperation(kind: .queueDispatch) { [self] operation in
-            guard !expireQueue(), !queueDispatchPending, queueDispatchGeneration == dispatchGen, queue?.current?.id == entry.id, queue?.position == position, ownsClipboard(token) else { return }
+            guard !expireQueue(), !queueDispatchPending, queueDispatchGeneration == dispatchGen, queue?.current?.id == entry.id, queue?.position == position, queue?.mode == mode, ownsClipboard(token) else { return }
             queueDispatchPending = true
             defer { if queueDispatchGeneration == dispatchGen { queueDispatchPending = false } }
+            guard let validated = try? await detachedContent({ PasteboardService.ValidatedOutboundPayload(payload: entry.payload) }) else {
+                if !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.current?.id == entry.id, queue?.position == position, queue?.mode == mode {
+                    queue?.recordDispatch(success: false, now: Date())
+                    status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle)
+                }
+                return
+            }
+            guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.current?.id == entry.id, queue?.position == position, queue?.mode == mode else { return }
             if mode == .paste {
-                guard let receipt = pasteboardService.writeReturningReceipt(entry.payload) else {
+                guard let receipt = pasteboardService.writeReturningReceipt(validated) else {
                     queue?.recordDispatch(success: false, now: Date())
                     status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle)
                     return
                 }
                 guard state.settings.directPasteEnabled, let target else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Copied for manual paste. Queue did not advance; switch to Copy Next or retry.", bundle: L10n.bundle); return }
-                let isSingleLine = PastePolicy.isSingleLineTextPayload(entry.payload)
+                let isSingleLine = validated.isSingleLineText
                 let result = await targetService.waitForModifiersThenDispatch(to: target, isSingleLineText: isSingleLine, isCurrent: { [self] in
                     !expireQueue() && contentOperationIsCurrent(operation) && ownsClipboard(token) && queueDispatchGeneration == dispatchGen && queue?.position == position && queue?.current?.id == entry.id && queue?.mode == mode && state.settings.directPasteEnabled && pasteboardService.matchesWriteReceipt(receipt)
                 })
-                guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.position == position, queue?.current?.id == entry.id else { return }
+                guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.position == position, queue?.current?.id == entry.id, queue?.mode == mode else { return }
                 guard result == .dispatched else {
                     queue?.recordDispatch(success: false, now: Date())
                     if result == .indeterminate {
@@ -4490,9 +6624,10 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 }
                 status = String(localized: "Paste request sent. Destination consumption is unconfirmed.", bundle: L10n.bundle)
             } else {
-                guard pasteboardService.write(entry.payload) else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle); return }
+                guard pasteboardService.write(validated) else { queue?.recordDispatch(success: false, now: Date()); status = String(localized: "Clipboard write failed. Queue did not advance.", bundle: L10n.bundle); return }
                 status = String(localized: "Copied queue item. Press Command-V in your destination.", bundle: L10n.bundle)
             }
+            guard !expireQueue(), contentOperationIsCurrent(operation), ownsClipboard(token), queueDispatchGeneration == dispatchGen, queue?.position == position, queue?.current?.id == entry.id, queue?.mode == mode else { return }
             queue?.recordDispatch(success: true, now: Date())
             if let queue { onFeedback?(queue.isComplete ? .queueFinished(queue.entries.count) : (mode == .paste ? .queuePasteSent(queue.position, queue.entries.count) : .queueStep(queue.position, queue.entries.count))) }
         }
@@ -4536,17 +6671,19 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let generation = combinationGeneration
         let stack = stackID.flatMap { id in state.stacks.first(where: { $0.id == id }) }
         let items = orderedItemIDs.compactMap { id in state.items.first(where: { $0.id == id }) }
-        guard items.count == orderedItemIDs.count else {
-            combinationToken = nil; activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll()
+        guard items.count == orderedItemIDs.count, items.allSatisfy({ isOrdinarilyEligibleStrict($0) }) else {
+            combinationToken = nil; activeCombinationStackID = nil; activeCombinationItemIDs.removeAll(); activeCombinationOrderedItemIDs.removeAll(); activeCombinationOccurrences.removeAll()
             combinationLoading = false
             status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
             return token
         }
         let requiredIDs = Set(orderedItemIDs)
+        let requiredOccurrences = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.occurrenceToken) })
         combinationToken = token
         activeCombinationStackID = stackID
         activeCombinationItemIDs = requiredIDs
         activeCombinationOrderedItemIDs = orderedItemIDs
+        activeCombinationOccurrences = requiredOccurrences
         combinationLoading = contentOperationIsCurrent(contentGeneration) && !items.isEmpty
         runContentOperation(kind: .combination) { [self] operation in
             var keepTokenForFormatRetry = false
@@ -4561,33 +6698,69 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         activeCombinationStackID = nil
                         activeCombinationItemIDs.removeAll()
                         activeCombinationOrderedItemIDs.removeAll()
+                        activeCombinationOccurrences.removeAll()
                     }
                 }
             }
             let sourceValid: () -> Bool = {
-                self.combinationToken == token &&
-                !requiredIDs.isEmpty &&
-                (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) &&
-                requiredIDs.isSubset(of: Set(self.state.items.map(\.id)))
+                guard self.combinationToken == token,
+                      !requiredOccurrences.isEmpty,
+                      (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) else { return false }
+                let checkNow = self.nowProvider()
+                let saved = self.indexCache.savedIDs
+                return requiredOccurrences.allSatisfy { reqID, reqOcc in
+                    guard let live = self.indexCache.itemsByID[reqID] ?? self.state.items.first(where: { $0.id == reqID }) else { return false }
+                    return live.occurrenceToken == reqOcc && self.isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved)
+                }
             }
             do { guard let repository else { return }; var entries: [CombinationEntry] = []; var bytes = 0
             for item in items {
-                guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
+                guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else {
+                    if contentOperationIsCurrent(operation), generation == combinationGeneration, !sourceValid() {
+                        combinationPreview = ""
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 bytes += item.payloadByteCount; guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Combination exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
-                guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
+                guard let payload = try await repository.payloadIfLive(
+                    item.id,
+                    requiringOccurrence: item.occurrenceToken,
+                    requiringOccurrences: requiredOccurrences,
+                    requiringStack: stackID,
+                    requireOrdinarilyEligible: true
+                ) else {
                     if contentOperationIsCurrent(operation), generation == combinationGeneration {
                         combinationPreview = ""
                         status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
                     }
                     return
                 }
-                guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
+                guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else {
+                    if contentOperationIsCurrent(operation), generation == combinationGeneration, !sourceValid() {
+                        combinationPreview = ""
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 entries.append(.init(item: item, payload: payload, associatedURL: stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL))
             }
-            guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
+            guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else {
+                if contentOperationIsCurrent(operation), generation == combinationGeneration, !sourceValid() {
+                    combinationPreview = ""
+                    status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                }
+                return
+            }
             let capturedEntries = entries
             let preview = try await detachedContent { try Combination.preview(capturedEntries, format: format) }
-            guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else { return }
+            guard contentOperationIsCurrent(operation), generation == combinationGeneration, sourceValid() else {
+                if contentOperationIsCurrent(operation), generation == combinationGeneration, !sourceValid() {
+                    combinationPreview = ""
+                    status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                }
+                return
+            }
             combinationPreview = preview
         } catch {
             guard contentOperationIsCurrent(operation), generation == combinationGeneration else { return }
@@ -4601,9 +6774,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
     private func combinationSourceIsValid(for requestedToken: UUID) -> Bool {
         guard !combinationPreview.isEmpty,
               combinationToken == requestedToken,
-              !activeCombinationItemIDs.isEmpty else { return false }
+              !activeCombinationOccurrences.isEmpty else { return false }
         if let stackID = activeCombinationStackID, !state.stacks.contains(where: { $0.id == stackID }) { return false }
-        return activeCombinationItemIDs.isSubset(of: Set(state.items.map(\.id)))
+        let checkNow = nowProvider()
+        let saved = indexCache.savedIDs
+        return activeCombinationOccurrences.allSatisfy { reqID, reqOcc in
+            guard let live = indexCache.itemsByID[reqID] ?? state.items.first(where: { $0.id == reqID }) else { return false }
+            return live.occurrenceToken == reqOcc && isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved)
+        }
     }
     @discardableResult func copyCombination(token: UUID) -> Bool {
         guard contentOperationIsCurrent(contentGeneration), combinationSourceIsValid(for: token) else { return false }
@@ -4642,7 +6820,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
             guard contentOperationIsCurrent(operation), ownsClipboard(clipboardToken), comboStillValid() else { return }
             guard pasteboardService.matchesWriteReceipt(receipt) else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
             if state.settings.directPasteEnabled, let target {
-                let isSingleLine = PastePolicy.isSingleLineTextPayload(payload)
+                guard let isSingleLine = try? await detachedContent({ PastePolicy.isSingleLineTextPayload(payload) }) else { return }
+                guard contentOperationIsCurrent(operation), ownsClipboard(clipboardToken), comboStillValid() else { return }
+                guard pasteboardService.matchesWriteReceipt(receipt) else { status = String(localized: "Clipboard changed. Paste canceled; copy the preview again when ready.", bundle: L10n.bundle); return }
                 let result = await targetService.waitForModifiersThenDispatch(to: target, isSingleLineText: isSingleLine, isCurrent: { [self] in
                     contentOperationIsCurrent(operation) && ownsClipboard(clipboardToken) && comboStillValid() && state.settings.directPasteEnabled && pasteboardService.matchesWriteReceipt(receipt)
                 })
@@ -4671,19 +6851,26 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let expectedComboGen = combinationGeneration
         let stackID = activeCombinationStackID
         let requiredIDs = activeCombinationItemIDs
+        let requiredOccurrences = activeCombinationOccurrences
         exportGeneration += 1; let generation = exportGeneration
         activeExportStackID = stackID
         activeExportItemIDs = requiredIDs
+        activeExportOccurrences = requiredOccurrences
         runContentOperation(kind: .exportPreparation) { [self] operation in
             defer {
                 if generation == exportGeneration {
                     activeExportStackID = nil
                     activeExportItemIDs.removeAll()
+                    activeExportOccurrences.removeAll()
                 }
             }
-            let sourceValid: () -> Bool = {
+            let sourceValid: @MainActor @Sendable () -> Bool = {
                 self.combinationGeneration == expectedComboGen &&
-                self.combinationSourceIsValid(for: token)
+                self.combinationSourceIsValid(for: token) &&
+                !self.isLibraryLocked &&
+                !self.lifecycleSuspended &&
+                !self.shuttingDown &&
+                self.recoveryMessage == nil
             }
             guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
             let url: URL?
@@ -4696,14 +6883,68 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 url = panel.runModal() == .OK ? panel.url : nil
             }
             guard let url, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+            let prePublishHook = beforeExportPublishForTesting
             do {
-                try await detachedContent {
+                try await detachedAsyncContent {
+                    let fm = FileManager.default
+                    let parent = url.deletingLastPathComponent().standardizedFileURL
+                    guard url.isFileURL, url.lastPathComponent != ".", url.lastPathComponent != "..",
+                          parent.resolvingSymlinksInPath() == parent else { throw ExportError.unsafeDestination }
+                    let staging = parent.appendingPathComponent(".winnel-combo-export-" + UUID().uuidString)
                     let bytes = Data(preview.utf8)
                     try Task.checkCancellation()
-                    try bytes.write(to: url, options: .atomic)
+                    let fd = Darwin.open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                    guard fd >= 0 else { throw ExportError.unsafeDestination }
+                    do {
+                        let wroteAll: Bool = {
+                            defer { Darwin.close(fd) }
+                            return bytes.withUnsafeBytes { raw -> Bool in
+                                guard let base = raw.baseAddress else { return bytes.isEmpty }
+                                var offset = 0
+                                while offset < bytes.count {
+                                    let n = Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                                    if n < 0 {
+                                        if errno == EINTR { continue }
+                                        return false
+                                    }
+                                    if n == 0 { return false }
+                                    offset += n
+                                }
+                                return true
+                            }
+                        }()
+                        guard wroteAll else { throw CocoaError(.fileWriteUnknown) }
+                        try Task.checkCancellation()
+                        await prePublishHook?()
+                        let authorized = await MainActor.run {
+                            self.contentOperationIsCurrent(operation) && generation == self.exportGeneration && sourceValid()
+                        }
+                        guard authorized else { throw CancellationError() }
+                        try Task.checkCancellation()
+                        if fm.fileExists(atPath: url.path) {
+                            _ = try fm.replaceItemAt(url, withItemAt: staging)
+                        } else {
+                            try fm.moveItem(at: staging, to: url)
+                        }
+                    } catch let writeError {
+                        do {
+                            try fm.removeItem(at: staging)
+                        } catch let cleanupError where !Self.isConfirmedAbsentFileError(cleanupError) {
+                            throw ExportStagingCleanupError(
+                                stagingURL: staging,
+                                operationWasCancelled: writeError is CancellationError,
+                                underlyingErrorDescription: cleanupError.localizedDescription
+                            )
+                        } catch {}
+                        throw writeError
+                    }
                 }
                 guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
                 status = String(localized: "Combination exported.", bundle: L10n.bundle)
+            } catch let cleanupFailure as ExportStagingCleanupError {
+                recordFailedExportStagingCleanup(cleanupFailure.stagingURL, operationWasCancelled: cleanupFailure.operationWasCancelled)
+            } catch is CancellationError {
+                return
             } catch { if contentOperationIsCurrent(operation), generation == exportGeneration { status = String(localized: "Export failed.", bundle: L10n.bundle) } }
         }
     }
@@ -4734,31 +6975,63 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
         let title = stack?.name ?? String(localized: "Winnel Export", bundle: L10n.bundle)
         let items = stack.map(stackItems) ?? selectedItems
+        guard !items.isEmpty, items.allSatisfy({ isOrdinarilyEligibleStrict($0) }) else {
+            status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+            return
+        }
         let requiredIDs = Set(items.map(\.id))
+        let requiredOccurrences = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.occurrenceToken) })
         exportGeneration += 1; let generation = exportGeneration
         activeExportStackID = stackID
         activeExportItemIDs = requiredIDs
+        activeExportOccurrences = requiredOccurrences
         runContentOperation(kind: .exportPreparation) { [self] operation in
             defer {
                 if generation == exportGeneration {
                     activeExportStackID = nil
                     activeExportItemIDs.removeAll()
+                    activeExportOccurrences.removeAll()
                 }
             }
-            let sourceValid: () -> Bool = {
-                (stackID == nil || self.state.stacks.contains(where: { $0.id == stackID })) &&
-                requiredIDs.isSubset(of: Set(self.state.items.map(\.id)))
+            let sourceValid: @MainActor @Sendable () -> Bool = {
+                guard !self.isLibraryLocked,
+                      !self.lifecycleSuspended,
+                      !self.shuttingDown,
+                      self.recoveryMessage == nil,
+                      stackID == nil || self.state.stacks.contains(where: { $0.id == stackID }) else { return false }
+                let checkNow = self.nowProvider()
+                let saved = self.indexCache.savedIDs
+                return requiredOccurrences.allSatisfy { reqID, reqOcc in
+                    guard let live = self.indexCache.itemsByID[reqID] ?? self.state.items.first(where: { $0.id == reqID }) else { return false }
+                    return live.occurrenceToken == reqOcc && self.isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved)
+                }
             }
             do { guard let repository else { return }; var entries: [ExportEntry] = []; var bytes = 0
             for item in items {
-                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else {
+                    if contentOperationIsCurrent(operation), generation == exportGeneration, !sourceValid() {
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 bytes += item.payloadByteCount + (includeAnnotations ? ((item.title?.utf8.count ?? 0) + (item.note?.utf8.count ?? 0) + item.effectiveTags.reduce(0, { $0 + $1.utf8.count + 4 })) : 0)
                 guard bytes <= LibraryRepository.ramBudget else { status = String(localized: "Export selection exceeds the 64 MiB preview limit.", bundle: L10n.bundle); return }
-                guard let payload = try await repository.payloadIfLive(item.id, requiringLive: requiredIDs, requiringStack: stackID) else {
+                guard let payload = try await repository.payloadIfLive(
+                    item.id,
+                    requiringOccurrence: item.occurrenceToken,
+                    requiringOccurrences: requiredOccurrences,
+                    requiringStack: stackID,
+                    requireOrdinarilyEligible: true
+                ) else {
                     if contentOperationIsCurrent(operation), generation == exportGeneration { status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle) }
                     return
                 }
-                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
+                guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else {
+                    if contentOperationIsCurrent(operation), generation == exportGeneration, !sourceValid() {
+                        status = String(localized: "An item in this selection is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
                 entries.append(.init(item: item, payload: payload, associatedURL: stack?.memberships.first(where: { $0.itemID == item.id })?.associatedURL))
             }
             guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
@@ -4778,7 +7051,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 url = panel.runModal() == .OK ? panel.url : nil
             }
             guard let url, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
-            if exportChooserOverride == nil {
+            if exportChooserOverride == nil || runExportConfirmationModalInTests {
                 let confirmation = NSAlert(); confirmation.messageText = String(localized: "Export this preview?", bundle: L10n.bundle); confirmation.informativeText = String(localized: "Destination: \(url.path)\nAssets: \(document.assets.keys.sorted().joined(separator: ", "))", bundle: L10n.bundle)
                 let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 360)); scroll.hasVerticalScroller = true
                 let text = NSTextView(frame: scroll.bounds); text.isEditable = false; text.string = document.preview; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular); text.isVerticallyResizable = true; text.textContainer?.widthTracksTextView = true
@@ -4786,14 +7059,35 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 confirmation.addButton(withTitle: String(localized: "Export", bundle: L10n.bundle)); confirmation.addButton(withTitle: String(localized: "Cancel", bundle: L10n.bundle))
                 activeExportModalAlert = confirmation
                 activeExportModalPreviewView = text
+                scheduleExportModalExpiryTimer(for: items)
+                if let onPresented = onExportModalPresentedForTesting {
+                    let presentedTimer = Timer(timeInterval: 0, repeats: false) { _ in
+                        MainActor.assumeIsolated { onPresented() }
+                    }
+                    RunLoop.main.add(presentedTimer, forMode: .common)
+                }
                 let response = confirmation.runModal()
+                exportModalExpiryTimer?.invalidate()
+                exportModalExpiryTimer = nil
                 text.string = ""
                 if activeExportModalAlert === confirmation { activeExportModalAlert = nil }
                 if activeExportModalPreviewView === text { activeExportModalPreviewView = nil }
                 guard response == .alertFirstButtonReturn, contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }
             }
-            try await detachedContent { try ExportWriter.write(document: document, to: url) }
+            let prePublishHook = beforeExportPublishForTesting
+            try await detachedAsyncContent {
+                try await ExportWriter.write(document: document, to: url) {
+                    await prePublishHook?()
+                    return await MainActor.run {
+                        self.contentOperationIsCurrent(operation) && generation == self.exportGeneration && sourceValid()
+                    }
+                }
+            }
             guard contentOperationIsCurrent(operation), generation == exportGeneration, sourceValid() else { return }; status = String(localized: "Selected content exported.", bundle: L10n.bundle)
+        } catch let cleanupFailure as ExportStagingCleanupError {
+            recordFailedExportStagingCleanup(cleanupFailure.stagingURL, operationWasCancelled: cleanupFailure.operationWasCancelled)
+        } catch is CancellationError {
+            return
         } catch {
             guard contentOperationIsCurrent(operation), generation == exportGeneration else { return }
             if Self.makesLibraryUnreadable(error) { fail(error); return }
@@ -4885,6 +7179,10 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if let fixtureRecoverySeed { await fixtureRecoverySeed.keys.release() }
             guard let repository else { startupComplete = false; recoveryMessage = nil; await start(afterRecovery: true); return }
             let snapshot = try await repository.load(now: Date(), allowInteractiveKey: true)
+            if snapshot.manifestDirSyncedOnCommit && !snapshot.manifestDurabilityUnconfirmed && !snapshot.manifestDirSyncPending {
+                confirmVaultDirSynced(atRevision: snapshot.revision)
+            }
+            hydrateAutomationRevocations(for: vaultDirectory ?? repository.directory)
             libraryReady = true
             recoveryMessage = nil
             explicitPause = true
@@ -4892,30 +7190,57 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if snapshot.state.settings.effectiveVaultLockEnabled {
                 isLibraryLocked = true
                 accessState = .locked
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+                reopenDragAccessGate()
             } else {
                 isLibraryLocked = false
                 accessState = lifecycleSuspended ? .suspended : .unlocked
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+                reopenDragAccessGate()
             }
             apply(snapshot)
+            reopenDragAccessGate(bumpingGeneration: false)
             if isLibraryLocked { onLockStateChanged?(true) }
             guard recoveryMessage == nil else { return }
-            // Same callbacks as a successful startup: saved shortcuts return, capture stays paused
-            // indefinitely until the user explicitly resumes (persisting pause and clearing any stale timed deadline).
-            if enforcementSettings.captureEnabled && (enforcementSettings.capturePaused != true || enforcementSettings.pauseUntil != nil) {
+            // Same callbacks as a successful startup: if a failed automation Resume left an
+            // unresolved protective timed/indefinite pause obligation, restore its original deadline
+            // (when still future); otherwise keep capture paused indefinitely until explicit Resume.
+            if let pending = pendingPauseRestoration,
+               manualCaptureIntentGeneration == pending.manualIntentGen,
+               pendingUserDisableCaptureCount == 0,
+               pendingCaptureStopCount == 0 {
+                let effectiveUntil: Date? = pending.pauseUntil.flatMap { $0 > nowProvider() ? $0 : nil }
+                let restoredPaused: Bool? = effectiveUntil != nil ? pending.capturePaused : true
+                let restoredSnap = try await repository.mutate { state in
+                    state.settings.capturePaused = restoredPaused
+                    state.settings.pauseUntil = effectiveUntil
+                }
+                apply(restoredSnap)
+                guard recoveryMessage == nil else { return }
+                pendingPauseRestoration = nil
+                hasUnpersistedPauseRestoration = false
+                explicitPause = pending.wasExplicitPause || (effectiveUntil == nil)
+            } else if enforcementSettings.captureEnabled && (enforcementSettings.capturePaused != true || enforcementSettings.pauseUntil != nil) {
                 let pausedSnapshot = try await repository.mutate { $0.settings.pauseUntil = nil; $0.settings.capturePaused = true }
                 apply(pausedSnapshot)
                 guard recoveryMessage == nil else { return }
+                explicitPause = true
+            } else {
+                explicitPause = true
             }
             onSettingsChanged?(enforcementSettings)
             onUpdatePreference?(effectiveUpdateChecksEnabled)
-            explicitPause = true
             if enforcementSettings.captureEnabled { monitor.pause() } else { monitor.stop() }
+            await confirmHydratedJournalDirectorySyncedIfNeeded()
+            let dirSynced = await confirmStartupVaultDirSyncForJournalIfNeeded(using: repository)
             if !isLibraryLocked {
-                status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+                journalReconcileFailureStreak = 0
+                nextJournalReconcileAttemptAt = .distantPast
+                reconcilePendingAutomationRevocationsIfPossible()
+                await retryPendingExportStagingCleanup()
+                if !dirSynced || vaultManifestDirSyncPending || !automationManifestDurabilityUnconfirmedCapabilities.isEmpty {
+                    fail(VaultError.manifestDirectorySyncFailed)
+                } else {
+                    status = String(localized: "Storage reopened. Resume capture when ready.", bundle: L10n.bundle)
+                }
                 scheduleLegacyURLMetadataBackfillIfNeeded()
                 scheduleBackgroundOCRIfNeeded()
             }
@@ -4926,17 +7251,16 @@ struct ExplicitOCRResult: Equatable, Sendable {
             if transition.snapshot.state.settings.effectiveVaultLockEnabled {
                 isLibraryLocked = true
                 accessState = .locked
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+                reopenDragAccessGate()
             } else {
                 isLibraryLocked = false
                 accessState = lifecycleSuspended ? .suspended : .unlocked
-                accessGeneration &+= 1
-                WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+                reopenDragAccessGate()
             }
             var presentationSnapshot = transition.snapshot
             _ = presentationSnapshot.state.enforceRetention(now: Date(), sessionRetainedIDs: [])
             apply(presentationSnapshot)
+            reopenDragAccessGate(bumpingGeneration: false)
             onSettingsChanged?(enforcementSettings)
             onUpdatePreference?(effectiveUpdateChecksEnabled)
             if isLibraryLocked { onLockStateChanged?(true) }
@@ -4947,6 +7271,8 @@ struct ExplicitOCRResult: Equatable, Sendable {
     /// other active AppKit modal panel on lock) at most once per modal window so plaintext previews
     /// can never remain visible behind Full Library Lock, sleep, or recovery.
     func dismissActiveExportModal(includeAnyActiveModal: Bool = false) {
+        exportModalExpiryTimer?.invalidate()
+        exportModalExpiryTimer = nil
         activeExportModalPreviewView?.string = ""
         activeExportModalPreviewView = nil
         if let alert = activeExportModalAlert {
@@ -4963,6 +7289,81 @@ struct ExplicitOCRResult: Equatable, Sendable {
             modal.orderOut(nil)
             NSApp.abortModal()
         }
+    }
+
+    private func scheduleExportModalExpiryTimer(for items: [ClipboardItem]) {
+        exportModalExpiryTimer?.invalidate()
+        exportModalExpiryTimer = nil
+        guard let duration = effectiveRetentionDurationForEligibility() else { return }
+        let saved = indexCache.savedIDs
+        let earliestDeadline = items
+            .filter { !saved.contains($0.id) }
+            .map { $0.copiedAt.addingTimeInterval(duration) }
+            .min()
+        guard let earliestDeadline else { return }
+        let delay = max(0.01, earliestDeadline.timeIntervalSince(nowProvider()))
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.exportModalExpiryTimer = nil
+                let now = self.nowProvider()
+                let eligibleNow = Set(self.state.items.filter { self.isOrdinarilyEligibleStrict($0, at: now, savedIDs: self.indexCache.savedIDs) }.map(\.id))
+                self.pruneExpiredOrdinaryPresentationState(eligibleIDs: eligibleNow, liveStackIDs: Set(self.indexCache.stacksByID.keys))
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        exportModalExpiryTimer = timer
+    }
+
+    private func recordFailedExportStagingCleanup(_ stagingURL: URL, operationWasCancelled: Bool) {
+        pendingExportStagingCleanupURLs.insert(stagingURL)
+        hasPendingExportStagingCleanup = true
+        if operationWasCancelled {
+            status = String(localized: "Export was canceled, but a temporary export staging file could not be removed. Winnel will retry cleanup automatically.", bundle: L10n.bundle)
+        } else {
+            status = String(localized: "Export failed, and a temporary export staging file could not be removed. Winnel will retry cleanup automatically.", bundle: L10n.bundle)
+        }
+    }
+
+    private nonisolated static func isConfirmedAbsentFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
+        }
+        return false
+    }
+
+    func retryPendingExportStagingCleanup() async {
+        guard !pendingExportStagingCleanupURLs.isEmpty else {
+            hasPendingExportStagingCleanup = false
+            return
+        }
+        let targets = Array(pendingExportStagingCleanupURLs)
+        let remaining: Set<URL> = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var stillRemaining = Set<URL>()
+            for url in targets {
+                // Attempt direct removal without a `fileExists` pre-check so an inaccessible parent
+                // directory (e.g. `chmod 0000`, `EACCES`) NEVER falsely discards cleanup ownership!
+                do {
+                    try fm.removeItem(at: url)
+                } catch where Self.isConfirmedAbsentFileError(error) {
+                    continue
+                } catch {
+                    stillRemaining.insert(url)
+                }
+            }
+            return stillRemaining
+        }.value
+        let cleaned = Set(targets).subtracting(remaining)
+        pendingExportStagingCleanupURLs.subtract(cleaned)
+        hasPendingExportStagingCleanup = !pendingExportStagingCleanupURLs.isEmpty
     }
     private func prepareExportModal() {
         cancelPendingClipboardAction()
@@ -4986,6 +7387,13 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let inFlightBGOCR = backgroundOCRTask
         let inFlightManualOCR = manualOCRTask
         lifecycleSuspended = true; suspensionGeneration += 1; captureControlGeneration += 1
+        // Drop Shelf is strictly ephemeral: clear ALL entries (external + library) on sleep,
+        // screen lock, and fast user switch EVEN when Library Lock is disabled.
+        clearDropShelfForLifecycle(hidePanel: true)
+        // Synchronously revoke ALL outstanding ordinary drag providers during every lifecycle
+        // suspension (even when Library Lock is disabled) so cached drag bytes cannot be delivered
+        // while locked, asleep, or switched away.
+        WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
         if enforcementSettings.effectiveVaultLockEnabled && !isLibraryLocked {
             enterLockedState(pausingCapture: false)
         } else {
@@ -5013,39 +7421,94 @@ struct ExplicitOCRResult: Equatable, Sendable {
         guard !screenLocked, !screenLockProbe() else { return }
         let generation = captureControlGeneration
         let wakeSuspension = suspensionGeneration
+        guard inFlightWakeSuspensionGen != wakeSuspension else { return }
         guard !editsLockedExcludingLock else { lifecycleSuspended = false; return }
+        inFlightWakeSuspensionGen = wakeSuspension
         let ids = queue?.retainedIDs ?? []
-        Task {
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.inFlightWakeSuspensionGen == wakeSuspension {
+                    self.inFlightWakeSuspensionGen = nil
+                }
+                self.activeWakeTask = nil
+            }
             do {
-                guard let repository else { lifecycleSuspended = false; return }
+                guard let repository = self.repository else { self.lifecycleSuspended = false; return }
                 let snapshot = try await repository.mutate { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
-                guard wakeSuspension == suspensionGeneration, !screenLocked, !screenLockProbe(), !shuttingDown else { return }
-                lifecycleSuspended = false
-                if !isLibraryLocked { accessState = .unlocked }
-                apply(snapshot)
-                if generation == captureControlGeneration { resumeIfPermitted() }
-                if !isLibraryLocked {
-                    scheduleLegacyURLMetadataBackfillIfNeeded()
-                    hydrateSynthesizedTextDragMetadataIfNeeded()
-                    scheduleBackgroundOCRIfNeeded()
-                    resetIdleLockTimer()
+                guard wakeSuspension == self.suspensionGeneration, !self.screenLocked, !self.screenLockProbe(), !self.shuttingDown else { return }
+                self.lifecycleSuspended = false
+                if !self.isLibraryLocked {
+                    self.accessState = .unlocked
+                    self.reopenDragAccessGate()
+                }
+                self.apply(snapshot)
+                if !self.isLibraryLocked {
+                    self.reopenDragAccessGate(bumpingGeneration: false)
+                    // If `apply()` took the no-op early return while Smart Collections still needed
+                    // computing (or an earlier worker was invalidated), ensure they recompute now.
+                    if !self.state.effectiveSmartCollections.isEmpty
+                        && self.smartCollectionRefreshTask == nil
+                        && self.smartCollectionResolvedGeneration != self.indexCacheGeneration {
+                        self.refreshSmartCollections()
+                    }
+                }
+                _ = await self.executePendingPauseRestorationIfNeeded()
+                guard wakeSuspension == self.suspensionGeneration, !self.screenLocked, !self.screenLockProbe(), !self.shuttingDown else { return }
+                if generation == self.captureControlGeneration { self.resumeIfPermitted() }
+                if !self.isLibraryLocked {
+                    self.journalReconcileFailureStreak = 0
+                    self.nextJournalReconcileAttemptAt = .distantPast
+                    await self.reconcilePendingAutomationRevocationsAndVaultSyncIfPossible()
+                    await self.retryPendingExportStagingCleanup()
+                    guard wakeSuspension == self.suspensionGeneration, !self.isLibraryLocked, !self.screenLocked, !self.screenLockProbe(), !self.shuttingDown else { return }
+                    self.scheduleLegacyURLMetadataBackfillIfNeeded()
+                    self.hydrateSynthesizedTextDragMetadataIfNeeded()
+                    self.scheduleBackgroundOCRIfNeeded()
+                    self.resetIdleLockTimer()
                 }
             } catch {
-                if wakeSuspension == suspensionGeneration { lifecycleSuspended = false }
-                fail(error)
+                if wakeSuspension == self.suspensionGeneration { self.lifecycleSuspended = false }
+                self.fail(error)
             }
         }
+        activeWakeTask = task
     }
     private func tick() {
         expireQueue()
-        // Maintenance continues expiring old recent items even while Full Library Lock is active
-        // (PRD §5), while keeping UI redacted via `apply(_:)`. Never touches the vault during
-        // unreadable/storage-full recovery, macOS sleep/screen-lock, or shutdown.
-        guard !editsLockedExcludingLock, recoveryMessage == nil, !lifecycleSuspended, !shuttingDown else { return }
+        // Safe maintenance (unresolved journal/vault-dir-sync reconciliation, pending export staging
+        // cleanup, and protective pause restoration) runs even during readable `.cleanupFailed`
+        // recovery so startup/commit dir-sync faults can recover via idle ticks without touching
+        // retention or background OCR while recovery is active.
+        guard !editsLockedExcludingLock, !lifecycleSuspended, !shuttingDown else { return }
+        if recoveryMessage != nil {
+            guard recoveryKind == .cleanupFailed else { return }
+            trackMutationTask { [weak self] in
+                guard let self else { return }
+                if !self.pendingExportStagingCleanupURLs.isEmpty {
+                    await self.retryPendingExportStagingCleanup()
+                }
+                if self.pendingPauseRestoration != nil {
+                    _ = await self.executePendingPauseRestorationIfNeeded()
+                }
+                let hasPendingJournalOrSync = !self.automationJournalRemovalFailedGen.isEmpty
+                    || self.automationJournalUnreadable
+                    || self.hasUnpersistedAutomationOptOut
+                    || !self.automationJournalHydratedUnconfirmedCapabilities.isEmpty
+                    || !self.automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+                    || self.vaultManifestDirSyncPending
+                    || !self.startupVaultDirSyncConfirmed
+                if hasPendingJournalOrSync && self.nowProvider() >= self.nextJournalReconcileAttemptAt {
+                    await self.reconcilePendingAutomationRevocationsAndVaultSyncIfPossible()
+                }
+            }
+            return
+        }
         expireTimedPause()
         let ids = queue?.retainedIDs ?? []
         let repo = repository
         let mutGen = mutationAuthorizationGeneration
+        let tickNow = nowProvider()
         trackMutationTask { [weak self] in
             guard let self, let repo else { return }
             do {
@@ -5054,9 +7517,27 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         guard let self else { return false }
                         return !self.editsLockedExcludingLock && !self.lifecycleSuspended && !self.shuttingDown && self.mutationAuthorizationGeneration == mutGen
                     }
-                }) { _ = $0.enforceRetention(now: Date(), sessionRetainedIDs: ids) }
+                }) { _ = $0.enforceRetention(now: tickNow, sessionRetainedIDs: ids) }
                 self.apply(snapshot)
-                if !self.isLibraryLocked { self.scheduleBackgroundOCRIfNeeded() }
+                if !self.pendingExportStagingCleanupURLs.isEmpty {
+                    await self.retryPendingExportStagingCleanup()
+                }
+                if self.pendingPauseRestoration != nil {
+                    _ = await self.executePendingPauseRestorationIfNeeded()
+                }
+                if !self.isLibraryLocked {
+                    let hasPendingJournal = !self.automationJournalRemovalFailedGen.isEmpty
+                        || self.automationJournalUnreadable
+                        || self.hasUnpersistedAutomationOptOut
+                        || !self.automationJournalHydratedUnconfirmedCapabilities.isEmpty
+                        || !self.automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+                        || self.vaultManifestDirSyncPending
+                        || !self.startupVaultDirSyncConfirmed
+                    if hasPendingJournal && self.nowProvider() >= self.nextJournalReconcileAttemptAt {
+                        await self.reconcilePendingAutomationRevocationsAndVaultSyncIfPossible()
+                    }
+                    self.scheduleBackgroundOCRIfNeeded()
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -5085,12 +7566,34 @@ struct ExplicitOCRResult: Equatable, Sendable {
         }
     }
     func shutdown() async {
+        shutdownNeedsQuitConfirmation = false
         let inFlightHydration = synthesizedTextHydrationTask
         let inFlightBGOCR = backgroundOCRTask
         let inFlightManualOCR = manualOCRTask
+        let inFlightExport = contentSlots[.exportPreparation]?.task
         deviceAuthenticator.cancelActiveAuthentication()
         idleLockTimer?.invalidate(); idleLockTimer = nil
-        captureControlGeneration += 1; shuttingDown = true; invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(clearOCRAttempts: true); monitor.stop(); retentionTimer?.invalidate(); queueExpiryTimer?.invalidate(); searchTask?.cancel(); librarySearchTask?.cancel()
+        captureControlGeneration += 1; shuttingDown = true; suspendDropShelfForShutdown(); invalidateOpenEditorsForLifecycle(forShutdown: true); invalidateContentOperations(clearOCRAttempts: true); monitor.stop(); retentionTimer?.invalidate(); retentionTimer = nil; queueExpiryTimer?.invalidate(); queueExpiryTimer = nil; searchTask?.cancel(); librarySearchTask?.cancel()
+        // Synchronously revoke outstanding ordinary drag providers during shutdown WITHOUT bumping
+        // `accessGeneration` (so already-confirmed Delete All Data transactions can still drain
+        // across shutdown); Cancel Quit or unlock later bumps `accessGeneration` before re-opening.
+        WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
+        // When Library Lock is enabled, synchronously obscure and redact all content-bearing UI
+        // BEFORE awaiting any pending OCR/settings/removal/shutdown tasks so a stalled transaction
+        // can never leave clips visible past the configured idle-lock timeout while preserving
+        // authorization for already-confirmed writes.
+        if enforcementSettings.effectiveVaultLockEnabled && !isLibraryLocked {
+            clearDropShelfForLifecycle(hidePanel: true)
+            inApplySnapshot = true
+            state = Self.redactedPresentationState(from: enforcementSettings)
+            inApplySnapshot = false
+            usageBytes = 0
+            onObscureForShutdown?()
+        }
+        // Drain canceled export workers, in-flight pause restorations, and retry staging cleanup before authorizing quit.
+        await inFlightExport?.value
+        await retryPendingExportStagingCleanup()
+        await inFlightPauseRestorationTask?.value
         await inFlightHydration?.value
         await inFlightBGOCR?.value
         await inFlightManualOCR?.value
@@ -5100,9 +7603,236 @@ struct ExplicitOCRResult: Equatable, Sendable {
         await waitForSettingsWrite()
         let removals = Array(pendingConfirmedRemovalTasks.values)
         for task in removals { await task.value }
-        do { if let repository, !editsLockedExcludingLock { apply(try await repository.mutate { _ = $0.enforceRetention(now: Date(), endingSession: true) }) } } catch { fail(error) }
+        // Retry any failed per-vault automation opt-out journal writes BEFORE closing down (works even
+        // while Library Lock is active). If sibling-journal persistence is still failing, ALSO persist
+        // unresolved automation opt-outs directly into the authorized shutdown manifest transaction so
+        // persistent journal I/O failures can never reopen revoked automation consent after locked quit!
+        let journalOKBeforeShutdown = retryPendingAutomationJournalWritesIfNeeded()
+        func needsShutdownPersist(_ cap: String, revokedGen: Int?) -> Bool {
+            !journalOKBeforeShutdown
+                && !automationJournalConfirmedCapabilities.contains(cap)
+                && automationJournalRemovalFailedGen[cap] == nil
+                && (revokedGen != nil
+                    || automationJournalFailedCapabilities.contains(cap)
+                    || automationJournalHydratedUnconfirmedCapabilities.contains(cap)
+                    || automationManifestDurabilityUnconfirmedCapabilities.contains(cap))
+        }
+        let persistControlOff = needsShutdownPersist(AutomationRevocationJournal.control, revokedGen: automationControlRevokedAtSettingsGen)
+        let persistWriteOff = needsShutdownPersist(AutomationRevocationJournal.write, revokedGen: automationWriteRevokedAtSettingsGen)
+        let persistClipboardOff = needsShutdownPersist(AutomationRevocationJournal.clipboard, revokedGen: automationClipboardRevokedAtSettingsGen)
+        let persistReadOff = needsShutdownPersist(AutomationRevocationJournal.read, revokedGen: automationReadRevokedAtSettingsGen)
+        let applyPendingPause: PendingPauseRestoration? = {
+            guard let pending = pendingPauseRestoration,
+                  manualCaptureIntentGeneration == pending.manualIntentGen,
+                  pendingUserDisableCaptureCount == 0,
+                  pendingCaptureStopCount == 0 else { return nil }
+            return pending
+        }()
+        let hasUnconfirmedHydratedOrPending = automationJournalUnreadable
+            || !automationJournalHydratedUnconfirmedCapabilities.isEmpty
+            || !automationJournalFailedCapabilities.isEmpty
+            || !automationManifestDurabilityUnconfirmedCapabilities.isEmpty
+        let needsShutdownDirSync = vaultManifestDirSyncPending
+            || (!startupVaultDirSyncConfirmed && hasUnconfirmedHydratedOrPending)
+            || (persistControlOff && automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.control))
+            || (persistWriteOff && automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.write))
+            || (persistClipboardOff && automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.clipboard))
+            || (persistReadOff && automationManifestDurabilityUnconfirmedCapabilities.contains(AutomationRevocationJournal.read))
+        do {
+            if let repository, !editsLockedExcludingLock {
+                // Keep provisional shutdown retention non-destructive (`endingSession: false`) so
+                // unsaved RAM-only clips and their payloads remain intact if quit is canceled!
+                // `persistentSnapshot()` already excludes unsaved RAM-only items from disk.
+                var snap = try await repository.mutate { state in
+                    if persistControlOff { state.settings.automationControlEnabled = nil }
+                    if persistWriteOff { state.settings.automationWriteEnabled = nil }
+                    if persistClipboardOff { state.settings.automationClipboardEnabled = nil }
+                    if persistReadOff { state.settings.automationReadEnabled = nil }
+                    if let applyPendingPause {
+                        state.settings.capturePaused = applyPendingPause.capturePaused
+                        state.settings.pauseUntil = applyPendingPause.pauseUntil
+                    }
+                    _ = state.enforceRetention(now: Date())
+                }
+                var manifestConfirmed = !snap.manifestDurabilityUnconfirmed
+                    && !snap.manifestDirSyncPending
+                    && (snap.manifestDirSyncedOnCommit || startupVaultDirSyncConfirmed)
+                if !manifestConfirmed || needsShutdownDirSync {
+                    // Explicitly synchronize the vault directory whenever durability is unconfirmed
+                    // or `mutate` no-oped while startup/pending directory sync was never confirmed.
+                    do {
+                        try await repository.syncManifestDirectory()
+                        manifestConfirmed = true
+                        confirmVaultDirSynced(atRevision: snap.revision)
+                        snap.manifestDurabilityUnconfirmed = false
+                        snap.manifestDirSyncPending = false
+                        snap.manifestDirSyncedOnCommit = true
+                    } catch {
+                        manifestConfirmed = false
+                    }
+                }
+                if manifestConfirmed {
+                    if let applyPendingPause, pendingPauseRestoration == applyPendingPause {
+                        pendingPauseRestoration = nil
+                        hasUnpersistedPauseRestoration = false
+                    }
+                    if persistControlOff {
+                        automationJournalFailedCapabilities.remove(AutomationRevocationJournal.control)
+                        automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.control)
+                        automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.control)
+                        automationManifestDurabilityUnconfirmedCapabilities.remove(AutomationRevocationJournal.control)
+                        unconfirmedManifestRevisionByCapability.removeValue(forKey: AutomationRevocationJournal.control)
+                    }
+                    if persistWriteOff {
+                        automationJournalFailedCapabilities.remove(AutomationRevocationJournal.write)
+                        automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.write)
+                        automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.write)
+                        automationManifestDurabilityUnconfirmedCapabilities.remove(AutomationRevocationJournal.write)
+                        unconfirmedManifestRevisionByCapability.removeValue(forKey: AutomationRevocationJournal.write)
+                    }
+                    if persistClipboardOff {
+                        automationJournalFailedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                        automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                        automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                        automationManifestDurabilityUnconfirmedCapabilities.remove(AutomationRevocationJournal.clipboard)
+                        unconfirmedManifestRevisionByCapability.removeValue(forKey: AutomationRevocationJournal.clipboard)
+                    }
+                    if persistReadOff {
+                        automationJournalFailedCapabilities.remove(AutomationRevocationJournal.read)
+                        automationJournalConfirmedCapabilities.remove(AutomationRevocationJournal.read)
+                        automationJournalHydratedUnconfirmedCapabilities.remove(AutomationRevocationJournal.read)
+                        automationManifestDurabilityUnconfirmedCapabilities.remove(AutomationRevocationJournal.read)
+                        unconfirmedManifestRevisionByCapability.removeValue(forKey: AutomationRevocationJournal.read)
+                    }
+                } else {
+                    vaultManifestDirSyncPending = true
+                    lastUnconfirmedVaultDirSyncRevision = max(lastUnconfirmedVaultDirSyncRevision, snap.revision)
+                    if persistControlOff {
+                        automationManifestDurabilityUnconfirmedCapabilities.insert(AutomationRevocationJournal.control)
+                        unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.control] = max(unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.control] ?? 0, snap.revision)
+                    }
+                    if persistWriteOff {
+                        automationManifestDurabilityUnconfirmedCapabilities.insert(AutomationRevocationJournal.write)
+                        unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.write] = max(unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.write] ?? 0, snap.revision)
+                    }
+                    if persistClipboardOff {
+                        automationManifestDurabilityUnconfirmedCapabilities.insert(AutomationRevocationJournal.clipboard)
+                        unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.clipboard] = max(unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.clipboard] ?? 0, snap.revision)
+                    }
+                    if persistReadOff {
+                        automationManifestDurabilityUnconfirmedCapabilities.insert(AutomationRevocationJournal.read)
+                        unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.read] = max(unconfirmedManifestRevisionByCapability[AutomationRevocationJournal.read] ?? 0, snap.revision)
+                    }
+                }
+                apply(snap)
+            }
+        } catch {
+            fail(error)
+        }
+        _ = retryPendingAutomationJournalWritesIfNeeded()
+        await retryPendingExportStagingCleanup()
+        syncUnpersistedAutomationOptOutFlag()
+        hasUnpersistedPauseRestoration = (pendingPauseRestoration != nil)
+        var needsQuitConfirmation = hasUnpersistedAutomationOptOut
+            || hasUnpersistedPauseRestoration
+            || hasPendingExportStagingCleanup
+        if needsQuitConfirmation && enforcementSettings.effectiveVaultLockEnabled && !isLibraryLocked {
+            // Lock immediately before presenting a quit-confirmation warning when Library Lock is
+            // enabled so an unattended quit alert can never bypass idle auto-lock.
+            enterLockedState(pausingCapture: true)
+            syncUnpersistedAutomationOptOutFlag()
+            needsQuitConfirmation = hasUnpersistedAutomationOptOut
+                || hasUnpersistedPauseRestoration
+                || hasPendingExportStagingCleanup
+        }
+        if !needsQuitConfirmation {
+            shutdownNeedsQuitConfirmation = false
+            await finalizeShutdownAfterUserConfirmedQuit()
+        } else {
+            shutdownNeedsQuitConfirmation = true
+        }
+    }
+
+    /// Completes irreversible Drop Shelf clearing, volatile RAM-only session discard, key zeroing,
+    /// and fixture cleanup once shutdown is confirmed (automatically or after explicit "Quit Anyway").
+    func finalizeShutdownAfterUserConfirmedQuit() async {
+        clearDropShelfForLifecycle(hidePanel: true)
+        if let repository {
+            let finalized = await repository.discardVolatileSessionItemsForConfirmedQuit(now: Date())
+            if !shouldRedactPublishedState {
+                apply(finalized)
+            }
+        }
+        await retryPendingExportStagingCleanup()
         await repository?.clearCachedKey()
-        if fixtureMode, let vaultDirectory { try? FileManager.default.removeItem(at: vaultDirectory) }
+        if fixtureMode, let vaultDirectory {
+            AutomationRevocationJournal.clear(for: vaultDirectory)
+            try? FileManager.default.removeItem(at: vaultDirectory)
+        }
+    }
+
+    /// Re-arms the model when the user cancels quit after an unpersisted automation opt-out warning
+    /// so they can unlock Winnel (or retry saving) without losing staged shelf items or RAM-only
+    /// session history when unlocked.
+    /// Note: any active paste queue was intentionally canceled on attempted quit by
+    /// `invalidateContentOperations` in `shutdown()`.
+    func cancelIncompleteShutdownForUserRetry() {
+        shuttingDown = false
+        shutdownNeedsQuitConfirmation = false
+        syncUnpersistedAutomationOptOutFlag()
+        if retentionTimer == nil || retentionTimer?.isValid != true {
+            let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            retentionTimer = timer
+        }
+        // Preserve original `lastUserActivityAt` rather than extending an idle-lock deadline.
+        if !isLibraryLocked && enforcementSettings.effectiveVaultLockEnabled {
+            let minutes = enforcementSettings.effectiveVaultLockTimeoutMinutes
+            if minutes > 0 {
+                let remaining = TimeInterval(minutes * 60) - Date().timeIntervalSince(lastUserActivityAt)
+                if remaining <= 0.5 {
+                    lockLibrary()
+                } else {
+                    scheduleIdleLockTimer(after: remaining)
+                }
+            }
+        }
+        if !isLibraryLocked && !isHardRecovery && libraryReady {
+            reopenDragAccessGate()
+        }
+        if !isLibraryLocked && !lifecycleSuspended {
+            if effectiveDropShelfEnabled { syncDropShelfDragGate() }
+            refreshSearch()
+            refreshLibrarySearch()
+            refreshSmartCollections()
+            hydrateSynthesizedTextDragMetadataIfNeeded()
+            scheduleBackgroundOCRIfNeeded()
+        }
+        if !lifecycleSuspended {
+            resumeIfPermitted()
+        }
+    }
+
+    var retentionTimerIsValidForTesting: Bool {
+        retentionTimer?.isValid == true
+    }
+
+    func runMaintenanceTickForTesting() {
+        tick()
+    }
+
+    var dropShelfLedgerPeakBytesForTesting: Int {
+        dropShelfBatchLedger.peakTotalAccountedBytes
+    }
+
+    var dropShelfLedgerCurrentTotalBytesForTesting: Int {
+        dropShelfBatchLedger.currentTotalAccountedBytes
+    }
+
+    func resetDropShelfLedgerPeakForTesting() {
+        dropShelfBatchLedger.resetPeakForTesting()
     }
 
     // MARK: - Wave 2: Full Library Lock (LocalAuthentication)
@@ -5169,7 +7899,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
         WinnelItemDragID.AccessGate.shared.update(unlocked: false, generation: accessGeneration)
         invalidateOpenEditorsForLifecycle()
         invalidateContentOperations()
+        clearDropShelfForLifecycle(hidePanel: true)
         let canceledPendingSettings = cancelPendingSettingsAndReconcileExternalEffects()
+        // Retry persisting any previously failed automation opt-out journal writes even while locked
+        // so quitting while locked never loses an unpersisted opt-out!
+        let journalPersistedOnLock = retryPendingAutomationJournalWritesIfNeeded()
         inApplySnapshot = true
         state = Self.redactedPresentationState(from: enforcementSettings)
         inApplySnapshot = false
@@ -5184,7 +7918,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
         } else if !enforcementSettings.effectivePauseCaptureWhileLocked {
             resumeIfPermitted()
         }
-        if hadPendingOverlay {
+        if !journalPersistedOnLock {
+            status = String(localized: "Winnel is locked, but an automation opt-out could not be written to disk. Unlock Winnel to finish saving privacy settings.", bundle: L10n.bundle)
+        } else if hadPendingOverlay {
             status = String(localized: "Winnel is locked. Unsaved settings changes were discarded.", bundle: L10n.bundle)
         }
         onLockStateChanged?(true)
@@ -5195,7 +7931,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
         guard libraryReady, enforcementSettings.effectiveVaultLockEnabled, !isLibraryLocked else { return }
         let hadPendingSettings = pendingSettings != nil
         enterLockedState(pausingCapture: true)
-        if !hadPendingSettings {
+        if !hadPendingSettings && !hasUnpersistedAutomationOptOut {
             status = String(localized: "Winnel is locked. Authenticate to view your library.", bundle: L10n.bundle)
         }
     }
@@ -5258,15 +7994,36 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
             isLibraryLocked = false
             accessState = lifecycleSuspended ? .suspended : .unlocked
-            accessGeneration &+= 1
-            WinnelItemDragID.AccessGate.shared.update(unlocked: true, generation: accessGeneration)
+            reopenDragAccessGate()
             apply(snapshot)
+            reopenDragAccessGate(bumpingGeneration: false)
+            // Arm idle auto-lock IMMEDIATELY upon publishing unlocked state (BEFORE any cleanup
+            // awaits so a stalled export-staging or directory-sync operation can never leave an
+            // unattended library unlocked past its timeout, and cleanup never resets the deadline).
+            resetIdleLockTimer()
             onLockStateChanged?(false)
+            journalReconcileFailureStreak = 0
+            nextJournalReconcileAttemptAt = .distantPast
+            if let unlockCleanupHook = beforeUnlockCleanupForTesting {
+                await unlockCleanupHook()
+            }
+            _ = await executePendingPauseRestorationIfNeeded()
+            guard authGeneration == expectedAuth,
+                  suspensionGeneration == expectedSuspension,
+                  !isLibraryLocked, !shuttingDown, !screenLocked else {
+                return
+            }
             resumeIfPermitted()
+            await reconcilePendingAutomationRevocationsAndVaultSyncIfPossible()
+            await retryPendingExportStagingCleanup()
+            guard authGeneration == expectedAuth,
+                  suspensionGeneration == expectedSuspension,
+                  !isLibraryLocked, !lifecycleSuspended, !shuttingDown, !screenLocked else {
+                return
+            }
             scheduleLegacyURLMetadataBackfillIfNeeded()
             hydrateSynthesizedTextDragMetadataIfNeeded()
             scheduleBackgroundOCRIfNeeded()
-            resetIdleLockTimer()
         } catch is CancellationError {
             if isLibraryLocked { accessState = .locked }
             return
@@ -5283,14 +8040,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
             _ = fallback.state.enforceRetention(now: Date(), sessionRetainedIDs: [])
             isLibraryLocked = false
+            reopenDragAccessGate()
             apply(fallback)
             onLockStateChanged?(false)
             fail(error)
             // Classify readable (e.g. `.storageFull`) vs hard unreadable recovery consistently with `fail(_:)`.
             let hard = isHardRecovery || !libraryReady
             accessState = hard ? .unreadableRecovery : (lifecycleSuspended ? .suspended : .unlocked)
-            accessGeneration &+= 1
-            WinnelItemDragID.AccessGate.shared.update(unlocked: !hard, generation: accessGeneration)
+            reopenDragAccessGate(bumpingGeneration: false)
             if !hard { resetIdleLockTimer() }
         }
     }
@@ -5391,9 +8148,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
     func extractTextFromImage(_ itemID: UUID, copyToClipboard: Bool = false) {
         guard !editsLocked, !lifecycleSuspended, !shuttingDown,
               let item = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
-              item.canRunOCR else { return }
+              item.canRunOCR,
+              isOrdinarilyEligibleStrict(item) else { return }
         recordUserActivity()
         let fingerprint = item.fingerprint
+        let expectedOccurrence = item.occurrenceToken
         let startAccessGen = accessGeneration
         let startContentGen = contentGeneration
         let startSuspGen = suspensionGeneration
@@ -5437,7 +8196,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
                   self.contentOperationIsCurrent(startContentGen),
                   let repo else { return }
             do {
-                guard let imageData = try await repo.imageDataForOCR(itemID, expectedFingerprint: fingerprint) else { return }
+                guard let imageData = try await repo.imageDataForOCR(
+                    itemID,
+                    expectedFingerprint: fingerprint,
+                    expectedOccurrence: expectedOccurrence,
+                    requireOrdinarilyEligible: true
+                ) else { return }
                 guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
                       self.accessGeneration == startAccessGen,
                       self.suspensionGeneration == startSuspGen,
@@ -5448,7 +8212,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
                       self.accessGeneration == startAccessGen,
                       self.suspensionGeneration == startSuspGen,
                       self.mutationAuthorizationGeneration == startMutGen,
-                      self.contentOperationIsCurrent(startContentGen) else { return }
+                      self.contentOperationIsCurrent(startContentGen),
+                      let preFlushItem = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                      preFlushItem.fingerprint == fingerprint,
+                      preFlushItem.occurrenceToken == expectedOccurrence,
+                      preFlushItem.canRunOCR,
+                      self.isOrdinarilyEligibleStrict(preFlushItem) else { return }
                 let explicitExtracted = ClipboardAnnotationPolicy.normalizeExplicitOCRText(rawText)
                 let normalizedSearch = ClipboardAnnotationPolicy.normalizeOCRText(rawText)
                 let secretConfig = self.currentSecretIgnoreConfiguration()
@@ -5466,12 +8235,20 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 let update = OCRBatchUpdate(
                     itemID: itemID,
                     fingerprint: fingerprint,
+                    occurrence: expectedOccurrence,
                     text: normalizedSearch,
                     status: normalizedSearch != nil ? .completedWithText : .verifiedNoText
                 )
                 guard let result = try await repo.applyOCRBatch([update], isStillAuthorized: { [weak self] in
                     await MainActor.run {
                         guard let self else { return false }
+                        guard let live = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                              live.fingerprint == fingerprint,
+                              live.occurrenceToken == expectedOccurrence,
+                              live.canRunOCR,
+                              self.isOrdinarilyEligibleStrict(live) else {
+                            return false
+                        }
                         return !self.isLibraryLocked
                             && !self.lifecycleSuspended
                             && !self.shuttingDown
@@ -5504,7 +8281,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 }
                 guard let liveItem = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
                       liveItem.fingerprint == fingerprint,
-                      liveItem.canRunOCR else {
+                      liveItem.occurrenceToken == expectedOccurrence,
+                      liveItem.canRunOCR,
+                      self.isOrdinarilyEligibleStrict(liveItem) else {
                     return
                 }
                 var ocrCacheChanged = false
@@ -5524,6 +8303,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     self.explicitOCRResult = ExplicitOCRResult(
                         itemID: itemID,
                         fingerprint: fingerprint,
+                        occurrence: expectedOccurrence,
                         text: extracted.text,
                         truncated: extracted.truncated
                     )
@@ -5535,7 +8315,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
                               self.explicitClipboardCancellationGeneration == explicitCancelGen,
                               self.manualOCRWorkerID == workerID,
                               self.accessGeneration == startAccessGen,
-                              self.contentOperationIsCurrent(startContentGen) else { return }
+                              self.contentOperationIsCurrent(startContentGen),
+                              let clipItem = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                              clipItem.fingerprint == fingerprint,
+                              clipItem.occurrenceToken == expectedOccurrence,
+                              self.isOrdinarilyEligibleStrict(clipItem) else { return }
                         let payload = ClipPayload(representations: [.init(type: "public.utf8-plain-text", data: Data(extracted.text.utf8))])
                         if self.pasteboardService.write(payload) {
                             self.status = extracted.truncated
@@ -5573,18 +8357,23 @@ struct ExplicitOCRResult: Equatable, Sendable {
     }
 
     /// Saves full line-preserving explicit OCR text for an image clip. Reuses the cached
-    /// `explicitOCRResult` when it matches `(itemID, fingerprint)`; otherwise runs fresh on-demand
-    /// explicit extraction so "Save as Clip" never silently saves a flattened 4 KiB search excerpt.
+    /// `explicitOCRResult` when it matches `(itemID, fingerprint, occurrence)`; otherwise runs
+    /// fresh on-demand explicit extraction so "Save as Clip" never silently saves a flattened 4 KiB excerpt.
     func saveExtractedOCRTextFromImage(_ itemID: UUID, intoStackID: UUID? = nil) {
         guard !editsLocked, !lifecycleSuspended, !shuttingDown,
               let item = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
-              item.canRunOCR else { return }
-        if let explicit = explicitOCRResult, explicit.itemID == itemID, explicit.fingerprint == item.fingerprint {
+              item.canRunOCR,
+              isOrdinarilyEligibleStrict(item) else { return }
+        let expectedOccurrence = item.occurrenceToken
+        if let explicit = explicitOCRResult,
+           explicit.itemID == itemID,
+           explicit.fingerprint == item.fingerprint,
+           explicit.occurrence == expectedOccurrence {
             saveExtractedOCRTextAsClip(
                 explicit.text,
                 intoStackID: intoStackID,
                 alreadyTruncated: explicit.truncated,
-                requiringLiveSource: (itemID, item.fingerprint)
+                requiringLiveSource: (itemID, item.fingerprint, expectedOccurrence)
             )
             return
         }
@@ -5622,7 +8411,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
                   self.contentOperationIsCurrent(startContentGen),
                   let repo else { return }
             do {
-                guard let imageData = try await repo.imageDataForOCR(itemID, expectedFingerprint: fingerprint) else { return }
+                guard let imageData = try await repo.imageDataForOCR(
+                    itemID,
+                    expectedFingerprint: fingerprint,
+                    expectedOccurrence: expectedOccurrence,
+                    requireOrdinarilyEligible: true
+                ) else { return }
                 guard !Task.isCancelled, self.manualOCRWorkerID == workerID,
                       self.accessGeneration == startAccessGen,
                       self.suspensionGeneration == startSuspGen,
@@ -5646,17 +8440,19 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 }
                 guard let liveAfterOCR = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
                       liveAfterOCR.fingerprint == fingerprint,
-                      liveAfterOCR.canRunOCR else {
+                      liveAfterOCR.occurrenceToken == expectedOccurrence,
+                      liveAfterOCR.canRunOCR,
+                      self.isOrdinarilyEligibleStrict(liveAfterOCR) else {
                     self.status = String(localized: "That item is no longer available.", bundle: L10n.bundle)
                     return
                 }
-                self.explicitOCRResult = ExplicitOCRResult(itemID: itemID, fingerprint: fingerprint, text: extracted.text, truncated: extracted.truncated)
+                self.explicitOCRResult = ExplicitOCRResult(itemID: itemID, fingerprint: fingerprint, occurrence: expectedOccurrence, text: extracted.text, truncated: extracted.truncated)
                 if self.previewTargetID == itemID { self.previewOCRText = extracted.text }
                 self.saveExtractedOCRTextAsClip(
                     extracted.text,
                     intoStackID: intoStackID,
                     alreadyTruncated: extracted.truncated,
-                    requiringLiveSource: (itemID, fingerprint)
+                    requiringLiveSource: (itemID, fingerprint, expectedOccurrence)
                 )
             } catch is CancellationError {
                 return
@@ -5677,14 +8473,24 @@ struct ExplicitOCRResult: Equatable, Sendable {
 
     /// Saves extracted OCR text as a new explicit `.text` clip via `insertExplicit` (NEVER updating
     /// `lastUserCopyID` and NEVER deduplicating against user copies). Rechecks the privacy-policy
-    /// revision inside the repository FIFO authorization boundary before persisting.
+    /// revision and strict source retention eligibility inside the repository FIFO authorization boundary.
     func saveExtractedOCRTextAsClip(
         _ rawText: String,
         intoStackID: UUID? = nil,
         alreadyTruncated: Bool = false,
-        requiringLiveSource: (id: UUID, fingerprint: String)? = nil
+        requiringLiveSource: (id: UUID, fingerprint: String, occurrence: ItemOccurrence?)? = nil
     ) {
         guard !editsLocked, let normalized = ClipboardAnnotationPolicy.normalizeExplicitOCRText(rawText), let repository else { return }
+        if let required = requiringLiveSource {
+            guard let live = indexCache.itemsByID[required.id] ?? state.items.first(where: { $0.id == required.id }),
+                  live.fingerprint == required.fingerprint,
+                  (required.occurrence == nil || live.occurrenceToken == required.occurrence),
+                  live.canRunOCR,
+                  isOrdinarilyEligibleStrict(live) else {
+                status = String(localized: "That image is no longer available.", bundle: L10n.bundle)
+                return
+            }
+        }
         recordUserActivity()
         let secretConfig = currentSecretIgnoreConfiguration()
         let expectedPolicyRev = secretConfig.revision
@@ -5710,6 +8516,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
                     isStillAuthorized: { [weak self] in
                         await MainActor.run {
                             guard let self else { return false }
+                            if let required = requiringLiveSource {
+                                guard let live = self.indexCache.itemsByID[required.id] ?? self.state.items.first(where: { $0.id == required.id }),
+                                      live.fingerprint == required.fingerprint,
+                                      (required.occurrence == nil || live.occurrenceToken == required.occurrence),
+                                      live.canRunOCR,
+                                      self.isOrdinarilyEligibleStrict(live) else {
+                                    return false
+                                }
+                            }
                             return !self.editsLocked
                                 && !self.lifecycleSuspended
                                 && !self.shuttingDown
@@ -5782,7 +8597,7 @@ struct ExplicitOCRResult: Equatable, Sendable {
             }
 
             var pendingBatch: [OCRBatchUpdate] = []
-            var pendingRawTextByID: [UUID: (fingerprint: String, rawText: String?, normalizedText: String?)] = [:]
+            var pendingRawTextByID: [UUID: (fingerprint: String, occurrence: ItemOccurrence, rawText: String?, normalizedText: String?)] = [:]
             var lastFlushTime = ContinuousClock.now
 
             @MainActor func flushBatch() async {
@@ -5793,13 +8608,23 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 pendingRawTextByID.removeAll(keepingCapacity: true)
                 lastFlushTime = ContinuousClock.now
 
-                // Re-evaluate privacy rules across the entire batch immediately before persistence
-                // so a rule added mid-batch can never leak previously buffered OCR results.
+                // Re-evaluate privacy rules AND strict pending-retention eligibility across the
+                // entire batch immediately before persistence so a rule or tighter retention added
+                // mid-batch can never persist or cache stale OCR results.
                 let flushConfig = self.currentSecretIgnoreConfiguration()
                 let flushPolicyRev = flushConfig.revision
+                let preFlushNow = self.nowProvider()
+                let preFlushSaved = self.indexCache.savedIDs
                 var filteredBatch: [OCRBatchUpdate] = []
                 filteredBatch.reserveCapacity(initialBatch.count)
                 for entry in initialBatch {
+                    guard let live = self.indexCache.itemsByID[entry.itemID] ?? self.state.items.first(where: { $0.id == entry.itemID }),
+                          live.fingerprint == entry.fingerprint,
+                          (entry.occurrence == nil || live.occurrenceToken == entry.occurrence),
+                          live.canRunOCR,
+                          self.isOrdinarilyEligibleStrict(live, at: preFlushNow, savedIDs: preFlushSaved) else {
+                        continue
+                    }
                     let info = rawMap[entry.itemID]
                     let matchesSecret = flushConfig.isActive && (
                         (info?.rawText.map { flushConfig.matches($0) } ?? false)
@@ -5814,16 +8639,31 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 guard !filteredBatch.isEmpty else { return }
 
                 do {
+                    let authorizedEntries = filteredBatch
                     if let result = try await repo.applyOCRBatch(filteredBatch, isStillAuthorized: { [weak self] in
                         await MainActor.run {
                             guard let self else { return false }
-                            return !self.isLibraryLocked
+                            guard !self.isLibraryLocked
                                 && !self.lifecycleSuspended
                                 && !self.shuttingDown
                                 && self.accessGeneration == startAccessGen
                                 && self.suspensionGeneration == startSuspensionGen
                                 && self.effectiveAutomaticImageOCREnabledForWork
-                                && self.currentSecretIgnoreConfiguration().revision == flushPolicyRev
+                                && self.currentSecretIgnoreConfiguration().revision == flushPolicyRev else {
+                                return false
+                            }
+                            let checkNow = self.nowProvider()
+                            let saved = self.indexCache.savedIDs
+                            return authorizedEntries.allSatisfy { entry in
+                                guard let live = self.indexCache.itemsByID[entry.itemID] ?? self.state.items.first(where: { $0.id == entry.itemID }),
+                                      live.fingerprint == entry.fingerprint,
+                                      (entry.occurrence == nil || live.occurrenceToken == entry.occurrence),
+                                      live.canRunOCR,
+                                      self.isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved) else {
+                                    return false
+                                }
+                                return true
+                            }
                         }
                     }) {
                         self.apply(result.snapshot)
@@ -5841,11 +8681,14 @@ struct ExplicitOCRResult: Equatable, Sendable {
                             if self.ocrCache.removeCachedText(id) { ocrCacheChanged = true }
                         }
                         let postConfig = self.currentSecretIgnoreConfiguration()
+                        let postCheckNow = self.nowProvider()
                         for id in result.sessionOnlyIDs {
                             guard let info = rawMap[id],
                                   let live = self.indexCache.itemsByID[id] ?? self.state.items.first(where: { $0.id == id }),
                                   live.fingerprint == info.fingerprint,
-                                  live.canRunOCR else { continue }
+                                  live.occurrenceToken == info.occurrence,
+                                  live.canRunOCR,
+                                  self.isOrdinarilyEligibleStrict(live, at: postCheckNow, savedIDs: self.indexCache.savedIDs) else { continue }
                             let secretBlocked = postConfig.isActive && (
                                 (info.rawText.map { postConfig.matches($0) } ?? false)
                                 || (info.normalizedText.map { postConfig.matches($0) } ?? false)
@@ -5887,7 +8730,12 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 }
                 let imageData: Data?
                 do {
-                    imageData = try await repo.imageDataForOCR(item.id, expectedFingerprint: item.fingerprint)
+                    imageData = try await repo.imageDataForOCR(
+                        item.id,
+                        expectedFingerprint: item.fingerprint,
+                        expectedOccurrence: item.occurrenceToken,
+                        requireOrdinarilyEligible: true
+                    )
                 } catch is CancellationError {
                     break
                 } catch {
@@ -5926,10 +8774,11 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 pendingBatch.append(OCRBatchUpdate(
                     itemID: item.id,
                     fingerprint: item.fingerprint,
+                    occurrence: item.occurrenceToken,
                     text: normalized,
                     status: normalized != nil ? .completedWithText : .verifiedNoText
                 ))
-                pendingRawTextByID[item.id] = (item.fingerprint, recognized, normalized)
+                pendingRawTextByID[item.id] = (item.fingerprint, item.occurrenceToken, recognized, normalized)
 
                 let elapsed = ContinuousClock.now - lastFlushTime
                 if pendingBatch.count >= 16 || elapsed >= .seconds(3) {
@@ -6023,19 +8872,26 @@ struct ExplicitOCRResult: Equatable, Sendable {
 
     func itemsForSmartCollection(_ id: UUID) -> [ClipboardItem] {
         guard !isLibraryLocked, let orderedIDs = smartCollectionItemIDsByID[id] else { return [] }
-        let liveItems = orderedIDs.compactMap { indexCache.itemsByID[$0] }
+        let eligibilityNow = nowProvider()
+        let savedIDs = indexCache.savedIDs
+        let liveItems = orderedIDs.compactMap { itemID -> ClipboardItem? in
+            guard let item = indexCache.itemsByID[itemID],
+                  isOrdinarilyEligibleStrict(item, at: eligibilityNow, savedIDs: savedIDs) else {
+                return nil
+            }
+            return item
+        }
         if smartCollectionResolvedGeneration == indexCacheGeneration && smartCollectionResolvedOCRRevision == ocrCache.revision {
             return liveItems
         }
         // While an asynchronous refresh is in flight after a state/OCR change, keep already-matching
-        // items visible (avoiding selection flicker) while immediately filtering out any item that
-        // no longer matches live metadata/OCR (e.g. unpinned item in an `is:pinned` collection).
+        // ordinarily eligible items visible (avoiding selection flicker) while immediately filtering
+        // out expired queue-only items or items that no longer match live metadata/OCR.
         guard let collection = state.effectiveSmartCollections.first(where: { $0.id == id }) else { return [] }
         let parsed = SearchQuery.parse(collection.query)
         guard !parsed.isEmpty, !parsed.hasImpossibleFilter else { return [] }
         let prepared = SearchEngine.prepare(parsed: parsed)
         let stackNames = indexCache.stackNamesByItemID
-        let savedIDs = indexCache.savedIDs
         return liveItems.filter { item in
             SearchEngine.rankItem(
                 item,
@@ -6069,11 +8925,15 @@ struct ExplicitOCRResult: Equatable, Sendable {
         let startCacheGen = indexCacheGeneration
         let startAccessGen = accessGeneration
         let ocrRev = ocrCache.revision
-        let itemsSnapshot = indexCache.allSorted
-        let stackNames = indexCache.stackNamesByItemID
+        let smartNow = nowProvider()
         let savedIDs = indexCache.savedIDs
+        let itemsSnapshot = indexCache.allSorted.filter { isOrdinarilyEligibleStrict($0, at: smartNow, savedIDs: savedIDs) }
+        let stackNames = indexCache.stackNamesByItemID
         let ocrSnapshot = ocrCache.textByID
+        let stateOffsets = indexCache.stateOffsetByID
+        let lastUserCopy = state.lastUserCopyID
 
+        let computeHook = beforeSmartCollectionComputeForTesting
         smartCollectionRefreshTask = Task { [weak self] in
             defer {
                 if let self, self.smartCollectionWorkerID == workerID {
@@ -6081,6 +8941,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 }
             }
             let detached = Task.detached(priority: .utility) { () -> ([UUID: [UUID]], [UUID: Int]) in
+                if let computeHook {
+                    await computeHook()
+                }
                 var byID: [UUID: [UUID]] = [:]
                 var counts: [UUID: Int] = [:]
                 for col in collections {
@@ -6097,7 +8960,9 @@ struct ExplicitOCRResult: Equatable, Sendable {
                         stackNamesByItemID: stackNames,
                         savedIDs: savedIDs,
                         fullTextByID: [:],
-                        ocrTextByID: ocrSnapshot
+                        ocrTextByID: ocrSnapshot,
+                        lastUserCopyID: lastUserCopy,
+                        originalOffsetsByID: stateOffsets
                     )
                     byID[col.id] = matched.map(\.id)
                     counts[col.id] = matched.count
@@ -6123,5 +8988,2947 @@ struct ExplicitOCRResult: Equatable, Sendable {
                 self.reconcilePaletteSelectionToVisible()
             }
         }
+    }
+
+    // MARK: - Wave 3: Ephemeral Drop Shelf, Inbound Stack Drops, Code Block Copy, Auto-Stack Rules & Automation
+
+    /// Drop Shelf requires BOTH committed (`enforcementSettings`) AND active presentation
+    /// (`state.settings`) enablement so an uncommitted or rolled-back enable can never open,
+    /// stage, copy, or save Drop Shelf entries while a disable takes effect immediately.
+    var effectiveDropShelfEnabled: Bool {
+        enforcementSettings.effectiveDropShelfEnabled && state.settings.effectiveDropShelfEnabled
+    }
+
+    private func reconcileDropShelfEnablement() {
+        let shelfEnabledNow = effectiveDropShelfEnabled
+        if !shelfEnabledNow {
+            if !dropShelf.isEmpty || dropShelf.reservedInFlightCount > 0 || isDropShelfLoading {
+                clearDropShelfForLifecycle(hidePanel: true)
+            } else if lastDropShelfEnabled {
+                onHideDropShelf?()
+            }
+        }
+        lastDropShelfEnabled = shelfEnabledNow
+    }
+
+    private func syncDropShelfDragGate() {
+        dropShelfBatchLedger.setOccupiedBytes(dropShelf.totalCommittedBytes)
+        let authorized = !isLibraryLocked && !lifecycleSuspended && !shuttingDown && !isHardRecovery && effectiveDropShelfEnabled
+        let now = nowProvider()
+        let retentionDuration = effectiveRetentionDurationForEligibility()
+        var deadlines: [UUID: Date?] = [:]
+        deadlines.reserveCapacity(dropShelf.entries.count)
+        for entry in dropShelf.entries {
+            if let itemID = entry.libraryItemID {
+                guard let live = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+                      live.occurrenceToken == entry.libraryOccurrence,
+                      !(entry.stagedLibraryWasRecent && !live.isRecent),
+                      isOrdinarilyEligibleStrict(live, at: now, savedIDs: indexCache.savedIDs) else {
+                    continue
+                }
+                if indexCache.savedIDs.contains(itemID) {
+                    deadlines[entry.id] = .some(nil)
+                } else {
+                    let expiry = retentionDuration.map { live.copiedAt.addingTimeInterval($0) }
+                    deadlines[entry.id] = .some(expiry)
+                }
+            } else {
+                deadlines[entry.id] = .some(nil)
+            }
+        }
+        DropShelfDragGate.shared.update(
+            authorized: authorized,
+            generation: dropShelfGeneration,
+            entryDeadlines: deadlines
+        )
+    }
+
+    private func setDropShelfFeedback(_ message: String?) {
+        dropShelfFeedback = message
+        if let message { status = message }
+    }
+
+    func clearDropShelfFeedback() {
+        let existing = dropShelfFeedback
+        dropShelfFeedback = nil
+        if let existing, status == existing {
+            status = ""
+        }
+    }
+
+    private func setStackDropFeedback(_ message: String) {
+        settingStackDropFeedback = true
+        defer { settingStackDropFeedback = false }
+        stackDropFeedback = message
+        status = message
+        if let app = NSApp {
+            NSAccessibility.post(element: app, notification: .announcementRequested, userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue
+            ])
+        }
+    }
+
+    func clearStackDropFeedback() {
+        let existing = stackDropFeedback
+        stackDropFeedback = nil
+        if let existing, status == existing {
+            status = ""
+        }
+    }
+
+    private func syncDropShelfLoadingState() {
+        isDropShelfLoading = !dropShelfLoadTasks.isEmpty || dropShelf.reservedInFlightCount > 0
+    }
+
+    private func syncStackDropLoadingState() {
+        isStackDropLoading = stackDropInFlight || !stackDropLoadTasks.isEmpty
+    }
+
+    func cancelDropShelfLoads() {
+        for requests in dropShelfPendingRequests.values {
+            for req in requests { req.cancel() }
+        }
+        dropShelfPendingRequests.removeAll()
+        for task in dropShelfLoadTasks.values { task.cancel() }
+        dropShelfLoadTasks.removeAll()
+        // Immediately release in-flight reservations on `@MainActor` so a stalled provider
+        // never leaks Drop Shelf slot or 64 MiB byte budget after cancellation.
+        dropShelf.clearReservations()
+        syncDropShelfLoadingState()
+    }
+
+    func cancelStackDropLoads(explicitUserAction: Bool = true) {
+        if explicitUserAction {
+            for id in stackDropLoadTasks.keys {
+                explicitStackDropCancelIDs.insert(id)
+            }
+        } else {
+            explicitStackDropCancelIDs.removeAll()
+        }
+        for requests in stackDropPendingRequests.values {
+            for req in requests { req.cancel() }
+        }
+        stackDropPendingRequests.removeAll()
+        for task in stackDropLoadTasks.values {
+            task.cancel()
+        }
+        syncStackDropLoadingState()
+    }
+
+    func waitForDropShelfLoads() async {
+        while true {
+            let pending = Array(settlingDropShelfTasks.values) + Array(stackDropLoadTasks.values)
+            guard !pending.isEmpty else { break }
+            for task in pending { await task.value }
+        }
+    }
+
+    /// Temporarily halts Drop Shelf loads, hides the panel, and revokes drag delivery during
+    /// shutdown preparation without discarding staged entries until termination is confirmed
+    /// (preserving staged external entries if the user cancels quit on an unpersisted opt-out warning).
+    private func suspendDropShelfForShutdown() {
+        cancelDropShelfLoads()
+        syncDropShelfDragGate()
+        onHideDropShelf?()
+    }
+
+    func clearDropShelfForLifecycle(hidePanel: Bool = false) {
+        cancelDropShelfLoads()
+        dropShelf.clearAll()
+        dropShelfFeedback = nil
+        stackDropFeedback = nil
+        dropShelfGeneration &+= 1
+        syncDropShelfDragGate()
+        if hidePanel { onHideDropShelf?() }
+    }
+
+    func showDropShelf() {
+        guard !isLibraryLocked, !isHardRecovery, !lifecycleSuspended, !shuttingDown,
+              effectiveDropShelfEnabled else { return }
+        recordUserActivity()
+        onShowDropShelf?()
+    }
+
+    func clearDropShelf() {
+        guard !isLibraryLocked, !dropShelfSaving else { return }
+        recordUserActivity()
+        cancelDropShelfLoads()
+        dropShelf.clearAll()
+        dropShelfGeneration &+= 1
+        syncDropShelfDragGate()
+        setDropShelfFeedback(String(localized: "Drop Shelf cleared.", bundle: L10n.bundle))
+    }
+
+    func removeDropShelfEntry(_ id: UUID) {
+        guard !isLibraryLocked, !dropShelfSaving else { return }
+        recordUserActivity()
+        dropShelf.remove(id: id)
+        dropShelfGeneration &+= 1
+        syncDropShelfDragGate()
+    }
+
+    func moveDropShelfEntry(fromID: UUID, toID: UUID) {
+        guard !isLibraryLocked, !dropShelfSaving else { return }
+        recordUserActivity()
+        dropShelf.move(fromID: fromID, toID: toID)
+        dropShelfGeneration &+= 1
+        syncDropShelfDragGate()
+    }
+
+    func moveDropShelfEntry(_ id: UUID, by offset: Int) {
+        guard !isLibraryLocked, !dropShelfSaving, offset != 0 else { return }
+        guard let fromIdx = dropShelf.entries.firstIndex(where: { $0.id == id }) else { return }
+        let toIdx = fromIdx + offset
+        guard dropShelf.entries.indices.contains(toIdx) else { return }
+        let targetID = dropShelf.entries[toIdx].id
+        moveDropShelfEntry(fromID: id, toID: targetID)
+    }
+
+    func stageLibraryItemsToDropShelf(_ itemIDs: [UUID]) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !dropShelfSaving,
+              effectiveDropShelfEnabled else { return }
+        recordUserActivity()
+        var added = 0
+        var alreadyStaged = false
+        var hitLimit = false
+        let eligibilityNow = nowProvider()
+        for id in itemIDs {
+            guard let live = indexCache.itemsByID[id] ?? state.items.first(where: { $0.id == id }),
+                  isOrdinarilyEligibleStrict(live, at: eligibilityNow, savedIDs: indexCache.savedIDs) else { continue }
+            do {
+                let beforeCount = dropShelf.entries.count
+                _ = try dropShelf.appendLibraryReference(item: live)
+                if dropShelf.entries.count > beforeCount {
+                    added += 1
+                } else {
+                    alreadyStaged = true
+                }
+            } catch DropShelfError.shelfFull {
+                hitLimit = true
+                break
+            } catch {
+                continue
+            }
+        }
+        if added > 0 {
+            dropShelfGeneration &+= 1
+            syncDropShelfDragGate()
+            onShowDropShelf?()
+            setDropShelfFeedback(
+                hitLimit
+                    ? String(localized: "Staged items to Drop Shelf (32-item shelf limit reached).", bundle: L10n.bundle)
+                    : String(localized: "Added to Drop Shelf (RAM only).", bundle: L10n.bundle)
+            )
+        } else if hitLimit {
+            setDropShelfFeedback(String(localized: "Drop Shelf is full (32 items max).", bundle: L10n.bundle))
+        } else if alreadyStaged {
+            onShowDropShelf?()
+        }
+    }
+
+    /// Test-only direct external staging seam (production drops go through `handleDropShelfProviders`).
+    @discardableResult
+    func stageExternalPayloadToDropShelf(_ payload: ClipPayload, serializedByteCount: Int, title: String? = nil, reservationToken: UUID? = nil) -> Bool {
+        precondition(fixtureMode, "Direct external staging is for synthetic tests; production uses handleDropShelfProviders")
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !dropShelfSaving,
+              effectiveDropShelfEnabled else {
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            return false
+        }
+        let effectiveMax = DropShelfState.effectiveMaxEntryBytes(captureByteLimit: enforcementSettings.captureByteLimit)
+        let admitted = CapturePolicy().admitDroppedPayload(
+            rawRepresentations: payload.representations,
+            fileReferences: payload.fileReferences,
+            byteLimit: effectiveMax,
+            secretIgnore: currentSecretIgnoreConfiguration()
+        )
+        let normalizedPayload: ClipPayload
+        let admittedBytes: Int
+        switch admitted {
+        case .admitted(let p, let bytes, _):
+            normalizedPayload = p
+            admittedBytes = max(bytes, serializedByteCount)
+        case .secretMatched:
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            setDropShelfFeedback(String(localized: "Dropped item matched a privacy rule and was not staged.", bundle: L10n.bundle))
+            return false
+        case .oversized:
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            setDropShelfFeedback(String(localized: "Dropped item exceeds the capture size limit.", bundle: L10n.bundle))
+            return false
+        case .unsupported:
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            setDropShelfFeedback(String(localized: "Dropped item format is not supported on the Drop Shelf.", bundle: L10n.bundle))
+            return false
+        }
+        do {
+            _ = try dropShelf.appendExternal(
+                payload: normalizedPayload,
+                serializedByteCount: admittedBytes,
+                captureByteLimit: enforcementSettings.captureByteLimit,
+                title: title,
+                reservationToken: reservationToken
+            )
+            dropShelfGeneration &+= 1
+            syncDropShelfDragGate()
+            return true
+        } catch DropShelfError.shelfFull {
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            setDropShelfFeedback(String(localized: "Drop Shelf is full (32 items max).", bundle: L10n.bundle))
+            return false
+        } catch DropShelfError.entryTooLarge {
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            setDropShelfFeedback(String(localized: "Dropped item exceeds the capture size limit.", bundle: L10n.bundle))
+            return false
+        } catch DropShelfError.totalBudgetExceeded {
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            setDropShelfFeedback(String(localized: "Drop Shelf exceeds the 64 MiB memory budget.", bundle: L10n.bundle))
+            return false
+        } catch {
+            if let token = reservationToken { dropShelf.releaseReservation(token) }
+            return false
+        }
+    }
+
+    @discardableResult
+    func handleDropShelfRowProviders(_ providers: [NSItemProvider], targetEntryID: UUID) -> Bool {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !dropShelfSaving,
+              effectiveDropShelfEnabled, !providers.isEmpty else { return false }
+        if providers.count == 1,
+           providers[0].hasItemConformingToTypeIdentifier(DropShelfReorderPayload.contentType.identifier) {
+            recordUserActivity()
+            // Start loading the reorder payload synchronously BEFORE `.onDrop` returns.
+            let syncReq = ExternalDropPayloadLoader.beginLoading(
+                provider: providers[0],
+                maxRawEntryBytes: DropShelfReorderPayload.maxEncodedBytes,
+                batchLedger: dropShelfBatchLedger
+            )
+            guard syncReq.startedProviderWork else { return false }
+            let startAccessGen = accessGeneration
+            let startSuspGen = suspensionGeneration
+            let taskID = UUID()
+            dropShelfPendingRequests[taskID] = [syncReq]
+            let task = Task { @MainActor [weak self] in
+                defer {
+                    self?.dropShelfPendingRequests.removeValue(forKey: taskID)?.forEach { $0.cancel() }
+                    self?.dropShelfLoadTasks.removeValue(forKey: taskID)
+                    self?.settlingDropShelfTasks.removeValue(forKey: taskID)
+                    self?.syncDropShelfLoadingState()
+                }
+                let loaded = await ExternalDropPayloadLoader.finishLoading(
+                    syncReq,
+                    captureByteLimit: 1,
+                    maxAllowedBudgetBytes: 0,
+                    secretIgnore: .disabled
+                )
+                guard let self, !Task.isCancelled,
+                      !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown, !self.dropShelfSaving,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.effectiveDropShelfEnabled else { return }
+                if case .shelfReorder(let reorder) = loaded.kind,
+                   reorder.isCurrentProcess,
+                   reorder.shelfGeneration == self.dropShelfGeneration {
+                    self.moveDropShelfEntry(fromID: reorder.entryID, toID: targetEntryID)
+                }
+            }
+            dropShelfLoadTasks[taskID] = task
+            settlingDropShelfTasks[taskID] = task
+            syncDropShelfLoadingState()
+            return true
+        }
+        return handleDropShelfProviders(providers)
+    }
+
+    @discardableResult
+    func handleDropShelfProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !dropShelfSaving,
+              effectiveDropShelfEnabled, !providers.isEmpty else { return false }
+        // Dropping a shelf reorder drag onto empty shelf space is a harmless no-op, not a "shelf full" error.
+        if providers.count == 1,
+           providers[0].hasItemConformingToTypeIdentifier(DropShelfReorderPayload.contentType.identifier) {
+            return false
+        }
+        recordUserActivity()
+        let availableSlots = dropShelf.remainingEntrySlots
+        guard availableSlots > 0 else {
+            setDropShelfFeedback(String(localized: "Drop Shelf is full (32 items max).", bundle: L10n.bundle))
+            return false
+        }
+        let truncatedByCount = providers.count > availableSlots
+        let countToReserve = min(providers.count, availableSlots)
+        let capturedProviders = Array(providers.prefix(countToReserve))
+
+        // Synchronously initiate all provider requests BEFORE `.onDrop` returns (Apple SwiftUI lifetime
+        // contract) while rejecting synchronously-blocked/unsupported-only batches with `false`.
+        let initialCaptureLimit = enforcementSettings.captureByteLimit
+        let initialMaxSingle = DropShelfState.effectiveMaxEntryBytes(captureByteLimit: initialCaptureLimit)
+        dropShelfBatchLedger.setOccupiedBytes(dropShelf.totalCommittedBytes)
+        let initialRawCap = min(initialMaxSingle, dropShelf.remainingByteBudget)
+        let syncRequests = capturedProviders.map {
+            ExternalDropPayloadLoader.beginLoading(
+                provider: $0,
+                maxRawEntryBytes: initialRawCap,
+                batchLedger: dropShelfBatchLedger
+            )
+        }
+        if !syncRequests.contains(where: \.startedProviderWork) {
+            var sawSecret = false
+            var sawTooLarge = false
+            for req in syncRequests {
+                if case .immediate(let drop) = req.kind {
+                    if case .rejectedSecret = drop.kind { sawSecret = true }
+                    if case .rejectedTooLarge = drop.kind { sawTooLarge = true }
+                }
+            }
+            if sawSecret {
+                setDropShelfFeedback(String(localized: "Dropped item matched a privacy rule and was not staged.", bundle: L10n.bundle))
+            } else if sawTooLarge {
+                setDropShelfFeedback(String(localized: "One or more dropped items exceeded the size or 64 MiB shelf limit.", bundle: L10n.bundle))
+            } else {
+                setDropShelfFeedback(String(localized: "Dropped item format is not supported on the Drop Shelf.", bundle: L10n.bundle))
+            }
+            return false
+        }
+
+        let token: UUID
+        do {
+            token = try dropShelf.reserve(entryCount: countToReserve, estimatedBytes: 0)
+        } catch {
+            for req in syncRequests { req.cancel() }
+            setDropShelfFeedback(String(localized: "Drop Shelf is full or exceeds its 64 MiB memory budget.", bundle: L10n.bundle))
+            return false
+        }
+        let startAccessGen = accessGeneration
+        let startSuspGen = suspensionGeneration
+        let initialSecretConfig = currentSecretIgnoreConfiguration()
+        let taskID = UUID()
+        dropShelfPendingRequests[taskID] = syncRequests
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                for req in syncRequests { req.cancel() }
+                return
+            }
+            var completedOwnReservation = false
+            defer {
+                for req in syncRequests { req.cancel() }
+                self.dropShelfPendingRequests.removeValue(forKey: taskID)
+                if !completedOwnReservation {
+                    self.dropShelf.consumeReservation(token)
+                }
+                self.dropShelfLoadTasks.removeValue(forKey: taskID)
+                self.settlingDropShelfTasks.removeValue(forKey: taskID)
+                self.syncDropShelfLoadingState()
+            }
+            var stagedAny = false
+            var rejectedSecret = false
+            var rejectedLarge = false
+            var rejectedFull = false
+            var rejectedUnsupported = false
+
+            providerLoop: for (index, syncReq) in syncRequests.enumerated() {
+                guard !Task.isCancelled,
+                      self.dropShelf.hasReservation(token),
+                      !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown, !self.dropShelfSaving,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.effectiveDropShelfEnabled else { break providerLoop }
+
+                let remainingSlots = syncRequests.count - index
+                let captureLimit = self.enforcementSettings.captureByteLimit
+                let maxSingle = DropShelfState.effectiveMaxEntryBytes(captureByteLimit: captureLimit)
+                let byteAllowance = min(maxSingle, self.dropShelf.remainingByteBudget)
+                do {
+                    try self.dropShelf.updateReservation(token, entryCount: remainingSlots, bytes: byteAllowance)
+                } catch {
+                    break providerLoop
+                }
+
+                let secretConfigAtStart = self.currentSecretIgnoreConfiguration()
+                let loaded = await ExternalDropPayloadLoader.finishLoading(
+                    syncReq,
+                    captureByteLimit: captureLimit,
+                    maxAllowedBudgetBytes: byteAllowance,
+                    secretIgnore: secretConfigAtStart
+                )
+
+                guard !Task.isCancelled,
+                      self.dropShelf.hasReservation(token),
+                      !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown, !self.dropShelfSaving,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.effectiveDropShelfEnabled else { break providerLoop }
+
+                let nextRemainingSlots = remainingSlots - 1
+                switch loaded.kind {
+                case .internalLibraryItem(let itemID, let expectedOccurrence):
+                    try? self.dropShelf.updateReservation(token, entryCount: nextRemainingSlots, bytes: 0)
+                    guard let expectedOccurrence,
+                          let live = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                          live.occurrenceToken == expectedOccurrence,
+                          self.isOrdinarilyEligibleStrict(live) else {
+                        rejectedUnsupported = true
+                        continue providerLoop
+                    }
+                    do {
+                        let beforeCount = self.dropShelf.entries.count
+                        _ = try self.dropShelf.appendLibraryReference(item: live)
+                        if self.dropShelf.entries.count > beforeCount {
+                            stagedAny = true
+                            self.dropShelfGeneration &+= 1
+                            self.syncDropShelfDragGate()
+                        }
+                    } catch DropShelfError.shelfFull {
+                        rejectedFull = true
+                    } catch {
+                        rejectedUnsupported = true
+                    }
+
+                case .external(let payload, let bytes, let title, let companionTexts, let ledgerHold):
+                    // `ledgerHold` keeps the normalized serialized bytes charged against
+                    // `dropShelfBatchLedger` across all async secret rechecks until committed or dropped!
+                    // Enforce BOTH the batch-start Secret Ignore Policy (so disabling a rule while
+                    // provider 1 is stalled cannot let provider 2 bypass it) AND the live policy,
+                    // including any mixed-provider textual companions!
+                    var verifiedRev = secretConfigAtStart.revision
+                    var rescans = 0
+                    var finalAdmitted = true
+                    if initialSecretConfig.isActive && initialSecretConfig.revision != secretConfigAtStart.revision {
+                        let recheckLimit = min(DropShelfState.effectiveMaxEntryBytes(captureByteLimit: self.enforcementSettings.captureByteLimit), byteAllowance)
+                        let initialCheck = await Task.detached {
+                            CapturePolicy().admitDroppedPayload(
+                                rawRepresentations: payload.representations,
+                                fileReferences: payload.fileReferences,
+                                additionalCompanionTexts: companionTexts,
+                                byteLimit: recheckLimit,
+                                secretIgnore: initialSecretConfig
+                            )
+                        }.value
+                        guard !Task.isCancelled,
+                              self.dropShelf.hasReservation(token),
+                              !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown, !self.dropShelfSaving,
+                              self.accessGeneration == startAccessGen,
+                              self.suspensionGeneration == startSuspGen,
+                              self.effectiveDropShelfEnabled else { break providerLoop }
+                        switch initialCheck {
+                        case .admitted: break
+                        case .secretMatched:
+                            rejectedSecret = true
+                            finalAdmitted = false
+                        case .oversized:
+                            rejectedLarge = true
+                            finalAdmitted = false
+                        case .unsupported:
+                            rejectedUnsupported = true
+                            finalAdmitted = false
+                        }
+                    }
+                    while finalAdmitted && self.currentSecretIgnoreConfiguration().revision != verifiedRev {
+                        guard rescans < 2 else {
+                            rejectedSecret = true
+                            finalAdmitted = false
+                            break
+                        }
+                        rescans += 1
+                        let latestSecret = self.currentSecretIgnoreConfiguration()
+                        verifiedRev = latestSecret.revision
+                        let recheckLimit = min(DropShelfState.effectiveMaxEntryBytes(captureByteLimit: self.enforcementSettings.captureByteLimit), byteAllowance)
+                        let rechecked = await Task.detached {
+                            CapturePolicy().admitDroppedPayload(
+                                rawRepresentations: payload.representations,
+                                fileReferences: payload.fileReferences,
+                                additionalCompanionTexts: companionTexts,
+                                byteLimit: recheckLimit,
+                                secretIgnore: latestSecret
+                            )
+                        }.value
+                        guard !Task.isCancelled,
+                              self.dropShelf.hasReservation(token),
+                              !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown, !self.dropShelfSaving,
+                              self.accessGeneration == startAccessGen,
+                              self.suspensionGeneration == startSuspGen,
+                              self.effectiveDropShelfEnabled else { break providerLoop }
+                        switch rechecked {
+                        case .admitted: break
+                        case .secretMatched:
+                            rejectedSecret = true
+                            finalAdmitted = false
+                        case .oversized:
+                            rejectedLarge = true
+                            finalAdmitted = false
+                        case .unsupported:
+                            rejectedUnsupported = true
+                            finalAdmitted = false
+                        }
+                        if !finalAdmitted { break }
+                    }
+                    // Release the companion-text portion of `ledgerHold` atomically once async
+                    // privacy rechecks finish, before committing `bytes` into shelf occupancy.
+                    self.dropShelfBatchLedger.shrinkHold(ledgerHold, to: bytes)
+                    try? self.dropShelf.updateReservation(token, entryCount: nextRemainingSlots, bytes: 0)
+                    guard finalAdmitted, self.currentSecretIgnoreConfiguration().revision == verifiedRev else {
+                        if finalAdmitted { rejectedSecret = true }
+                        continue providerLoop
+                    }
+                    do {
+                        _ = try self.dropShelf.appendExternal(
+                            payload: payload,
+                            serializedByteCount: bytes,
+                            captureByteLimit: self.enforcementSettings.captureByteLimit,
+                            title: title
+                        )
+                        self.dropShelfBatchLedger.commitHold(ledgerHold, newCommittedTotal: self.dropShelf.totalCommittedBytes)
+                        stagedAny = true
+                        self.dropShelfGeneration &+= 1
+                        self.syncDropShelfDragGate()
+                    } catch DropShelfError.shelfFull {
+                        rejectedFull = true
+                    } catch DropShelfError.entryTooLarge, DropShelfError.totalBudgetExceeded {
+                        rejectedLarge = true
+                    } catch {
+                        rejectedUnsupported = true
+                    }
+
+                case .rejectedSecret:
+                    try? self.dropShelf.updateReservation(token, entryCount: nextRemainingSlots, bytes: 0)
+                    rejectedSecret = true
+
+                case .rejectedTooLarge:
+                    try? self.dropShelf.updateReservation(token, entryCount: nextRemainingSlots, bytes: 0)
+                    rejectedLarge = true
+
+                case .rejectedUnsupported:
+                    try? self.dropShelf.updateReservation(token, entryCount: nextRemainingSlots, bytes: 0)
+                    rejectedUnsupported = true
+
+                case .shelfReorder:
+                    try? self.dropShelf.updateReservation(token, entryCount: nextRemainingSlots, bytes: 0)
+                }
+            }
+
+            let stillAuthorized = self.dropShelf.consumeReservation(token)
+            completedOwnReservation = true
+            guard stillAuthorized,
+                  !Task.isCancelled,
+                  !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown,
+                  self.accessGeneration == startAccessGen,
+                  self.suspensionGeneration == startSuspGen else { return }
+
+            if rejectedSecret {
+                self.setDropShelfFeedback(
+                    stagedAny
+                        ? String(localized: "Some dropped items matched a privacy rule and were not staged.", bundle: L10n.bundle)
+                        : String(localized: "Dropped item matched a privacy rule and was not staged.", bundle: L10n.bundle)
+                )
+            } else if truncatedByCount || rejectedFull {
+                self.setDropShelfFeedback(String(localized: "Drop Shelf is full (32 items max).", bundle: L10n.bundle))
+            } else if rejectedLarge {
+                self.setDropShelfFeedback(String(localized: "One or more dropped items exceeded the size or 64 MiB shelf limit.", bundle: L10n.bundle))
+            } else if rejectedUnsupported {
+                self.setDropShelfFeedback(
+                    stagedAny
+                        ? String(localized: "Staged supported items; unsupported items were skipped.", bundle: L10n.bundle)
+                        : String(localized: "Dropped item format is not supported on the Drop Shelf.", bundle: L10n.bundle)
+                )
+            } else if stagedAny {
+                self.setDropShelfFeedback(String(localized: "Staged on Drop Shelf (RAM only).", bundle: L10n.bundle))
+            }
+        }
+        dropShelfLoadTasks[taskID] = task
+        settlingDropShelfTasks[taskID] = task
+        syncDropShelfLoadingState()
+        return true
+    }
+
+    func copyDropShelfEntry(_ entryID: UUID) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, effectiveDropShelfEnabled,
+              let entry = dropShelf.entries.first(where: { $0.id == entryID }) else { return }
+        recordUserActivity()
+        switch entry.source {
+        case .libraryItem(let itemID, let occurrence, _, _, _, _, _):
+            guard let live = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+                  live.occurrenceToken == occurrence,
+                  !(entry.stagedLibraryWasRecent && !live.isRecent),
+                  isOrdinarilyEligibleStrict(live) else {
+                dropShelf.remove(id: entryID)
+                dropShelfGeneration &+= 1
+                syncDropShelfDragGate()
+                setDropShelfFeedback(String(localized: "That library clip is no longer available.", bundle: L10n.bundle))
+                return
+            }
+            useItem(
+                itemID,
+                paste: false,
+                plainText: nil,
+                transform: nil,
+                requireSelectionMatch: false,
+                dismissPalette: false,
+                requireOrdinarilyEligible: true,
+                shelfAuthorization: { [weak self] in
+                    guard let self else { return false }
+                    guard self.effectiveDropShelfEnabled,
+                          self.dropShelf.entries.contains(where: {
+                              $0.id == entryID && $0.libraryOccurrence == occurrence
+                          }),
+                    let live = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                    live.occurrenceToken == occurrence,
+                    !(entry.stagedLibraryWasRecent && !live.isRecent),
+                    self.isOrdinarilyEligibleStrict(live) else {
+                        return false
+                    }
+                    return true
+                }
+            )
+        case .external(let payload, _, _, _, _):
+            cancelPendingClipboardAction()
+            let token = claimClipboard()
+            let explicitCancelGen = explicitClipboardCancellationGeneration
+            let startAccessGen = accessGeneration
+            let startSuspGen = suspensionGeneration
+            runContentOperation(kind: .clipboard) { [self] operation in
+                guard let validated = try? await detachedContent({ PasteboardService.ValidatedOutboundPayload(payload: payload) }) else {
+                    if contentOperationIsCurrent(operation) {
+                        setDropShelfFeedback(String(localized: "Could not copy item from Drop Shelf.", bundle: L10n.bundle))
+                    }
+                    return
+                }
+                guard contentOperationIsCurrent(operation),
+                      ownsClipboard(token),
+                      explicitClipboardCancellationGeneration == explicitCancelGen,
+                      accessGeneration == startAccessGen,
+                      suspensionGeneration == startSuspGen,
+                      !editsLocked, !lifecycleSuspended, !shuttingDown, effectiveDropShelfEnabled,
+                      dropShelf.entries.contains(where: { $0.id == entryID }) else { return }
+                guard pasteboardService.write(validated) else {
+                    setDropShelfFeedback(String(localized: "Could not copy item from Drop Shelf.", bundle: L10n.bundle))
+                    return
+                }
+                onFeedback?(.copied)
+                setDropShelfFeedback(String(localized: "Copied item from Drop Shelf.", bundle: L10n.bundle))
+            }
+        }
+    }
+
+    func saveDropShelf(intoStackID: UUID?, newStackName: String? = nil) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, effectiveDropShelfEnabled,
+              !dropShelf.isEmpty, !dropShelfSaving, !isDropShelfLoading, let repository else { return }
+        let trimmedNewStackName = newStackName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if newStackName != nil && (trimmedNewStackName?.isEmpty ?? true) { return }
+        recordUserActivity()
+        let snapshotEntries = dropShelf.entries
+        let libraryChecks: [(id: UUID, occurrence: ItemOccurrence, requireRecent: Bool)] = snapshotEntries.compactMap { entry in
+            guard case let .libraryItem(itemID, occurrence, _, _, _, _, stagedWasRecent) = entry.source else { return nil }
+            return (itemID, occurrence, stagedWasRecent)
+        }
+        func libraryEntriesStrictlyEligible() -> Bool {
+            let checkNow = nowProvider()
+            let saved = indexCache.savedIDs
+            for check in libraryChecks {
+                guard let live = indexCache.itemsByID[check.id] ?? state.items.first(where: { $0.id == check.id }),
+                      live.occurrenceToken == check.occurrence,
+                      !(check.requireRecent && !live.isRecent),
+                      isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved) else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard libraryEntriesStrictlyEligible() else {
+            let purgeNow = nowProvider()
+            let purged = dropShelf.purgeLibraryItems(
+                liveItemsByID: indexCache.itemsByID,
+                isEligible: { [self] item in isOrdinarilyEligibleStrict(item, at: purgeNow, savedIDs: indexCache.savedIDs) }
+            )
+            if purged > 0 { dropShelfGeneration &+= 1 }
+            syncDropShelfDragGate()
+            setDropShelfFeedback(String(localized: "Some staged items are no longer available.", bundle: L10n.bundle))
+            return
+        }
+        let savedEntryIDs = Set(snapshotEntries.map(\.id))
+        let dropSource = SourceApplication(bundleIdentifier: "org.madeordinary.winnel", name: "Drop Shelf", confidence: .established)
+        let inputs: [ExplicitBatchInput] = snapshotEntries.map { entry in
+            switch entry.source {
+            case .external(let payload, _, _, _, _):
+                return .external(payload: payload, source: dropSource)
+            case .libraryItem(_, let occurrence, _, _, _, _, let stagedWasRecent):
+                return .libraryOccurrence(occurrence, requireRecent: stagedWasRecent)
+            }
+        }
+        let ids = queue?.retainedIDs ?? []
+        let startAccessGen = accessGeneration
+        let startSuspGen = suspensionGeneration
+        let startMutGen = mutationAuthorizationGeneration
+        let boundSecretConfig = currentSecretIgnoreConfiguration()
+        let startSecretRev = boundSecretConfig.revision
+        dropShelfSaving = true
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            defer { self.dropShelfSaving = false }
+            do {
+                let (snapshot, _) = try await repository.insertExplicitBatch(
+                    inputs,
+                    intoStackID: intoStackID,
+                    newStackName: trimmedNewStackName,
+                    now: nil,
+                    sessionIDs: ids,
+                    additionalSecretIgnore: boundSecretConfig,
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            let currentIDs = Set(self.dropShelf.entries.map(\.id))
+                            let checkNow = self.nowProvider()
+                            let saved = self.indexCache.savedIDs
+                            let libValid = libraryChecks.allSatisfy { check in
+                                guard let live = self.indexCache.itemsByID[check.id] ?? self.state.items.first(where: { $0.id == check.id }),
+                                      live.occurrenceToken == check.occurrence,
+                                      !(check.requireRecent && !live.isRecent),
+                                      self.isOrdinarilyEligibleStrict(live, at: checkNow, savedIDs: saved) else {
+                                    return false
+                                }
+                                return true
+                            }
+                            return !self.editsLocked
+                                && !self.lifecycleSuspended
+                                && !self.shuttingDown
+                                && self.effectiveDropShelfEnabled
+                                && self.accessGeneration == startAccessGen
+                                && self.suspensionGeneration == startSuspGen
+                                && self.mutationAuthorizationGeneration == startMutGen
+                                && self.currentSecretIgnoreConfiguration().revision == startSecretRev
+                                && savedEntryIDs.isSubset(of: currentIDs)
+                                && libValid
+                        }
+                    }
+                )
+                // Always clear committed shelf entries once the manifest commit succeeded — even when
+                // post-commit garbage collection emits a warning or concurrent activity bumped the
+                // shelf generation — so a subsequent retry can never duplicate committed items.
+                for id in savedEntryIDs { self.dropShelf.remove(id: id) }
+                self.dropShelfGeneration &+= 1
+                self.syncDropShelfDragGate()
+                self.apply(snapshot)
+                if !snapshot.warning {
+                    self.setDropShelfFeedback(
+                        (intoStackID != nil || trimmedNewStackName != nil)
+                            ? String(localized: "Saved Drop Shelf items to stack.", bundle: L10n.bundle)
+                            : String(localized: "Saved Drop Shelf items to history.", bundle: L10n.bundle)
+                    )
+                }
+            } catch DropShelfError.secretMatched {
+                self.setDropShelfFeedback(String(localized: "A Drop Shelf item matched a privacy rule. Shelf items were retained.", bundle: L10n.bundle))
+            } catch DropShelfError.invalidLibraryReference, LibraryError.missingItem {
+                self.setDropShelfFeedback(String(localized: "A staged library clip changed or expired. Remove it or retry.", bundle: L10n.bundle))
+            } catch LibraryError.captureTooLarge {
+                self.setDropShelfFeedback(String(localized: "A Drop Shelf item exceeds your current capture size limit. Shelf items were retained.", bundle: L10n.bundle))
+            } catch DropShelfError.emptyEntry {
+                self.setDropShelfFeedback(String(localized: "A Drop Shelf item is empty or unsupported. Shelf items were retained.", bundle: L10n.bundle))
+            } catch LibraryError.missingStack {
+                self.setDropShelfFeedback(String(localized: "That saved stack is no longer available. Shelf items were retained.", bundle: L10n.bundle))
+            } catch LibraryError.invalidAnnotation {
+                self.setDropShelfFeedback(
+                    trimmedNewStackName != nil
+                        ? String(localized: "Could not create a new stack for Drop Shelf items.", bundle: L10n.bundle)
+                        : String(localized: "Could not save one or more Drop Shelf items to history.", bundle: L10n.bundle)
+                )
+            } catch VaultError.storageLimit, LibraryError.savedStorageFull, LibraryError.manifestTooLarge {
+                // Retain the shelf intact when storage or history capacity is insufficient so the user can free space!
+                self.setDropShelfFeedback(String(localized: "Not enough storage or history capacity to save Drop Shelf. Staged items were kept on the shelf.", bundle: L10n.bundle))
+            } catch let transition as RepositoryTransitionError {
+                self.apply(transition.snapshot)
+                if let shelfErr = transition.cause as? DropShelfError {
+                    switch shelfErr {
+                    case .invalidLibraryReference:
+                        self.setDropShelfFeedback(String(localized: "A staged library clip changed or expired. Remove it or retry.", bundle: L10n.bundle))
+                    case .secretMatched:
+                        self.setDropShelfFeedback(String(localized: "A Drop Shelf item matched a privacy rule. Shelf items were retained.", bundle: L10n.bundle))
+                    default:
+                        self.setDropShelfFeedback(String(localized: "A Drop Shelf item is empty or unsupported. Shelf items were retained.", bundle: L10n.bundle))
+                    }
+                } else if !(transition.cause is CancellationError) {
+                    self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                }
+            } catch is CancellationError {
+                if !self.editsLocked && !self.lifecycleSuspended && !self.shuttingDown {
+                    self.setDropShelfFeedback(String(localized: "Drop Shelf or privacy rules changed before saving. Review the shelf and try again.", bundle: L10n.bundle))
+                }
+                return
+            } catch {
+                self.fail(error)
+            }
+        }
+    }
+
+    func saveDropShelfToNewStack(named rawName: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        saveDropShelf(intoStackID: nil, newStackName: trimmed)
+    }
+
+    /// Handles inbound external, library-clip, or Drop Shelf row drags directly onto a Saved Stack
+    /// through the exact same validated all-or-nothing `insertExplicitBatch` repository transaction.
+    /// Initiates all provider loads synchronously BEFORE `.onDrop` returns and returns `false` on
+    /// synchronous refusals.
+    @discardableResult
+    func handleStackDropProviders(_ providers: [NSItemProvider], intoStackID stackID: UUID) -> Bool {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown,
+              !providers.isEmpty, state.stacks.contains(where: { $0.id == stackID }) else { return false }
+        guard !stackDropInFlight else {
+            setStackDropFeedback(String(localized: "Another stack drop is already in progress. Try again in a moment.", bundle: L10n.bundle))
+            return false
+        }
+        recordUserActivity()
+        guard providers.count <= DropShelfState.maxEntries else {
+            setStackDropFeedback(String(localized: "Dropped batch exceeds the 32-item limit and was not saved.", bundle: L10n.bundle))
+            return false
+        }
+        // All-or-nothing preflight: reject blocked privacy markers BEFORE starting any provider loads.
+        if providers.contains(where: { $0.registeredTypeIdentifiers.contains(where: { CapturePolicy.blockedMarkers.contains($0) }) }) {
+            setStackDropFeedback(String(localized: "Dropped item matched a privacy rule and was not saved.", bundle: L10n.bundle))
+            return false
+        }
+        let initialCaptureLimit = enforcementSettings.captureByteLimit
+        let initialMaxSingle = DropShelfState.effectiveMaxEntryBytes(captureByteLimit: initialCaptureLimit)
+        let stackBatchLedger = BatchRAMByteLedger(maxBytes: DropShelfState.maxTotalSerializedBytes)
+        lastStackDropBatchLedgerForTesting = stackBatchLedger
+        let syncRequests = providers.map {
+            ExternalDropPayloadLoader.beginLoading(
+                provider: $0,
+                maxRawEntryBytes: initialMaxSingle,
+                batchLedger: stackBatchLedger
+            )
+        }
+        // All-or-nothing synchronous refusal if any provider immediately rejected before loading.
+        for req in syncRequests {
+            if case .immediate(let drop) = req.kind {
+                for r in syncRequests { r.cancel() }
+                switch drop.kind {
+                case .rejectedSecret:
+                    setStackDropFeedback(String(localized: "Dropped item matched a privacy rule and was not saved.", bundle: L10n.bundle))
+                case .rejectedTooLarge:
+                    setStackDropFeedback(String(localized: "Dropped item exceeds the capture size or 64 MiB batch limit and was not saved.", bundle: L10n.bundle))
+                default:
+                    setStackDropFeedback(String(localized: "One or more dropped items are unsupported and the batch was not saved.", bundle: L10n.bundle))
+                }
+                return false
+            }
+        }
+        let startAccessGen = accessGeneration
+        let startSuspGen = suspensionGeneration
+        let startMutGen = mutationAuthorizationGeneration
+        let boundSecretConfig = currentSecretIgnoreConfiguration()
+        let startSecretRev = boundSecretConfig.revision
+        stackDropInFlight = true
+        let taskID = UUID()
+        stackDropPendingRequests[taskID] = syncRequests
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                for req in syncRequests { req.cancel() }
+                return
+            }
+            defer {
+                for req in syncRequests { req.cancel() }
+                self.stackDropPendingRequests.removeValue(forKey: taskID)
+                self.stackDropInFlight = false
+                self.stackDropLoadTasks.removeValue(forKey: taskID)
+                self.explicitStackDropCancelIDs.remove(taskID)
+                self.settlingDropShelfTasks.removeValue(forKey: taskID)
+                self.mutationTasks.removeValue(forKey: taskID)
+                self.syncStackDropLoadingState()
+            }
+            @MainActor func reportExplicitCancellationIfApplicable() {
+                if self.explicitStackDropCancelIDs.contains(taskID),
+                   !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown {
+                    self.setStackDropFeedback(String(localized: "Stack drop canceled.", bundle: L10n.bundle))
+                }
+            }
+            let dropSource = SourceApplication(bundleIdentifier: "org.madeordinary.winnel", name: "Dropped Item", confidence: .established)
+            var inputs: [ExplicitBatchInput] = []
+            inputs.reserveCapacity(syncRequests.count)
+            // Keep normalized serialized byte holds alive in `stackBatchLedger` for every accepted
+            // payload across remaining provider loads AND repository batch execution!
+            var activeBatchHolds: [LedgerByteHold] = []
+            activeBatchHolds.reserveCapacity(syncRequests.count)
+            var originatingShelfEntryIDs: [UUID] = []
+            var remainingBatchBytes = DropShelfState.maxTotalSerializedBytes
+
+            for syncReq in syncRequests {
+                if Task.isCancelled || self.explicitStackDropCancelIDs.contains(taskID) {
+                    reportExplicitCancellationIfApplicable()
+                    return
+                }
+                guard !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.mutationAuthorizationGeneration == startMutGen else { return }
+
+                let captureLimit = self.enforcementSettings.captureByteLimit
+                let maxSingle = DropShelfState.effectiveMaxEntryBytes(captureByteLimit: captureLimit)
+                let allowance = min(maxSingle, remainingBatchBytes)
+                let secretConfig = self.currentSecretIgnoreConfiguration()
+                guard secretConfig.revision == startSecretRev else {
+                    self.setStackDropFeedback(String(localized: "Privacy rules changed during drop. Drop the items again.", bundle: L10n.bundle))
+                    return
+                }
+                let loaded = await ExternalDropPayloadLoader.finishLoading(
+                    syncReq,
+                    captureByteLimit: captureLimit,
+                    maxAllowedBudgetBytes: allowance,
+                    secretIgnore: secretConfig
+                )
+
+                if Task.isCancelled || self.explicitStackDropCancelIDs.contains(taskID) {
+                    reportExplicitCancellationIfApplicable()
+                    return
+                }
+                guard !self.editsLocked, !self.lifecycleSuspended, !self.shuttingDown,
+                      self.accessGeneration == startAccessGen,
+                      self.suspensionGeneration == startSuspGen,
+                      self.mutationAuthorizationGeneration == startMutGen else { return }
+                guard self.currentSecretIgnoreConfiguration().revision == startSecretRev else {
+                    self.setStackDropFeedback(String(localized: "Privacy rules changed during drop. Drop the items again.", bundle: L10n.bundle))
+                    return
+                }
+
+                switch loaded.kind {
+                case .shelfReorder(let reorder):
+                    // Dragging a staged Drop Shelf row directly onto a Saved Stack pill resolves the
+                    // live authorized shelf entry AND binds per-entry presence so removing or clearing
+                    // that shelf entry revokes the pending stack save inside FIFO (without breaking
+                    // on unrelated shelf additions/reorders).
+                    guard reorder.isCurrentProcess,
+                          DropShelfDragGate.shared.isEntryAuthorized(entryID: reorder.entryID),
+                          let entry = self.dropShelf.entries.first(where: { $0.id == reorder.entryID }) else {
+                        self.setStackDropFeedback(String(localized: "That Drop Shelf item is no longer available. Dropped items were not saved.", bundle: L10n.bundle))
+                        return
+                    }
+                    originatingShelfEntryIDs.append(reorder.entryID)
+                    switch entry.source {
+                    case .external(let payload, let bytes, _, _, _):
+                        guard bytes <= remainingBatchBytes,
+                              let shelfHold = stackBatchLedger.tryReserveHold(bytes) else {
+                            self.setStackDropFeedback(String(localized: "Dropped batch exceeds the 64 MiB limit and was not saved.", bundle: L10n.bundle))
+                            return
+                        }
+                        activeBatchHolds.append(shelfHold)
+                        remainingBatchBytes -= bytes
+                        inputs.append(.external(payload: payload, source: dropSource))
+                    case .libraryItem(let itemID, let occurrence, _, _, _, _, let stagedWasRecent):
+                        guard let live = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                              live.occurrenceToken == occurrence,
+                              (!stagedWasRecent || live.isRecent),
+                              self.isOrdinarilyEligibleStrict(live) else {
+                            self.setStackDropFeedback(String(localized: "A dropped clip is no longer available. Dropped items were not saved.", bundle: L10n.bundle))
+                            return
+                        }
+                        inputs.append(.libraryOccurrence(occurrence, requireRecent: stagedWasRecent))
+                    }
+                case .internalLibraryItem(let itemID, let expectedOccurrence):
+                    guard let expectedOccurrence,
+                          let live = self.indexCache.itemsByID[itemID] ?? self.state.items.first(where: { $0.id == itemID }),
+                          live.occurrenceToken == expectedOccurrence,
+                          self.isOrdinarilyEligibleStrict(live) else {
+                        self.setStackDropFeedback(String(localized: "A dropped clip is no longer available. Dropped items were not saved.", bundle: L10n.bundle))
+                        return
+                    }
+                    inputs.append(.libraryOccurrence(live.occurrenceToken, requireRecent: false))
+                case .external(let payload, let bytes, _, _, let ledgerHold):
+                    // Stack Drop does not retain decoded companion strings after `finishLoading`;
+                    // release any companion-text charge atomically while keeping `bytes` reserved.
+                    stackBatchLedger.shrinkHold(ledgerHold, to: bytes)
+                    guard bytes <= remainingBatchBytes else {
+                        self.setStackDropFeedback(String(localized: "Dropped batch exceeds the 64 MiB limit and was not saved.", bundle: L10n.bundle))
+                        return
+                    }
+                    activeBatchHolds.append(ledgerHold)
+                    remainingBatchBytes -= bytes
+                    inputs.append(.external(payload: payload, source: dropSource))
+                case .rejectedSecret:
+                    self.setStackDropFeedback(String(localized: "Dropped item matched a privacy rule and was not saved.", bundle: L10n.bundle))
+                    return
+                case .rejectedTooLarge:
+                    self.setStackDropFeedback(String(localized: "Dropped item exceeds the capture size or 64 MiB batch limit and was not saved.", bundle: L10n.bundle))
+                    return
+                case .rejectedUnsupported:
+                    self.setStackDropFeedback(String(localized: "One or more dropped items are unsupported and the batch was not saved.", bundle: L10n.bundle))
+                    return
+                }
+            }
+            guard !inputs.isEmpty else { return }
+            // Await the complete repository batch transaction INSIDE the `stackDropInFlight` guard
+            // so concurrent stack drops cannot pile up 64 MiB batches behind a blocked FIFO.
+            await self.runExplicitBatch(
+                inputs,
+                intoStackID: stackID,
+                boundSecretConfig: boundSecretConfig,
+                startAccessGen: startAccessGen,
+                startSuspGen: startSuspGen,
+                startMutGen: startMutGen,
+                originatingShelfEntryIDs: originatingShelfEntryIDs,
+                stackDropTaskID: taskID
+            )
+            activeBatchHolds.removeAll()
+        }
+        stackDropLoadTasks[taskID] = task
+        settlingDropShelfTasks[taskID] = task
+        mutationTasks[taskID] = task
+        syncStackDropLoadingState()
+        return true
+    }
+
+    func acceptExplicitBatch(_ inputs: [ExplicitBatchInput], intoStackID stackID: UUID, expectedSecretPolicyRevision: UInt64? = nil) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !inputs.isEmpty, repository != nil else { return }
+        let startAccessGen = accessGeneration
+        let startSuspGen = suspensionGeneration
+        let startMutGen = mutationAuthorizationGeneration
+        let boundSecret = currentSecretIgnoreConfiguration()
+        let expectedRev = expectedSecretPolicyRevision ?? boundSecret.revision
+        trackMutationTask { [weak self] in
+            guard let self else { return }
+            await self.runExplicitBatch(
+                inputs,
+                intoStackID: stackID,
+                boundSecretConfig: boundSecret,
+                expectedSecretRevOverride: expectedRev,
+                startAccessGen: startAccessGen,
+                startSuspGen: startSuspGen,
+                startMutGen: startMutGen,
+                originatingShelfEntryIDs: [],
+                stackDropTaskID: nil
+            )
+        }
+    }
+
+    private func runExplicitBatch(
+        _ inputs: [ExplicitBatchInput],
+        intoStackID stackID: UUID,
+        boundSecretConfig: SecretIgnoreConfiguration,
+        expectedSecretRevOverride: UInt64? = nil,
+        startAccessGen: UInt64,
+        startSuspGen: Int,
+        startMutGen: Int,
+        originatingShelfEntryIDs: [UUID],
+        stackDropTaskID: UUID?
+    ) async {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown, !inputs.isEmpty, let repository else { return }
+        var requiredLibraryOccurrences: [UUID: ItemOccurrence] = [:]
+        var requireRecentIDs = Set<UUID>()
+        for input in inputs {
+            if case let .libraryOccurrence(occ, requireRecent) = input {
+                requiredLibraryOccurrences[occ.id] = occ
+                if requireRecent { requireRecentIDs.insert(occ.id) }
+            }
+        }
+        guard promotedSourcesStillStrictlyEligible(requiredLibraryOccurrences, requireRecentIDs: requireRecentIDs) else {
+            setStackDropFeedback(String(localized: "A dropped clip is no longer available.", bundle: L10n.bundle))
+            return
+        }
+        let frozenLibOccurrences = requiredLibraryOccurrences
+        let frozenRequireRecent = requireRecentIDs
+        let ids = queue?.retainedIDs ?? []
+        let boundSecretRev = expectedSecretRevOverride ?? boundSecretConfig.revision
+        do {
+            let (snapshot, _) = try await repository.insertExplicitBatch(
+                inputs,
+                intoStackID: stackID,
+                now: nil,
+                sessionIDs: ids,
+                additionalSecretIgnore: boundSecretConfig,
+                isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        let shelfEntriesStillAuthorized = originatingShelfEntryIDs.allSatisfy { entryID in
+                            self.dropShelf.entries.contains(where: { $0.id == entryID })
+                                && DropShelfDragGate.shared.isEntryAuthorized(entryID: entryID)
+                        }
+                        let explicitlyCanceled = stackDropTaskID.map { self.explicitStackDropCancelIDs.contains($0) } ?? false
+                        return !explicitlyCanceled
+                            && !self.editsLocked
+                            && !self.lifecycleSuspended
+                            && !self.shuttingDown
+                            && self.accessGeneration == startAccessGen
+                            && self.suspensionGeneration == startSuspGen
+                            && self.mutationAuthorizationGeneration == startMutGen
+                            && self.currentSecretIgnoreConfiguration().revision == boundSecretRev
+                            && shelfEntriesStillAuthorized
+                            && self.promotedSourcesStillStrictlyEligible(frozenLibOccurrences, requireRecentIDs: frozenRequireRecent)
+                    }
+                }
+            )
+            self.apply(snapshot)
+            if !snapshot.warning {
+                self.setStackDropFeedback(String(localized: "Added dropped items to stack.", bundle: L10n.bundle))
+            }
+        } catch DropShelfError.secretMatched {
+            self.setStackDropFeedback(String(localized: "Dropped item matched a privacy rule and was not saved.", bundle: L10n.bundle))
+        } catch DropShelfError.invalidLibraryReference, LibraryError.missingItem {
+            self.setStackDropFeedback(String(localized: "A dropped clip is no longer available.", bundle: L10n.bundle))
+        } catch LibraryError.captureTooLarge {
+            self.setStackDropFeedback(String(localized: "Dropped item exceeds your current capture size limit.", bundle: L10n.bundle))
+        } catch DropShelfError.emptyEntry {
+            self.setStackDropFeedback(String(localized: "Dropped item is empty or unsupported.", bundle: L10n.bundle))
+        } catch LibraryError.missingStack {
+            self.setStackDropFeedback(String(localized: "That saved stack is no longer available.", bundle: L10n.bundle))
+        } catch VaultError.storageLimit, LibraryError.savedStorageFull, LibraryError.manifestTooLarge {
+            self.setStackDropFeedback(String(localized: "Not enough storage space to add dropped items to this stack.", bundle: L10n.bundle))
+        } catch let transition as RepositoryTransitionError {
+            self.apply(transition.snapshot)
+            if let shelfErr = transition.cause as? DropShelfError {
+                switch shelfErr {
+                case .invalidLibraryReference:
+                    self.setStackDropFeedback(String(localized: "A dropped clip is no longer available.", bundle: L10n.bundle))
+                case .secretMatched:
+                    self.setStackDropFeedback(String(localized: "Dropped item matched a privacy rule and was not saved.", bundle: L10n.bundle))
+                default:
+                    self.setStackDropFeedback(String(localized: "Dropped item is empty or unsupported.", bundle: L10n.bundle))
+                }
+            } else if transition.cause is CancellationError {
+                self.reportStackDropCancellation(
+                    stackDropTaskID: stackDropTaskID,
+                    originatingShelfEntryIDs: originatingShelfEntryIDs
+                )
+            } else {
+                self.fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+            }
+        } catch is CancellationError {
+            self.reportStackDropCancellation(
+                stackDropTaskID: stackDropTaskID,
+                originatingShelfEntryIDs: originatingShelfEntryIDs
+            )
+            return
+        } catch {
+            self.fail(error)
+        }
+    }
+
+    private func reportStackDropCancellation(
+        stackDropTaskID: UUID?,
+        originatingShelfEntryIDs: [UUID]
+    ) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown else { return }
+        let explicitlyCanceled = stackDropTaskID.map { explicitStackDropCancelIDs.contains($0) } ?? false
+        if explicitlyCanceled {
+            setStackDropFeedback(String(localized: "Stack drop canceled.", bundle: L10n.bundle))
+        } else {
+            let shelfChanged = !originatingShelfEntryIDs.allSatisfy { entryID in
+                dropShelf.entries.contains(where: { $0.id == entryID })
+                    && DropShelfDragGate.shared.isEntryAuthorized(entryID: entryID)
+            }
+            setStackDropFeedback(
+                shelfChanged
+                    ? String(localized: "Drop Shelf item was removed before it could be saved.", bundle: L10n.bundle)
+                    : String(localized: "Privacy rules changed before the dropped items could be saved. Drop them again.", bundle: L10n.bundle)
+            )
+        }
+    }
+
+    // MARK: - Wave 3: Copy as Code Block
+
+    /// Centralized eligibility for Copy as Code Block across Card, List, Preview, and Actions surfaces.
+    func canCopyAsCodeBlock(_ item: ClipboardItem) -> Bool {
+        item.kind == .text || item.kind == .richText
+    }
+
+    /// Loads the complete authoritative payload for `itemID`, wraps it in an adaptive Markdown
+    /// fenced code block off `@MainActor` (never truncated to the 32 KiB preview limit), and writes
+    /// it with Winnel's self-write marker.
+    func copyAsCodeBlock(_ itemID: UUID, language: CodeLanguage? = nil) {
+        guard !editsLocked, !lifecycleSuspended, !shuttingDown,
+              let item = indexCache.itemsByID[itemID] ?? state.items.first(where: { $0.id == itemID }),
+              let repository else { return }
+        guard isOrdinarilyEligibleStrict(item) else {
+            status = String(localized: "That clip is no longer available.", bundle: L10n.bundle)
+            return
+        }
+        guard canCopyAsCodeBlock(item) else {
+            status = String(localized: "Copy as Code Block supports text and rich-text clips.", bundle: L10n.bundle)
+            return
+        }
+        let expectedOccurrence = item.occurrenceToken
+        recordUserActivity()
+        cancelPendingClipboardAction()
+        let token = claimClipboard()
+        let explicitCancelGen = explicitClipboardCancellationGeneration
+        let startAccessGen = accessGeneration
+        let startSuspGen = suspensionGeneration
+        enum CodeBlockBuildOutcome: Sendable {
+            case ready(PasteboardService.ValidatedOutboundPayload)
+            case noText
+            case outboundTooLarge
+        }
+        runContentOperation(kind: .clipboard) { [self] operation in
+            do {
+                guard let payload = try await repository.payloadIfLive(
+                    itemID,
+                    requireOrdinarilyEligible: true,
+                    isStillAuthorized: { [weak self] in
+                        await MainActor.run {
+                            guard let self else { return false }
+                            let live = self.state.items.first(where: { $0.id == itemID })
+                            return self.contentOperationIsCurrent(operation)
+                                && self.ownsClipboard(token)
+                                && self.explicitClipboardCancellationGeneration == explicitCancelGen
+                                && self.accessGeneration == startAccessGen
+                                && self.suspensionGeneration == startSuspGen
+                                && !self.isLibraryLocked && !self.lifecycleSuspended && !self.shuttingDown
+                                && live?.occurrenceToken == expectedOccurrence
+                                && (live.map { self.isOrdinarilyEligibleStrict($0) } ?? false)
+                        }
+                    }
+                ) else {
+                    if contentOperationIsCurrent(operation) {
+                        status = String(localized: "That clip is no longer available.", bundle: L10n.bundle)
+                    }
+                    return
+                }
+                let liveAfterRead = state.items.first(where: { $0.id == itemID })
+                guard contentOperationIsCurrent(operation),
+                      ownsClipboard(token),
+                      explicitClipboardCancellationGeneration == explicitCancelGen,
+                      accessGeneration == startAccessGen,
+                      suspensionGeneration == startSuspGen,
+                      !isLibraryLocked, !lifecycleSuspended, !shuttingDown,
+                      liveAfterRead?.occurrenceToken == expectedOccurrence,
+                      (liveAfterRead.map { isOrdinarilyEligibleStrict($0) } ?? false) else { return }
+                let built: CodeBlockBuildOutcome = try await detachedContent {
+                    guard let fullText = payload.plainText, !fullText.isEmpty else {
+                        return .noText
+                    }
+                    let fenced = CodeHighlighter.markdownCodeBlock(for: fullText, language: language)
+                    let fencedPayload = ClipPayload(representations: [
+                        PayloadRepresentation(type: "public.utf8-plain-text", data: Data(fenced.utf8))
+                    ])
+                    guard let validated = PasteboardService.ValidatedOutboundPayload(payload: fencedPayload) else {
+                        return .outboundTooLarge
+                    }
+                    return .ready(validated)
+                }
+                let liveBeforeWrite = state.items.first(where: { $0.id == itemID })
+                guard contentOperationIsCurrent(operation),
+                      ownsClipboard(token),
+                      explicitClipboardCancellationGeneration == explicitCancelGen,
+                      accessGeneration == startAccessGen,
+                      suspensionGeneration == startSuspGen,
+                      !isLibraryLocked, !lifecycleSuspended, !shuttingDown,
+                      liveBeforeWrite?.occurrenceToken == expectedOccurrence,
+                      (liveBeforeWrite.map { isOrdinarilyEligibleStrict($0) } ?? false) else { return }
+                switch built {
+                case .noText:
+                    status = String(localized: "This clip does not contain text to copy as a code block.", bundle: L10n.bundle)
+                    return
+                case .outboundTooLarge:
+                    status = String(localized: "Code block exceeds the 20 MiB clipboard limit.", bundle: L10n.bundle)
+                    return
+                case .ready(let validatedPayload):
+                    guard pasteboardService.write(validatedPayload) else {
+                        status = String(localized: "Could not copy code block.", bundle: L10n.bundle)
+                        return
+                    }
+                    markRecentlyCopied(itemID)
+                    onFeedback?(.copiedPlain)
+                    status = String(localized: "Copied as Markdown code block.", bundle: L10n.bundle)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard contentOperationIsCurrent(operation) else { return }
+                if Self.makesLibraryUnreadable(error) { fail(error); return }
+                status = String(localized: "Could not copy code block.", bundle: L10n.bundle)
+            }
+        }
+    }
+
+    // MARK: - Wave 3: Smart Auto-Stack Rules Management
+
+    @discardableResult
+    func addAutoStackRule(_ rawRule: AutoStackRule, onSettled: (@MainActor (Bool) -> Void)? = nil) -> Bool {
+        guard !editsLocked else { return false }
+        guard state.stacks.contains(where: { $0.id == rawRule.targetStackID }) else {
+            status = String(localized: "Choose an existing saved stack for the rule.", bundle: L10n.bundle)
+            return false
+        }
+        if !rawRule.autoTags.isEmpty {
+            guard let parsedTags = try? ClipboardAnnotationPolicy.normalizeTags(rawRule.autoTags) else {
+                status = String(localized: "One or more auto-tags are invalid.", bundle: L10n.bundle)
+                return false
+            }
+            guard parsedTags.count <= AutoStackRule.maxAutoTags else {
+                status = String(localized: "Auto-stack rules support up to \(AutoStackRule.maxAutoTags) tags.", bundle: L10n.bundle)
+                return false
+            }
+        }
+        guard let normalized = rawRule.normalized() else {
+            status = String(localized: "Auto-stack rules need a name and at least one matching condition.", bundle: L10n.bundle)
+            return false
+        }
+        guard state.settings.effectiveAutoStackRules.count < AutoStackRule.maxRules else {
+            status = String(localized: "Maximum of \(AutoStackRule.maxRules) auto-stack rules reached.", bundle: L10n.bundle)
+            return false
+        }
+        updateSettings(
+            { settings in
+                var list = settings.effectiveAutoStackRules
+                list.append(normalized)
+                settings.autoStackRules = list
+            },
+            onCommitStatus: String(localized: "Auto-stack rule saved.", bundle: L10n.bundle),
+            onSettled: onSettled
+        )
+        return true
+    }
+
+    func toggleAutoStackRule(_ id: UUID, enabled: Bool) {
+        guard !editsLocked else { return }
+        updateSettings { settings in
+            var list = settings.effectiveAutoStackRules
+            guard let idx = list.firstIndex(where: { $0.id == id }) else { return }
+            list[idx].isEnabled = enabled
+            settings.autoStackRules = list
+        }
+    }
+
+    func deleteAutoStackRule(_ id: UUID) {
+        guard !editsLocked else { return }
+        updateSettings { settings in
+            var list = settings.effectiveAutoStackRules
+            list.removeAll { $0.id == id }
+            settings.autoStackRules = list.isEmpty ? nil : list
+        }
+    }
+
+    func moveAutoStackRule(_ id: UUID, by offset: Int) {
+        guard !editsLocked, offset != 0 else { return }
+        updateSettings { settings in
+            var list = settings.effectiveAutoStackRules
+            guard let from = list.firstIndex(where: { $0.id == id }) else { return }
+            let to = from + offset
+            guard list.indices.contains(to) else { return }
+            list.swapAt(from, to)
+            settings.autoStackRules = list
+        }
+    }
+
+    // MARK: - Wave 3: Granular Post-Commit Local Automation (.sdef / AppleScript)
+
+    /// Privilege-granting automation gates activate strictly post-commit, deactivate immediately
+    /// when an opt-out is requested, and stay latched OFF through any uncommitted OFF -> ON sequence
+    /// OR canceled/failed settings write until a later affirmative settings transaction commits.
+    var effectiveAutomationControlAuthorized: Bool {
+        !automationJournalUnreadable
+            && !automationJournalFailedCapabilities.contains(AutomationRevocationJournal.control)
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.control] == nil
+            && automationControlRevokedAtSettingsGen == nil
+            && lastCommittedSettings.effectiveAutomationControlEnabled
+            && (pendingSettings?.effectiveAutomationControlEnabled ?? true)
+    }
+    var effectiveAutomationWriteAuthorized: Bool {
+        !automationJournalUnreadable
+            && !automationJournalFailedCapabilities.contains(AutomationRevocationJournal.write)
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.write] == nil
+            && automationWriteRevokedAtSettingsGen == nil
+            && lastCommittedSettings.effectiveAutomationWriteEnabled
+            && (pendingSettings?.effectiveAutomationWriteEnabled ?? true)
+    }
+    var effectiveAutomationClipboardAuthorized: Bool {
+        !automationJournalUnreadable
+            && !automationJournalFailedCapabilities.contains(AutomationRevocationJournal.clipboard)
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.clipboard] == nil
+            && automationClipboardRevokedAtSettingsGen == nil
+            && lastCommittedSettings.effectiveAutomationClipboardEnabled
+            && (pendingSettings?.effectiveAutomationClipboardEnabled ?? true)
+    }
+    var effectiveAutomationReadAuthorized: Bool {
+        !automationJournalUnreadable
+            && !automationJournalFailedCapabilities.contains(AutomationRevocationJournal.read)
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.read] == nil
+            && automationReadRevokedAtSettingsGen == nil
+            && lastCommittedSettings.effectiveAutomationReadEnabled
+            && (pendingSettings?.effectiveAutomationReadEnabled ?? true)
+    }
+    var isClipboardAutomationPreflightAuthorized: Bool {
+        effectiveAutomationClipboardAuthorized
+            && libraryReady
+            && recoveryMessage == nil
+            && !isLibraryLocked
+            && !editsLocked
+            && !lifecycleSuspended
+            && !shuttingDown
+    }
+
+    /// Synchronous preflight check for `copy latest clip` run BEFORE claiming clipboard ownership
+    /// or consuming a rate-limit slot so empty-library commands never cancel foreground copies.
+    func preflightAutomationCopyLatestClip() -> AutomationOutcome? {
+        let now = nowProvider()
+        guard indexCache.allSorted.contains(where: { isOrdinarilyEligibleStrict($0, at: now, savedIDs: indexCache.savedIDs) }),
+              repository != nil else {
+            return .failure(code: .notFound, message: String(localized: "No clips available to copy.", bundle: L10n.bundle))
+        }
+        return nil
+    }
+
+    /// Synchronous preflight check for `run snippet` run BEFORE claiming clipboard ownership or
+    /// consuming a rate-limit slot so invalid, missing, ambiguous, or interactive snippets never
+    /// cancel a foreground user copy.
+    func preflightAutomationRunSnippet(named rawTitle: String?) -> AutomationOutcome? {
+        guard let rawTitle else {
+            return .failure(code: .invalidArgument, message: String(localized: "Expected a snippet title.", bundle: L10n.bundle))
+        }
+        guard rawTitle.utf8.count <= WinnelAutomationBridge.maxSnippetNameUTF8Bytes else {
+            return .failure(code: .invalidArgument, message: String(localized: "Snippet title exceeds the 1,024-byte automation limit.", bundle: L10n.bundle))
+        }
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(code: .invalidArgument, message: String(localized: "Expected a snippet title.", bundle: L10n.bundle))
+        }
+        let exactMatches = state.effectiveSnippets.filter { $0.title == trimmed }
+        if exactMatches.count > 1 {
+            return .failure(code: .invalidArgument, message: String(localized: "Multiple saved snippets share that exact title. Use a unique exact snippet title.", bundle: L10n.bundle))
+        }
+        guard let snippet = exactMatches.first, repository != nil else {
+            return .failure(code: .notFound, message: String(localized: "No saved snippet with that exact title was found.", bundle: L10n.bundle))
+        }
+        guard let tokens = try? SnippetRenderer.tokenize(snippet.body) else {
+            return .failure(code: .invalidArgument, message: String(localized: "Snippet template could not be parsed.", bundle: L10n.bundle))
+        }
+        if !SnippetRenderer.promptNames(in: tokens).isEmpty {
+            return .failure(code: .interactivePromptUnsupported, message: String(localized: "Snippets with interactive {{prompt:...}} placeholders cannot run headlessly via automation.", bundle: L10n.bundle))
+        }
+        return nil
+    }
+    /// True when the encrypted manifest has saved an affirmative ON preference for a capability,
+    /// no newer opt-out exists, and runtime authorization remains fail-closed only until the
+    /// sibling opt-out journal cleanup succeeds.
+    var automationControlPendingJournalCleanup: Bool {
+        !automationJournalUnreadable
+            && automationControlRevokedAtSettingsGen == nil
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.control] != nil
+            && (pendingSettings?.effectiveAutomationControlEnabled ?? lastCommittedSettings.effectiveAutomationControlEnabled)
+    }
+    var automationWritePendingJournalCleanup: Bool {
+        !automationJournalUnreadable
+            && automationWriteRevokedAtSettingsGen == nil
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.write] != nil
+            && (pendingSettings?.effectiveAutomationWriteEnabled ?? lastCommittedSettings.effectiveAutomationWriteEnabled)
+    }
+    var automationClipboardPendingJournalCleanup: Bool {
+        !automationJournalUnreadable
+            && automationClipboardRevokedAtSettingsGen == nil
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.clipboard] != nil
+            && (pendingSettings?.effectiveAutomationClipboardEnabled ?? lastCommittedSettings.effectiveAutomationClipboardEnabled)
+    }
+    var automationReadPendingJournalCleanup: Bool {
+        !automationJournalUnreadable
+            && automationReadRevokedAtSettingsGen == nil
+            && automationJournalRemovalFailedGen[AutomationRevocationJournal.read] != nil
+            && (pendingSettings?.effectiveAutomationReadEnabled ?? lastCommittedSettings.effectiveAutomationReadEnabled)
+    }
+    var automationControlDisplayEnabled: Bool {
+        pendingSettings?.effectiveAutomationControlEnabled
+            ?? (automationControlPendingJournalCleanup ? true : effectiveAutomationControlAuthorized)
+    }
+    var automationWriteDisplayEnabled: Bool {
+        pendingSettings?.effectiveAutomationWriteEnabled
+            ?? (automationWritePendingJournalCleanup ? true : effectiveAutomationWriteAuthorized)
+    }
+    var automationClipboardDisplayEnabled: Bool {
+        pendingSettings?.effectiveAutomationClipboardEnabled
+            ?? (automationClipboardPendingJournalCleanup ? true : effectiveAutomationClipboardAuthorized)
+    }
+    var automationReadDisplayEnabled: Bool {
+        pendingSettings?.effectiveAutomationReadEnabled
+            ?? (automationReadPendingJournalCleanup ? true : effectiveAutomationReadAuthorized)
+    }
+
+    private func syncAutomationRevocationGenerations() {
+        let control = effectiveAutomationControlAuthorized
+        if lastAutomationControlAuthorized && !control { automationControlGeneration &+= 1 }
+        lastAutomationControlAuthorized = control
+
+        let write = effectiveAutomationWriteAuthorized
+        if lastAutomationWriteAuthorized && !write { automationWriteGeneration &+= 1 }
+        lastAutomationWriteAuthorized = write
+
+        let clipboard = effectiveAutomationClipboardAuthorized
+        if lastAutomationClipboardAuthorized && !clipboard { automationClipboardGeneration &+= 1 }
+        lastAutomationClipboardAuthorized = clipboard
+
+        let read = effectiveAutomationReadAuthorized
+        if lastAutomationReadAuthorized && !read { automationReadGeneration &+= 1 }
+        lastAutomationReadAuthorized = read
+    }
+
+    /// Captures receipt-time clipboard and authorization state synchronously on `@MainActor`
+    /// at the Apple Event boundary before scheduling any asynchronous command task.
+    func captureAutomationInvocation(claimClipboard shouldClaim: Bool, clipboardSlotAcquiredInBridge: Bool = false) -> AutomationInvocationSnapshot {
+        let sampledCount = pasteboardService.changeCount
+        let controlAuth = effectiveAutomationControlAuthorized
+        let writeAuth = effectiveAutomationWriteAuthorized
+        let clipboardAuth = effectiveAutomationClipboardAuthorized
+        let readAuth = effectiveAutomationReadAuthorized
+        let ready = libraryReady
+        let recoveryClear = (recoveryMessage == nil)
+        let locked = isLibraryLocked
+        let suspended = lifecycleSuspended
+        let down = shuttingDown
+        let secretConfig = currentSecretIgnoreConfiguration()
+        let token: Int?
+        let claimed: Bool
+        if shouldClaim && clipboardAuth && ready && recoveryClear && !locked && !editsLocked && !suspended && !down {
+            cancelPendingClipboardAction()
+            token = claimClipboard()
+            claimed = true
+        } else {
+            token = nil
+            claimed = false
+        }
+        return AutomationInvocationSnapshot(
+            sampledClipboardChangeCount: sampledCount,
+            clipboardToken: token,
+            claimedClipboardAtReceipt: claimed,
+            clipboardSlotAcquiredInBridge: clipboardSlotAcquiredInBridge,
+            explicitClipboardCancelGen: explicitClipboardCancellationGeneration,
+            controlAuthorizedAtReceipt: controlAuth,
+            writeAuthorizedAtReceipt: writeAuth,
+            clipboardAuthorizedAtReceipt: clipboardAuth,
+            readAuthorizedAtReceipt: readAuth,
+            libraryReadyAtReceipt: ready,
+            recoveryClearAtReceipt: recoveryClear,
+            lockedAtReceipt: locked,
+            suspendedAtReceipt: suspended,
+            shuttingDownAtReceipt: down,
+            captureControlGen: captureControlGeneration,
+            manualCaptureIntentGen: manualCaptureIntentGeneration,
+            captureStopPendingAtReceipt: pendingCaptureStopCount > 0 || pendingUserDisableCaptureCount > 0,
+            excludedBundleIDsAtReceipt: state.settings.excludedBundleIdentifiers.union(enforcementSettings.excludedBundleIdentifiers),
+            controlGen: automationControlGeneration,
+            writeGen: automationWriteGeneration,
+            clipboardGen: automationClipboardGeneration,
+            readGen: automationReadGeneration,
+            accessGen: accessGeneration,
+            suspensionGen: suspensionGeneration,
+            contentGen: contentGeneration,
+            mutationGen: mutationAuthorizationGeneration,
+            captureResumeGen: captureResumeGeneration,
+            secretIgnoreAtReceipt: secretConfig
+        )
+    }
+
+    func automationPauseCapture(minutes: Int?, invocation: AutomationInvocationSnapshot? = nil) async -> AutomationOutcome {
+        let startControlGen = invocation?.controlGen ?? automationControlGeneration
+        let startSuspGen = invocation?.suspensionGen ?? suspensionGeneration
+        let expectedResumeGen = invocation?.captureResumeGen ?? captureResumeGeneration
+        let expectedManualIntentGen = invocation?.manualCaptureIntentGen ?? manualCaptureIntentGeneration
+        guard (invocation?.controlAuthorizedAtReceipt ?? true),
+              effectiveAutomationControlAuthorized,
+              automationControlGeneration == startControlGen else {
+            return .failure(code: .consentDisabled, message: String(localized: "Capture Control automation is turned off in Winnel Settings › Privacy.", bundle: L10n.bundle))
+        }
+        guard (invocation?.libraryReadyAtReceipt ?? true),
+              (invocation?.recoveryClearAtReceipt ?? true),
+              !(invocation?.suspendedAtReceipt ?? false),
+              !(invocation?.shuttingDownAtReceipt ?? false),
+              libraryReady, !editsLockedExcludingLock, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              suspensionGeneration == startSuspGen else {
+            return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot pause capture while suspended or in recovery.", bundle: L10n.bundle))
+        }
+        guard manualCaptureIntentGeneration == expectedManualIntentGen,
+              captureResumeGeneration == expectedResumeGen else {
+            return .failure(code: .unavailable, message: String(localized: "Automation pause was superseded by a manual capture change.", bundle: L10n.bundle))
+        }
+        guard enforcementSettings.captureEnabled,
+              (pendingSettings?.captureEnabled ?? true),
+              pendingUserDisableCaptureCount == 0 else {
+            return .failure(code: .invalidArgument, message: String(localized: "Capture is turned off in Winnel Settings.", bundle: L10n.bundle))
+        }
+        guard !automationPauseInFlight else {
+            return .failure(code: .unavailable, message: String(localized: "Another automation pause request is already in progress.", bundle: L10n.bundle))
+        }
+        let until: Date?
+        if let minutes {
+            guard (1...1440).contains(minutes) else {
+                return .failure(code: .invalidArgument, message: String(localized: "Pause duration must be between 1 and 1440 minutes.", bundle: L10n.bundle))
+            }
+            until = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        } else {
+            until = nil
+        }
+        guard let repository else {
+            return .failure(code: .unavailable, message: String(localized: "Winnel repository is unavailable.", bundle: L10n.bundle))
+        }
+        captureControlGeneration += 1
+        let startCaptureGen = captureControlGeneration
+        automationPauseInFlight = true
+        // Hold temporary pause strictly under `pendingCaptureStopCount` until persistence commits;
+        // never mutate `explicitPause` before disk commit so a lifecycle-canceled pause cannot leave
+        // capture stuck paused after wake.
+        monitor.pause()
+        pendingCaptureStopCount += 1
+        var holdsStopCount = true
+        func releasePauseLocks() {
+            if holdsStopCount {
+                holdsStopCount = false
+                pendingCaptureStopCount = max(0, pendingCaptureStopCount - 1)
+                automationPauseInFlight = false
+            }
+        }
+        defer { releasePauseLocks() }
+
+        do {
+            let snapshot = try await repository.mutate(
+                isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.editsLockedExcludingLock
+                            && !self.lifecycleSuspended
+                            && !self.shuttingDown
+                            && self.recoveryMessage == nil
+                            && self.suspensionGeneration == startSuspGen
+                            && self.effectiveAutomationControlAuthorized
+                            && self.automationControlGeneration == startControlGen
+                            && self.captureResumeGeneration == expectedResumeGen
+                            && self.manualCaptureIntentGeneration == expectedManualIntentGen
+                    }
+                },
+                isCommitAuthorized: { [weak self] previousState, nextState in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        guard !self.editsLockedExcludingLock,
+                              !self.lifecycleSuspended,
+                              !self.shuttingDown,
+                              self.recoveryMessage == nil,
+                              self.suspensionGeneration == startSuspGen,
+                              self.effectiveAutomationControlAuthorized,
+                              self.automationControlGeneration == startControlGen,
+                              self.captureResumeGeneration == expectedResumeGen,
+                              self.manualCaptureIntentGeneration == expectedManualIntentGen else { return false }
+                        // Unconditionally preserve monotonic pauses (both locked AND unlocked):
+                        // a `pause capture` command must NEVER weaken an existing indefinite pause
+                        // into a timed pause or shorten an existing active timed pause deadline.
+                        if previousState.settings.capturePaused == true && previousState.settings.pauseUntil == nil {
+                            guard nextState.settings.capturePaused == true && nextState.settings.pauseUntil == nil else {
+                                return false
+                            }
+                        } else if previousState.settings.capturePaused == true,
+                                  let prevUntil = previousState.settings.pauseUntil {
+                            guard nextState.settings.capturePaused == true,
+                                  nextState.settings.pauseUntil == nil || nextState.settings.pauseUntil! >= prevUntil else {
+                                return false
+                            }
+                        }
+                        return true
+                    }
+                }
+            ) { state in
+                guard state.settings.captureEnabled else {
+                    throw AutomationBlockedError.captureDisabled
+                }
+                if let requestedUntil = until {
+                    let alreadyIndefinite = state.settings.capturePaused == true && state.settings.pauseUntil == nil
+                    if alreadyIndefinite { return }
+                    if state.settings.capturePaused == true,
+                       let existingUntil = state.settings.pauseUntil,
+                       existingUntil >= requestedUntil {
+                        return
+                    }
+                    state.settings.pauseUntil = requestedUntil
+                    state.settings.capturePaused = true
+                } else {
+                    state.settings.pauseUntil = nil
+                    state.settings.capturePaused = true
+                }
+            }
+            releasePauseLocks()
+            let committedIndefinite = snapshot.state.settings.capturePaused == true && snapshot.state.settings.pauseUntil == nil
+            if captureControlGeneration == startCaptureGen {
+                explicitPause = committedIndefinite
+            }
+            apply(snapshot)
+            if snapshot.warning {
+                return .failure(code: .storageFailed, message: String(localized: "Pause saved, but cleanup failed.", bundle: L10n.bundle))
+            }
+            if committedIndefinite {
+                return .success(String(localized: "Capture paused until manually resumed.", bundle: L10n.bundle))
+            }
+            guard let committedUntil = snapshot.state.settings.pauseUntil else {
+                return .success(String(localized: "Capture paused until manually resumed.", bundle: L10n.bundle))
+            }
+            let remainingSeconds = committedUntil.timeIntervalSinceNow
+            guard remainingSeconds > 0 else {
+                return .failure(code: .unavailable, message: String(localized: "Requested pause duration elapsed before persistence finished.", bundle: L10n.bundle))
+            }
+            let effectiveMinutes = max(1, Int(ceil(remainingSeconds / 60.0)))
+            return .success(String(localized: "Capture paused for \(effectiveMinutes) minutes.", bundle: L10n.bundle))
+        } catch AutomationBlockedError.captureDisabled {
+            releasePauseLocks()
+            resumeIfPermitted()
+            return .failure(code: .invalidArgument, message: String(localized: "Capture is turned off in Winnel Settings.", bundle: L10n.bundle))
+        } catch let transition as RepositoryTransitionError {
+            releasePauseLocks()
+            apply(transition.snapshot)
+            if !(transition.cause is CancellationError) {
+                fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                return .failure(code: .storageFailed, message: String(localized: "Could not persist pause state.", bundle: L10n.bundle))
+            }
+            resumeIfPermitted()
+            if lifecycleSuspended || shuttingDown || recoveryMessage != nil || suspensionGeneration != startSuspGen {
+                return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot pause capture while suspended or in recovery.", bundle: L10n.bundle))
+            }
+            if captureResumeGeneration != expectedResumeGen || manualCaptureIntentGeneration != expectedManualIntentGen {
+                return .failure(code: .unavailable, message: String(localized: "Automation pause was superseded by a manual capture change.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation pause was revoked before completing.", bundle: L10n.bundle))
+        } catch is CancellationError {
+            releasePauseLocks()
+            resumeIfPermitted()
+            if lifecycleSuspended || shuttingDown || recoveryMessage != nil || suspensionGeneration != startSuspGen {
+                return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot pause capture while suspended or in recovery.", bundle: L10n.bundle))
+            }
+            if captureResumeGeneration != expectedResumeGen || manualCaptureIntentGeneration != expectedManualIntentGen {
+                return .failure(code: .unavailable, message: String(localized: "Automation pause was superseded by a manual capture change.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation pause was revoked before completing.", bundle: L10n.bundle))
+        } catch {
+            releasePauseLocks()
+            fail(error)
+            return .failure(code: .storageFailed, message: String(localized: "Could not persist pause state.", bundle: L10n.bundle))
+        }
+    }
+
+    /// Persists an unresolved protective pause restoration across lock, suspension, recovery retry,
+    /// or shutdown while preserving any newer explicit user capture control intent.
+    @discardableResult
+    private func executePendingPauseRestorationIfNeeded() async -> Result<Void, Error> {
+        if let existing = inFlightPauseRestorationTask {
+            await existing.value
+        }
+        guard let pending = pendingPauseRestoration else {
+            hasUnpersistedPauseRestoration = false
+            return .success(())
+        }
+        func isStillPending() -> Bool {
+            guard pendingPauseRestoration == pending else { return false }
+            let superseded = manualCaptureIntentGeneration != pending.manualIntentGen
+                || pendingUserDisableCaptureCount > 0
+                || pendingCaptureStopCount > 0
+                || (pendingSettingsTouchesCapture && pendingSettings != nil)
+            if superseded {
+                pendingPauseRestoration = nil
+                hasUnpersistedPauseRestoration = false
+                return false
+            }
+            return true
+        }
+        guard isStillPending() else { return .success(()) }
+        guard let repository, !editsLockedExcludingLock else {
+            hasUnpersistedPauseRestoration = true
+            explicitPause = true
+            monitor.pause()
+            return .failure(RepositoryWriteRefused())
+        }
+        var outcome: Result<Void, Error> = .success(())
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let restored = try await repository.mutate(isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.editsLockedExcludingLock
+                            && self.pendingPauseRestoration == pending
+                            && self.manualCaptureIntentGeneration == pending.manualIntentGen
+                            && self.pendingUserDisableCaptureCount == 0
+                            && self.pendingCaptureStopCount == 0
+                            && !(self.pendingSettingsTouchesCapture && self.pendingSettings != nil)
+                    }
+                }, { state in
+                    state.settings.capturePaused = pending.capturePaused
+                    state.settings.pauseUntil = pending.pauseUntil
+                })
+                self.apply(restored)
+                if restored.warning || restored.manifestDirSyncPending {
+                    if self.pendingPauseRestoration == pending {
+                        self.hasUnpersistedPauseRestoration = true
+                    }
+                    self.explicitPause = true
+                    self.monitor.pause()
+                    outcome = .failure(VaultError.manifestDirectorySyncFailed)
+                } else {
+                    if self.pendingPauseRestoration == pending {
+                        self.pendingPauseRestoration = nil
+                        self.hasUnpersistedPauseRestoration = false
+                    }
+                    self.explicitPause = pending.wasExplicitPause || (pending.capturePaused == true && pending.pauseUntil == nil)
+                    self.monitor.pause()
+                    outcome = .success(())
+                }
+            } catch is CancellationError {
+                _ = isStillPending()
+                outcome = .failure(CancellationError())
+            } catch {
+                if self.pendingPauseRestoration == pending {
+                    self.hasUnpersistedPauseRestoration = true
+                }
+                self.explicitPause = true
+                self.monitor.pause()
+                self.fail(error)
+                outcome = .failure(error)
+            }
+        }
+        inFlightPauseRestorationTask = task
+        await task.value
+        if inFlightPauseRestorationTask == task {
+            inFlightPauseRestorationTask = nil
+        }
+        return outcome
+    }
+
+    func automationResumeCapture(invocation: AutomationInvocationSnapshot? = nil) async -> AutomationOutcome {
+        let startControlGen = invocation?.controlGen ?? automationControlGeneration
+        let startAccessGen = invocation?.accessGen ?? accessGeneration
+        let startSuspGen = invocation?.suspensionGen ?? suspensionGeneration
+        guard (invocation?.controlAuthorizedAtReceipt ?? true),
+              effectiveAutomationControlAuthorized,
+              automationControlGeneration == startControlGen else {
+            return .failure(code: .consentDisabled, message: String(localized: "Capture Control automation is turned off in Winnel Settings › Privacy.", bundle: L10n.bundle))
+        }
+        guard !(invocation?.lockedAtReceipt ?? false), !isLibraryLocked else {
+            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before resuming capture via automation.", bundle: L10n.bundle))
+        }
+        guard (invocation?.libraryReadyAtReceipt ?? true),
+              (invocation?.recoveryClearAtReceipt ?? true),
+              !(invocation?.suspendedAtReceipt ?? false),
+              !(invocation?.shuttingDownAtReceipt ?? false),
+              libraryReady, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              accessGeneration == startAccessGen, suspensionGeneration == startSuspGen else {
+            return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot resume capture while suspended or in recovery.", bundle: L10n.bundle))
+        }
+        // Never allow automated Resume to race or cancel a pending user Turn Off / Pause,
+        // including a manual Pause/Turn Off that was already in flight or advanced captureControlGeneration at receipt.
+        guard !(invocation?.captureStopPendingAtReceipt ?? false),
+              (invocation.map { $0.captureControlGen == captureControlGeneration } ?? true),
+              pendingUserDisableCaptureCount == 0,
+              pendingCaptureStopCount == 0,
+              enforcementSettings.captureEnabled,
+              (pendingSettings?.captureEnabled ?? true),
+              !(pendingSettingsTouchesCapture && (pendingSettings?.capturePaused == true || pendingSettings?.pauseUntil != nil)) else {
+            return .failure(code: .invalidArgument, message: String(localized: "Capture is turned off or stopping in Winnel.", bundle: L10n.bundle))
+        }
+        // Idempotent fast path: if capture is already active and not paused, return success
+        // without advancing `captureControlGeneration` so an in-flight capture is never discarded.
+        if monitor.state == .active
+            && enforcementSettings.capturePaused != true
+            && enforcementSettings.pauseUntil == nil
+            && !explicitPause {
+            return .success(String(localized: "Capture is already active.", bundle: L10n.bundle))
+        }
+        guard let repository else {
+            return .failure(code: .unavailable, message: String(localized: "Winnel repository is unavailable.", bundle: L10n.bundle))
+        }
+        // Verify clipboard permission and screen state BEFORE mutating saved pause settings so a
+        // denied Resume never erases an active manual/timed pause.
+        guard monitor.currentPermissionStatus() == .allowed, !screenLocked, !screenLockProbe() else {
+            refreshClipboardAccessStatus()
+            return .failure(code: .unavailable, message: String(localized: "Clipboard permission or system state prevented resuming capture.", bundle: L10n.bundle))
+        }
+        // Observe the current `captureControlGeneration` without advancing it so queuing behind
+        // an unrelated capture-affecting settings edit never steals ownership of that edit's
+        // temporary monitor pause if this automation Resume is subsequently revoked or canceled.
+        let startGen = invocation?.captureControlGen ?? captureControlGeneration
+        let startManualIntentGen = manualCaptureIntentGeneration
+        let priorExplicitPause = explicitPause
+        let priorCapturePaused = enforcementSettings.capturePaused
+        let priorPauseUntil = enforcementSettings.pauseUntil
+        let hadPriorPause = priorExplicitPause || (priorCapturePaused == true) || (priorPauseUntil.map { $0 > nowProvider() } ?? false)
+        let restoredCapturePaused: Bool? = (priorPauseUntil != nil) ? priorCapturePaused : true
+        let restoredPauseUntil: Date? = priorPauseUntil
+
+        /// Persists any pending protective pause restoration across lifecycle suspension or Library
+        /// Lock using protective-stop authorization (preserving newer explicit user capture actions).
+        @discardableResult
+        @MainActor func runPendingPauseRestoration() async -> Result<Void, Error> {
+            await executePendingPauseRestorationIfNeeded()
+        }
+
+        /// Attempts to restore the prior pause state on disk after a post-commit resume failure
+        /// while distinguishing genuine newer user capture intent from lifecycle transitions
+        /// (sleep, screen lock, Library Lock, or recovery). Retains an unresolved obligation if
+        /// restoration cannot commit yet so recovery retry and shutdown never silently drop the pause.
+        @MainActor func compensateAfterPostCommitResumeFailure(
+            defaultCode: AutomationErrorCode,
+            defaultMessage: String
+        ) async -> AutomationOutcome {
+            guard hadPriorPause else {
+                return .failure(code: defaultCode, message: defaultMessage)
+            }
+            let noNewerUserIntent = self.manualCaptureIntentGeneration == startManualIntentGen
+                && self.pendingUserDisableCaptureCount == 0
+                && self.pendingCaptureStopCount == 0
+                && !(self.pendingSettingsTouchesCapture && self.pendingSettings != nil)
+            guard noNewerUserIntent else {
+                return .failure(code: defaultCode, message: defaultMessage)
+            }
+            self.pendingPauseRestoration = PendingPauseRestoration(
+                capturePaused: restoredCapturePaused,
+                pauseUntil: restoredPauseUntil,
+                wasExplicitPause: priorExplicitPause,
+                manualIntentGen: startManualIntentGen
+            )
+            self.hasUnpersistedPauseRestoration = true
+            self.explicitPause = true
+            self.monitor.pause()
+            switch await runPendingPauseRestoration() {
+            case .success:
+                return .failure(code: defaultCode, message: defaultMessage)
+            case .failure(let error):
+                if error is CancellationError {
+                    return .failure(code: defaultCode, message: defaultMessage)
+                }
+                return .failure(code: .storageFailed, message: String(localized: "Could not restore previous pause state after capture resume failed.", bundle: L10n.bundle))
+            }
+        }
+
+        @MainActor final class PermissionDenyFlag { var denied = false }
+        let denyFlag = PermissionDenyFlag()
+        do {
+            let snapshot = try await repository.mutate(isStillAuthorized: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    if self.monitor.currentPermissionStatus() != .allowed || self.screenLocked || self.screenLockProbe() {
+                        denyFlag.denied = true
+                        return false
+                    }
+                    return !self.isLibraryLocked
+                        && !self.editsLocked
+                        && !self.lifecycleSuspended
+                        && !self.shuttingDown
+                        && self.recoveryMessage == nil
+                        && self.pendingUserDisableCaptureCount == 0
+                        && self.pendingCaptureStopCount == 0
+                        && (self.pendingSettings?.captureEnabled ?? true)
+                        && !(self.pendingSettingsTouchesCapture && (self.pendingSettings?.capturePaused == true || self.pendingSettings?.pauseUntil != nil))
+                        && self.effectiveAutomationControlAuthorized
+                        && self.automationControlGeneration == startControlGen
+                        && self.captureControlGeneration == startGen
+                        && self.accessGeneration == startAccessGen
+                        && self.suspensionGeneration == startSuspGen
+                }
+            }) { state in
+                guard state.settings.captureEnabled else {
+                    throw AutomationBlockedError.captureDisabled
+                }
+                state.settings.pauseUntil = nil
+                state.settings.capturePaused = false
+            }
+            apply(snapshot)
+            if snapshot.warning {
+                return await compensateAfterPostCommitResumeFailure(
+                    defaultCode: .storageFailed,
+                    defaultMessage: String(localized: "Could not finish cleanup while resuming capture.", bundle: L10n.bundle)
+                )
+            }
+            guard startGen == captureControlGeneration,
+                  pendingUserDisableCaptureCount == 0,
+                  pendingCaptureStopCount == 0,
+                  enforcementSettings.captureEnabled,
+                  effectiveAutomationControlAuthorized,
+                  automationControlGeneration == startControlGen,
+                  accessGeneration == startAccessGen,
+                  suspensionGeneration == startSuspGen,
+                  !isLibraryLocked, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil else {
+                if isLibraryLocked {
+                    return await compensateAfterPostCommitResumeFailure(
+                        defaultCode: .libraryLocked,
+                        defaultMessage: String(localized: "Unlock Winnel before resuming capture via automation.", bundle: L10n.bundle)
+                    )
+                }
+                return await compensateAfterPostCommitResumeFailure(
+                    defaultCode: .consentDisabled,
+                    defaultMessage: String(localized: "Automation resume was revoked before completing.", bundle: L10n.bundle)
+                )
+            }
+            explicitPause = false
+            resumeIfPermitted()
+            guard monitor.state == .active else {
+                return await compensateAfterPostCommitResumeFailure(
+                    defaultCode: .unavailable,
+                    defaultMessage: String(localized: "Clipboard permission or system state prevented resuming capture.", bundle: L10n.bundle)
+                )
+            }
+            return .success(String(localized: "Capture resumed.", bundle: L10n.bundle))
+        } catch AutomationBlockedError.captureDisabled {
+            return .failure(code: .invalidArgument, message: String(localized: "Capture is turned off in Winnel Settings.", bundle: L10n.bundle))
+        } catch let transition as RepositoryTransitionError {
+            apply(transition.snapshot)
+            if !(transition.cause is CancellationError) {
+                fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                return .failure(code: .storageFailed, message: String(localized: "Could not persist resumed capture state.", bundle: L10n.bundle))
+            }
+            if denyFlag.denied {
+                refreshClipboardAccessStatus()
+                return .failure(code: .unavailable, message: String(localized: "Clipboard permission or system state prevented resuming capture.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation resume was revoked before completing.", bundle: L10n.bundle))
+        } catch is CancellationError {
+            if denyFlag.denied {
+                refreshClipboardAccessStatus()
+                return .failure(code: .unavailable, message: String(localized: "Clipboard permission or system state prevented resuming capture.", bundle: L10n.bundle))
+            }
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before resuming capture via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation resume was revoked before completing.", bundle: L10n.bundle))
+        } catch {
+            fail(error)
+            return .failure(code: .storageFailed, message: String(localized: "Could not persist resumed capture state.", bundle: L10n.bundle))
+        }
+    }
+
+    func automationSaveText(_ text: String, intoStackNamed stackName: String?, invocation: AutomationInvocationSnapshot? = nil) async -> AutomationOutcome {
+        let startWriteGen = invocation?.writeGen ?? automationWriteGeneration
+        let startAccessGen = invocation?.accessGen ?? accessGeneration
+        let startSuspGen = invocation?.suspensionGen ?? suspensionGeneration
+        let startMutGen = invocation?.mutationGen ?? mutationAuthorizationGeneration
+        guard (invocation?.writeAuthorizedAtReceipt ?? true),
+              effectiveAutomationWriteAuthorized,
+              automationWriteGeneration == startWriteGen else {
+            return .failure(code: .consentDisabled, message: String(localized: "Write automation is turned off in Winnel Settings › Privacy.", bundle: L10n.bundle))
+        }
+        guard !(invocation?.lockedAtReceipt ?? false), !isLibraryLocked else {
+            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before saving clips via automation.", bundle: L10n.bundle))
+        }
+        guard (invocation?.libraryReadyAtReceipt ?? true),
+              (invocation?.recoveryClearAtReceipt ?? true),
+              !(invocation?.suspendedAtReceipt ?? false),
+              !(invocation?.shuttingDownAtReceipt ?? false),
+              libraryReady, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              accessGeneration == startAccessGen, suspensionGeneration == startSuspGen, mutationAuthorizationGeneration == startMutGen else {
+            return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot save clips while suspended or in recovery.", bundle: L10n.bundle))
+        }
+        let captureLimit = min(max(1, enforcementSettings.captureByteLimit), CapturePolicy.maxByteLimit)
+        guard !text.isEmpty else {
+            return .failure(code: .invalidArgument, message: String(localized: "Cannot save empty text.", bundle: L10n.bundle))
+        }
+        guard text.utf8.count <= captureLimit else {
+            return .failure(code: .invalidArgument, message: String(localized: "Text exceeds Winnel's capture size limit.", bundle: L10n.bundle))
+        }
+        guard !automationSaveInFlight else {
+            return .failure(code: .rateLimited, message: String(localized: "Another automation save is already in progress.", bundle: L10n.bundle))
+        }
+        guard WinnelAutomationBridge.shared.checkAndRecordSaveRateLimit() else {
+            return .failure(code: .rateLimited, message: String(localized: "Automation save rate limit exceeded (30 per minute).", bundle: L10n.bundle))
+        }
+        automationSaveInFlight = true
+        defer { automationSaveInFlight = false }
+        let targetStackID: UUID?
+        let expectedStackExactName: String?
+        if let providedStackName = stackName {
+            guard providedStackName.utf8.count <= WinnelAutomationBridge.maxStackNameUTF8Bytes else {
+                return .failure(code: .invalidArgument, message: String(localized: "Stack name exceeds the 1,024-byte automation limit.", bundle: L10n.bundle))
+            }
+            let rawName = providedStackName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawName.isEmpty else {
+                return .failure(code: .invalidArgument, message: String(localized: "Stack name cannot be blank.", bundle: L10n.bundle))
+            }
+            let exactMatches = state.stacks.filter { $0.name == rawName }
+            if exactMatches.count > 1 {
+                return .failure(code: .invalidArgument, message: String(localized: "Multiple saved stacks share that exact name. Use a unique exact stack name.", bundle: L10n.bundle))
+            }
+            guard let found = exactMatches.first else {
+                return .failure(code: .notFound, message: String(localized: "No saved stack with that exact name was found.", bundle: L10n.bundle))
+            }
+            targetStackID = found.id
+            expectedStackExactName = rawName
+        } else {
+            targetStackID = nil
+            expectedStackExactName = nil
+        }
+        guard let repository else {
+            return .failure(code: .unavailable, message: String(localized: "Winnel repository is unavailable.", bundle: L10n.bundle))
+        }
+        enum SavePrepOutcome: Sendable {
+            case ready(ClipPayload)
+            case invalidText
+            case tooLarge
+            case secretMatched
+        }
+        let receiptSecret = invocation?.secretIgnoreAtReceipt
+        let prepOutcome: SavePrepOutcome = (try? await detachedContent {
+            guard !text.unicodeScalars.contains(where: { $0.value == 0 }) else {
+                return .invalidText
+            }
+            let built = ClipPayload(representations: [
+                PayloadRepresentation(type: "public.utf8-plain-text", data: Data(text.utf8))
+            ])
+            guard let size = CapturePolicy().serializedSize(built), size <= captureLimit else {
+                return .tooLarge
+            }
+            if let receiptSecret, receiptSecret.isActive, receiptSecret.matches(text) {
+                return .secretMatched
+            }
+            return .ready(built)
+        }) ?? .invalidText
+        guard effectiveAutomationWriteAuthorized,
+              automationWriteGeneration == startWriteGen,
+              !isLibraryLocked, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              accessGeneration == startAccessGen,
+              suspensionGeneration == startSuspGen,
+              mutationAuthorizationGeneration == startMutGen else {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before saving clips via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation save was revoked before completing.", bundle: L10n.bundle))
+        }
+        let payload: ClipPayload
+        switch prepOutcome {
+        case .ready(let built): payload = built
+        case .invalidText:
+            return .failure(code: .invalidArgument, message: String(localized: "Text is empty or contains invalid NUL characters.", bundle: L10n.bundle))
+        case .tooLarge:
+            return .failure(code: .invalidArgument, message: String(localized: "Text exceeds Winnel's capture size limit.", bundle: L10n.bundle))
+        case .secretMatched:
+            return .failure(code: .secretBlocked, message: String(localized: "Text matched an active privacy ignore rule and was not saved.", bundle: L10n.bundle))
+        }
+        var boundSecretConfig = currentSecretIgnoreConfiguration()
+        var secretRev = boundSecretConfig.revision
+        var secretRescans = 0
+        while true {
+            let secretConfig = currentSecretIgnoreConfiguration()
+            boundSecretConfig = secretConfig
+            secretRev = secretConfig.revision
+            if secretConfig.isActive {
+                let matched = (try? await detachedContent { secretConfig.matches(text) }) ?? true
+                guard effectiveAutomationWriteAuthorized,
+                      automationWriteGeneration == startWriteGen,
+                      !isLibraryLocked, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+                      accessGeneration == startAccessGen,
+                      suspensionGeneration == startSuspGen,
+                      mutationAuthorizationGeneration == startMutGen else {
+                    if isLibraryLocked {
+                        return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before saving clips via automation.", bundle: L10n.bundle))
+                    }
+                    return .failure(code: .consentDisabled, message: String(localized: "Automation save was revoked before completing.", bundle: L10n.bundle))
+                }
+                if matched {
+                    return .failure(code: .secretBlocked, message: String(localized: "Text matched an active privacy ignore rule and was not saved.", bundle: L10n.bundle))
+                }
+            }
+            if currentSecretIgnoreConfiguration().revision == secretRev { break }
+            secretRescans += 1
+            guard secretRescans <= 2 else {
+                return .failure(code: .secretBlocked, message: String(localized: "Privacy rules changed repeatedly while saving text. Try again.", bundle: L10n.bundle))
+            }
+        }
+        let verifiedSecretRev = secretRev
+        let verifiedSecretConfig = boundSecretConfig
+        let source = SourceApplication(bundleIdentifier: "org.madeordinary.winnel.automation", name: "Local Automation", confidence: .established)
+        let ids = queue?.retainedIDs ?? []
+        do {
+            let (snapshot, batchResult) = try await repository.insertExplicitBatch(
+                [.external(payload: payload, source: source)],
+                intoStackID: targetStackID,
+                expectedStackExactName: expectedStackExactName,
+                now: nil,
+                sessionIDs: ids,
+                additionalSecretIgnore: verifiedSecretConfig,
+                isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return !self.isLibraryLocked
+                            && !self.editsLocked
+                            && !self.lifecycleSuspended
+                            && !self.shuttingDown
+                            && self.recoveryMessage == nil
+                            && self.effectiveAutomationWriteAuthorized
+                            && self.automationWriteGeneration == startWriteGen
+                            && self.accessGeneration == startAccessGen
+                            && self.suspensionGeneration == startSuspGen
+                            && self.mutationAuthorizationGeneration == startMutGen
+                            && self.currentSecretIgnoreConfiguration().revision == verifiedSecretRev
+                    }
+                }
+            )
+            apply(snapshot)
+            if snapshot.warning {
+                return .failure(code: .storageFailed, message: String(localized: "Clip saved, but cleanup failed.", bundle: L10n.bundle))
+            }
+            guard effectiveAutomationWriteAuthorized,
+                  automationWriteGeneration == startWriteGen,
+                  !isLibraryLocked, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+                  accessGeneration == startAccessGen,
+                  suspensionGeneration == startSuspGen,
+                  mutationAuthorizationGeneration == startMutGen else {
+                // Persistence already succeeded; keep the clip ID private while warning the caller
+                // that the save already committed so blind retries will not create duplicate clips.
+                if isLibraryLocked {
+                    return .failure(code: .libraryLocked, message: String(localized: "Clip was saved, but Winnel locked before the clip ID could be returned. Do not retry blindly to avoid duplicates.", bundle: L10n.bundle))
+                }
+                return .failure(code: .consentDisabled, message: String(localized: "Clip was saved, but automation access changed before the clip ID could be returned. Do not retry blindly to avoid duplicates.", bundle: L10n.bundle))
+            }
+            guard let savedID = batchResult.insertedItemIDs.first else {
+                return .failure(code: .storageFailed, message: String(localized: "Clip could not be saved.", bundle: L10n.bundle))
+            }
+            return .success(savedID.uuidString)
+        } catch DropShelfError.secretMatched {
+            return .failure(code: .secretBlocked, message: String(localized: "Text matched an active privacy ignore rule and was not saved.", bundle: L10n.bundle))
+        } catch DropShelfError.emptyEntry {
+            return .failure(code: .invalidArgument, message: String(localized: "Text is empty or contains invalid NUL characters.", bundle: L10n.bundle))
+        } catch LibraryError.captureTooLarge {
+            return .failure(code: .invalidArgument, message: String(localized: "Text exceeds Winnel's capture size limit.", bundle: L10n.bundle))
+        } catch LibraryError.missingStack {
+            return .failure(code: .notFound, message: String(localized: "Target saved stack is no longer available or became ambiguous.", bundle: L10n.bundle))
+        } catch VaultError.storageLimit, LibraryError.savedStorageFull, LibraryError.manifestTooLarge {
+            return .failure(code: .storageFailed, message: String(localized: "Managed storage is full.", bundle: L10n.bundle))
+        } catch let transition as RepositoryTransitionError {
+            apply(transition.snapshot)
+            if !(transition.cause is CancellationError) {
+                fail(transition.cause, incompleteOperation: transition.incompleteOperation)
+                return .failure(code: .storageFailed, message: String(localized: "Storage error while saving clip.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation save was revoked before completing.", bundle: L10n.bundle))
+        } catch is CancellationError {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before saving clips via automation.", bundle: L10n.bundle))
+            }
+            if currentSecretIgnoreConfiguration().revision != verifiedSecretRev {
+                return .failure(code: .secretBlocked, message: String(localized: "Privacy rules changed before text could be saved. Try again.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation save was revoked before completing.", bundle: L10n.bundle))
+        } catch {
+            fail(error)
+            return .failure(code: .storageFailed, message: String(localized: "Could not save clip.", bundle: L10n.bundle))
+        }
+    }
+
+    func automationCopyLatestClip(invocation: AutomationInvocationSnapshot? = nil) async -> AutomationOutcome {
+        let startClipboardGen = invocation?.clipboardGen ?? automationClipboardGeneration
+        let startAccessGen = invocation?.accessGen ?? accessGeneration
+        let startSuspGen = invocation?.suspensionGen ?? suspensionGeneration
+        let startContentGen = invocation?.contentGen ?? contentGeneration
+        let expectedWriteChangeCount = invocation?.sampledClipboardChangeCount ?? pasteboardService.changeCount
+        guard (invocation?.clipboardAuthorizedAtReceipt ?? true),
+              effectiveAutomationClipboardAuthorized,
+              automationClipboardGeneration == startClipboardGen else {
+            return .failure(code: .consentDisabled, message: String(localized: "Clipboard automation is turned off in Winnel Settings › Privacy.", bundle: L10n.bundle))
+        }
+        guard !(invocation?.lockedAtReceipt ?? false), !isLibraryLocked else {
+            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before copying via automation.", bundle: L10n.bundle))
+        }
+        guard (invocation?.libraryReadyAtReceipt ?? true),
+              (invocation?.recoveryClearAtReceipt ?? true),
+              !(invocation?.suspendedAtReceipt ?? false),
+              !(invocation?.shuttingDownAtReceipt ?? false),
+              libraryReady, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              accessGeneration == startAccessGen, suspensionGeneration == startSuspGen, contentGeneration == startContentGen else {
+            return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot copy while suspended or in recovery.", bundle: L10n.bundle))
+        }
+        let eligibilityNow = nowProvider()
+        guard let latest = indexCache.allSorted.first(where: { isOrdinarilyEligibleStrict($0, at: eligibilityNow, savedIDs: indexCache.savedIDs) }),
+              let repository else {
+            return .failure(code: .notFound, message: String(localized: "No clips available to copy.", bundle: L10n.bundle))
+        }
+        let expectedOccurrence = latest.occurrenceToken
+        let token: Int
+        let explicitCancelGen: Int
+        var acquiredLocalSlot = false
+        if let inv = invocation {
+            guard inv.claimedClipboardAtReceipt, let receiptToken = inv.clipboardToken else {
+                return .failure(code: .consentDisabled, message: String(localized: "Clipboard automation was not authorized when the command arrived.", bundle: L10n.bundle))
+            }
+            token = receiptToken
+            explicitCancelGen = inv.explicitClipboardCancelGen
+            guard ownsClipboard(token), explicitClipboardCancellationGeneration == explicitCancelGen else {
+                return .failure(code: .consentDisabled, message: String(localized: "Automation copy was superseded before starting.", bundle: L10n.bundle))
+            }
+        } else {
+            // Check rate limit & single-flight BEFORE claiming the clipboard so rejected calls
+            // never cancel a foreground user copy or paste.
+            switch WinnelAutomationBridge.shared.tryAcquireClipboardSlot() {
+            case .acquired:
+                acquiredLocalSlot = true
+            case .inFlight:
+                return .failure(code: .rateLimited, message: String(localized: "Another clipboard automation command is already in progress.", bundle: L10n.bundle))
+            case .rateLimited:
+                return .failure(code: .rateLimited, message: String(localized: "Clipboard automation rate limit exceeded (60 per minute).", bundle: L10n.bundle))
+            }
+            cancelPendingClipboardAction()
+            token = claimClipboard()
+            explicitCancelGen = explicitClipboardCancellationGeneration
+        }
+        defer {
+            if acquiredLocalSlot { WinnelAutomationBridge.shared.releaseClipboardSlot() }
+        }
+        do {
+            guard let payload = try await repository.payloadIfLive(
+                latest.id,
+                requireOrdinarilyEligible: true,
+                isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        let live = self.state.items.first(where: { $0.id == latest.id })
+                        return self.ownsClipboard(token)
+                            && self.explicitClipboardCancellationGeneration == explicitCancelGen
+                            && self.effectiveAutomationClipboardAuthorized
+                            && self.automationClipboardGeneration == startClipboardGen
+                            && self.accessGeneration == startAccessGen
+                            && self.suspensionGeneration == startSuspGen
+                            && self.contentGeneration == startContentGen
+                            && live?.occurrenceToken == expectedOccurrence
+                            && (live.map { self.isOrdinarilyEligibleStrict($0) } ?? false)
+                            && !self.isLibraryLocked && !self.editsLocked && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil
+                    }
+                }
+            ) else {
+                return .failure(code: .notFound, message: String(localized: "Latest clip is no longer available.", bundle: L10n.bundle))
+            }
+            guard let validatedPayload = try await detachedContent({ PasteboardService.ValidatedOutboundPayload(payload: payload) }) else {
+                return .failure(code: .storageFailed, message: String(localized: "Could not write clip to clipboard.", bundle: L10n.bundle))
+            }
+            let liveBeforeWrite = state.items.first(where: { $0.id == latest.id })
+            guard ownsClipboard(token),
+                  explicitClipboardCancellationGeneration == explicitCancelGen,
+                  effectiveAutomationClipboardAuthorized,
+                  automationClipboardGeneration == startClipboardGen,
+                  accessGeneration == startAccessGen,
+                  suspensionGeneration == startSuspGen,
+                  contentGeneration == startContentGen,
+                  liveBeforeWrite?.occurrenceToken == expectedOccurrence,
+                  (liveBeforeWrite.map { isOrdinarilyEligibleStrict($0) } ?? false),
+                  !isLibraryLocked, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil else {
+                if isLibraryLocked {
+                    return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before copying via automation.", bundle: L10n.bundle))
+                }
+                if liveBeforeWrite == nil || liveBeforeWrite?.occurrenceToken != expectedOccurrence || !(liveBeforeWrite.map { isOrdinarilyEligibleStrict($0) } ?? false) {
+                    return .failure(code: .notFound, message: String(localized: "Latest clip is no longer available.", bundle: L10n.bundle))
+                }
+                return .failure(code: .consentDisabled, message: String(localized: "Automation copy was revoked before writing clipboard.", bundle: L10n.bundle))
+            }
+            guard pasteboardService.changeCount == expectedWriteChangeCount else {
+                return .failure(code: .unavailable, message: String(localized: "Clipboard changed before automation copy could complete.", bundle: L10n.bundle))
+            }
+            guard pasteboardService.writeIfChangeCountMatches(validatedPayload, expectedChangeCount: expectedWriteChangeCount) else {
+                if pasteboardService.changeCount != expectedWriteChangeCount {
+                    return .failure(code: .unavailable, message: String(localized: "Clipboard changed before automation copy could complete.", bundle: L10n.bundle))
+                }
+                return .failure(code: .storageFailed, message: String(localized: "Could not write clip to clipboard.", bundle: L10n.bundle))
+            }
+            markRecentlyCopied(latest.id)
+            return .success(latest.id.uuidString)
+        } catch is CancellationError {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before copying via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation copy was revoked before reading payload.", bundle: L10n.bundle))
+        } catch {
+            if Self.makesLibraryUnreadable(error) { fail(error) }
+            return .failure(code: .storageFailed, message: String(localized: "Could not read latest clip payload.", bundle: L10n.bundle))
+        }
+    }
+
+    func automationRunSnippet(named rawTitle: String, invocation: AutomationInvocationSnapshot? = nil) async -> AutomationOutcome {
+        let startClipboardGen = invocation?.clipboardGen ?? automationClipboardGeneration
+        let startAccessGen = invocation?.accessGen ?? accessGeneration
+        let startSuspGen = invocation?.suspensionGen ?? suspensionGeneration
+        let expectedWriteChangeCount = invocation?.sampledClipboardChangeCount ?? pasteboardService.changeCount
+        guard (invocation?.clipboardAuthorizedAtReceipt ?? true),
+              effectiveAutomationClipboardAuthorized,
+              automationClipboardGeneration == startClipboardGen else {
+            return .failure(code: .consentDisabled, message: String(localized: "Clipboard automation is turned off in Winnel Settings › Privacy.", bundle: L10n.bundle))
+        }
+        guard !(invocation?.lockedAtReceipt ?? false), !isLibraryLocked else {
+            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+        }
+        guard (invocation?.libraryReadyAtReceipt ?? true),
+              (invocation?.recoveryClearAtReceipt ?? true),
+              !(invocation?.suspendedAtReceipt ?? false),
+              !(invocation?.shuttingDownAtReceipt ?? false),
+              libraryReady, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              accessGeneration == startAccessGen, suspensionGeneration == startSuspGen else {
+            return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot run snippets while suspended or in recovery.", bundle: L10n.bundle))
+        }
+        guard rawTitle.utf8.count <= WinnelAutomationBridge.maxSnippetNameUTF8Bytes else {
+            return .failure(code: .invalidArgument, message: String(localized: "Snippet title exceeds the 1,024-byte automation limit.", bundle: L10n.bundle))
+        }
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(code: .invalidArgument, message: String(localized: "Expected a snippet title.", bundle: L10n.bundle))
+        }
+        let exactMatches = state.effectiveSnippets.filter { $0.title == trimmed }
+        if exactMatches.count > 1 {
+            return .failure(code: .invalidArgument, message: String(localized: "Multiple saved snippets share that exact title. Use a unique exact snippet title.", bundle: L10n.bundle))
+        }
+        guard let snippet = exactMatches.first, let repository else {
+            return .failure(code: .notFound, message: String(localized: "No saved snippet with that exact title was found.", bundle: L10n.bundle))
+        }
+        guard let tokens = try? SnippetRenderer.tokenize(snippet.body) else {
+            return .failure(code: .invalidArgument, message: String(localized: "Snippet template could not be parsed.", bundle: L10n.bundle))
+        }
+        if !SnippetRenderer.promptNames(in: tokens).isEmpty {
+            return .failure(code: .interactivePromptUnsupported, message: String(localized: "Snippets with interactive {{prompt:...}} placeholders cannot run headlessly via automation.", bundle: L10n.bundle))
+        }
+        let needsClipboard = tokens.contains(.clipboard)
+        // Use the receipt-time clipboard change count captured synchronously at the Apple Event
+        // boundary (or synchronously here for direct callers) so a copy arriving between command
+        // receipt and task execution can never be treated as the original input or overwritten.
+        let sampledInvocationChangeCount: Int? = needsClipboard ? expectedWriteChangeCount : nil
+        let token: Int
+        let explicitCancelGen: Int
+        var acquiredLocalSlot = false
+        if let inv = invocation {
+            guard inv.claimedClipboardAtReceipt, let receiptToken = inv.clipboardToken else {
+                return .failure(code: .consentDisabled, message: String(localized: "Clipboard automation was not authorized when the command arrived.", bundle: L10n.bundle))
+            }
+            token = receiptToken
+            explicitCancelGen = inv.explicitClipboardCancelGen
+            guard ownsClipboard(token), explicitClipboardCancellationGeneration == explicitCancelGen else {
+                return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was superseded before starting.", bundle: L10n.bundle))
+            }
+        } else {
+            switch WinnelAutomationBridge.shared.tryAcquireClipboardSlot() {
+            case .acquired:
+                acquiredLocalSlot = true
+            case .inFlight:
+                return .failure(code: .rateLimited, message: String(localized: "Another clipboard automation command is already in progress.", bundle: L10n.bundle))
+            case .rateLimited:
+                return .failure(code: .rateLimited, message: String(localized: "Clipboard automation rate limit exceeded (60 per minute).", bundle: L10n.bundle))
+            }
+            cancelPendingClipboardAction()
+            token = claimClipboard()
+            explicitCancelGen = explicitClipboardCancellationGeneration
+        }
+        defer {
+            if acquiredLocalSlot { WinnelAutomationBridge.shared.releaseClipboardSlot() }
+        }
+
+        func isAuthorized() -> Bool {
+            ownsClipboard(token)
+                && explicitClipboardCancellationGeneration == explicitCancelGen
+                && effectiveAutomationClipboardAuthorized
+                && automationClipboardGeneration == startClipboardGen
+                && accessGeneration == startAccessGen
+                && suspensionGeneration == startSuspGen
+                && !isLibraryLocked && !editsLocked && !lifecycleSuspended && !shuttingDown && recoveryMessage == nil
+        }
+
+        let initialLive = await repository.snippetMatchesInFIFO(
+            snippet,
+            requiringUniqueExactTitle: trimmed,
+            isStillAuthorized: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.ownsClipboard(token)
+                        && self.explicitClipboardCancellationGeneration == explicitCancelGen
+                        && self.effectiveAutomationClipboardAuthorized
+                        && self.automationClipboardGeneration == startClipboardGen
+                        && self.accessGeneration == startAccessGen
+                        && self.suspensionGeneration == startSuspGen
+                        && !self.isLibraryLocked && !self.editsLocked && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil
+                }
+            }
+        )
+        guard isAuthorized() else {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked before starting.", bundle: L10n.bundle))
+        }
+        guard initialLive else {
+            return .failure(code: .notFound, message: String(localized: "Snippet changed, became ambiguous, or was deleted before execution.", bundle: L10n.bundle))
+        }
+
+        let receiptExclusions = invocation?.excludedBundleIDsAtReceipt
+            ?? state.settings.excludedBundleIdentifiers.union(enforcementSettings.excludedBundleIdentifiers)
+        func effectiveSnippetExclusions() -> Set<String> {
+            receiptExclusions
+                .union(state.settings.excludedBundleIdentifiers)
+                .union(enforcementSettings.excludedBundleIdentifiers)
+        }
+        var clipboardText: String? = nil
+        var readChangeCount: Int? = nil
+        var secretPolicyRevAtRead: UInt64 = currentSecretIgnoreConfiguration().revision
+        if needsClipboard, let invocationChangeCount = sampledInvocationChangeCount {
+            if monitor.hasPendingRead && monitor.state == .active {
+                await monitor.waitForSettledProvenance(changeCount: invocationChangeCount)
+            }
+            guard isAuthorized() else {
+                if isLibraryLocked {
+                    return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+                }
+                return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked before reading clipboard.", bundle: L10n.bundle))
+            }
+            guard pasteboardService.changeCount == invocationChangeCount else {
+                return .failure(code: .unavailable, message: String(localized: "Clipboard changed before snippet could read it.", bundle: L10n.bundle))
+            }
+            guard monitor.permitsSnippetClipboard(changeCount: invocationChangeCount, currentExclusions: effectiveSnippetExclusions()) else {
+                return .failure(code: .secretBlocked, message: String(localized: "Current clipboard cannot be inserted into {{clipboard}} under active privacy rules.", bundle: L10n.bundle))
+            }
+            let readResult = await monitor.readPlainTextForSnippet(
+                expectedChangeCount: invocationChangeCount,
+                maxUTF8Bytes: SnippetRenderer.defaultMaxOutputUTF8Bytes
+            )
+            guard isAuthorized() else {
+                if isLibraryLocked {
+                    return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+                }
+                return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked while reading clipboard.", bundle: L10n.bundle))
+            }
+            switch readResult {
+            case let .text(value, count):
+                let secretConfig = currentSecretIgnoreConfiguration()
+                let receiptSecret = invocation?.secretIgnoreAtReceipt
+                secretPolicyRevAtRead = secretConfig.revision
+                if secretConfig.isActive || (receiptSecret?.isActive == true) {
+                    let matched = (try? await detachedContent {
+                        (secretConfig.isActive && secretConfig.matches(value))
+                            || (receiptSecret?.isActive == true && receiptSecret?.matches(value) == true)
+                    }) ?? true
+                    guard isAuthorized() else {
+                        if isLibraryLocked {
+                            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+                        }
+                        return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked before writing clipboard.", bundle: L10n.bundle))
+                    }
+                    if matched {
+                        return .failure(code: .secretBlocked, message: String(localized: "Current clipboard matched a privacy ignore rule and could not be substituted into the snippet.", bundle: L10n.bundle))
+                    }
+                }
+                clipboardText = value
+                readChangeCount = count
+            case .blockedMarker:
+                return .failure(code: .secretBlocked, message: String(localized: "Current clipboard is marked private or self-written.", bundle: L10n.bundle))
+            case .permissionDenied, .permissionRequired:
+                refreshClipboardAccessStatus()
+                return .failure(code: .unavailable, message: String(localized: "Clipboard access is unavailable for {{clipboard}}.", bundle: L10n.bundle))
+            case .oversized, .changed, .unavailable:
+                return .failure(code: .unavailable, message: String(localized: "Current clipboard plain text is unavailable for {{clipboard}}.", bundle: L10n.bundle))
+            }
+        }
+
+        let capturedClipboard = clipboardText
+        let now = Date()
+        let renderedPayload: PasteboardService.ValidatedOutboundPayload?
+        do {
+            renderedPayload = try await detachedContent {
+                let rendered = try SnippetRenderer.render(
+                    tokens: tokens,
+                    context: SnippetRenderContext(now: now, clipboardPlainText: capturedClipboard, promptValues: [:])
+                )
+                let built = ClipPayload(representations: [
+                    PayloadRepresentation(type: "public.utf8-plain-text", data: Data(rendered.utf8))
+                ])
+                return PasteboardService.ValidatedOutboundPayload(payload: built)
+            }
+        } catch {
+            return .failure(code: .invalidArgument, message: String(localized: "Snippet output exceeded the allowed size limit.", bundle: L10n.bundle))
+        }
+        guard isAuthorized() else {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked before writing clipboard.", bundle: L10n.bundle))
+        }
+        guard let validatedPayload = renderedPayload else {
+            return .failure(code: .invalidArgument, message: String(localized: "Snippet output exceeded the allowed size limit.", bundle: L10n.bundle))
+        }
+
+        // Converge against any Secret Ignore Policy changes BEFORE the final authoritative FIFO
+        // snippet check so ZERO suspension occurs between final validation and clipboard write.
+        if needsClipboard, let text = clipboardText {
+            var rescans = 0
+            while currentSecretIgnoreConfiguration().revision != secretPolicyRevAtRead {
+                guard rescans < 2 else {
+                    return .failure(code: .secretBlocked, message: String(localized: "Privacy rules changed repeatedly while running snippet. Try again.", bundle: L10n.bundle))
+                }
+                rescans += 1
+                let latestSecret = currentSecretIgnoreConfiguration()
+                secretPolicyRevAtRead = latestSecret.revision
+                if latestSecret.isActive {
+                    let matched = (try? await detachedContent { latestSecret.matches(text) }) ?? true
+                    guard isAuthorized() else {
+                        if isLibraryLocked {
+                            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+                        }
+                        return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked before writing clipboard.", bundle: L10n.bundle))
+                    }
+                    if matched {
+                        return .failure(code: .secretBlocked, message: String(localized: "Current clipboard matched a privacy ignore rule and could not be substituted into the snippet.", bundle: L10n.bundle))
+                    }
+                }
+            }
+        }
+        let verifiedSecretRev = secretPolicyRevAtRead
+
+        let stillLive = await repository.snippetMatchesInFIFO(
+            snippet,
+            requiringUniqueExactTitle: trimmed,
+            isStillAuthorized: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.ownsClipboard(token)
+                        && self.explicitClipboardCancellationGeneration == explicitCancelGen
+                        && self.effectiveAutomationClipboardAuthorized
+                        && self.automationClipboardGeneration == startClipboardGen
+                        && self.accessGeneration == startAccessGen
+                        && self.suspensionGeneration == startSuspGen
+                        && (!needsClipboard || self.currentSecretIgnoreConfiguration().revision == verifiedSecretRev)
+                        && !self.isLibraryLocked && !self.editsLocked && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil
+                }
+            }
+        )
+        guard isAuthorized() else {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before running snippets via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation snippet execution was revoked before writing clipboard.", bundle: L10n.bundle))
+        }
+        guard !needsClipboard || currentSecretIgnoreConfiguration().revision == verifiedSecretRev else {
+            return .failure(code: .secretBlocked, message: String(localized: "Privacy rules changed before snippet could write clipboard. Try again.", bundle: L10n.bundle))
+        }
+        guard stillLive else {
+            return .failure(code: .notFound, message: String(localized: "Snippet changed, became ambiguous, or was deleted before execution.", bundle: L10n.bundle))
+        }
+
+        if let expectedWriteCount = readChangeCount {
+            guard monitor.permitsSnippetClipboard(changeCount: expectedWriteCount, currentExclusions: effectiveSnippetExclusions()) else {
+                return .failure(code: .secretBlocked, message: String(localized: "Current clipboard cannot be inserted into {{clipboard}} under active privacy rules.", bundle: L10n.bundle))
+            }
+            switch pasteboardService.writeIfUnchanged(validatedPayload, expectedChangeCount: expectedWriteCount, permissionOverride: monitor.currentPermissionStatus()) {
+            case .written:
+                return .success(snippet.id.uuidString)
+            case .changed:
+                return .failure(code: .unavailable, message: String(localized: "Clipboard changed before snippet could be copied.", bundle: L10n.bundle))
+            case .blockedMarker:
+                return .failure(code: .secretBlocked, message: String(localized: "Current clipboard is marked private or self-written.", bundle: L10n.bundle))
+            case .permissionDenied, .permissionRequired:
+                refreshClipboardAccessStatus()
+                return .failure(code: .unavailable, message: String(localized: "Clipboard access is unavailable for {{clipboard}}.", bundle: L10n.bundle))
+            case .writeFailed:
+                return .failure(code: .storageFailed, message: String(localized: "Could not write rendered snippet to clipboard.", bundle: L10n.bundle))
+            }
+        } else {
+            guard pasteboardService.changeCount == expectedWriteChangeCount else {
+                return .failure(code: .unavailable, message: String(localized: "Clipboard changed before snippet could be copied.", bundle: L10n.bundle))
+            }
+            guard pasteboardService.writeIfChangeCountMatches(validatedPayload, expectedChangeCount: expectedWriteChangeCount) else {
+                if pasteboardService.changeCount != expectedWriteChangeCount {
+                    return .failure(code: .unavailable, message: String(localized: "Clipboard changed before snippet could be copied.", bundle: L10n.bundle))
+                }
+                return .failure(code: .storageFailed, message: String(localized: "Could not write rendered snippet to clipboard.", bundle: L10n.bundle))
+            }
+            return .success(snippet.id.uuidString)
+        }
+    }
+
+    func automationSearchClips(query: String, limit rawLimit: Int, invocation: AutomationInvocationSnapshot? = nil) async -> AutomationOutcome {
+        let startReadGen = invocation?.readGen ?? automationReadGeneration
+        let startAccessGen = invocation?.accessGen ?? accessGeneration
+        let startSuspGen = invocation?.suspensionGen ?? suspensionGeneration
+        let startContentGen = invocation?.contentGen ?? contentGeneration
+        guard (invocation?.readAuthorizedAtReceipt ?? true),
+              effectiveAutomationReadAuthorized,
+              automationReadGeneration == startReadGen else {
+            return .failure(code: .consentDisabled, message: String(localized: "Read automation is turned off in Winnel Settings › Privacy.", bundle: L10n.bundle))
+        }
+        guard !(invocation?.lockedAtReceipt ?? false), !isLibraryLocked else {
+            return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before searching via automation.", bundle: L10n.bundle))
+        }
+        guard (invocation?.libraryReadyAtReceipt ?? true),
+              (invocation?.recoveryClearAtReceipt ?? true),
+              !(invocation?.suspendedAtReceipt ?? false),
+              !(invocation?.shuttingDownAtReceipt ?? false),
+              libraryReady, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil,
+              accessGeneration == startAccessGen, suspensionGeneration == startSuspGen, contentGeneration == startContentGen else {
+            return .failure(code: .suspendedOrRecovery, message: String(localized: "Winnel cannot search while suspended or in recovery.", bundle: L10n.bundle))
+        }
+        guard query.utf8.count <= WinnelAutomationBridge.maxSearchQueryUTF8Bytes else {
+            return .failure(code: .invalidArgument, message: String(localized: "Search query exceeds the 1,024-byte automation limit.", bundle: L10n.bundle))
+        }
+        guard !automationSearchInFlight else {
+            return .failure(code: .rateLimited, message: String(localized: "Another automation search is already in progress.", bundle: L10n.bundle))
+        }
+        guard WinnelAutomationBridge.shared.checkAndRecordSearchRateLimit() else {
+            return .failure(code: .rateLimited, message: String(localized: "Automation search rate limit exceeded (60 per minute).", bundle: L10n.bundle))
+        }
+        guard let repository else {
+            return .failure(code: .unavailable, message: String(localized: "Winnel repository is unavailable.", bundle: L10n.bundle))
+        }
+        automationSearchInFlight = true
+        defer { automationSearchInFlight = false }
+        let limit = min(max(1, rawLimit), 50)
+        do {
+            let matches = try await repository.search(
+                query,
+                isStillAuthorized: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return false }
+                        return self.effectiveAutomationReadAuthorized
+                            && self.automationReadGeneration == startReadGen
+                            && self.accessGeneration == startAccessGen
+                            && self.suspensionGeneration == startSuspGen
+                            && self.contentGeneration == startContentGen
+                            && !self.isLibraryLocked && !self.editsLocked && !self.lifecycleSuspended && !self.shuttingDown && self.recoveryMessage == nil
+                    }
+                }
+            )
+            guard effectiveAutomationReadAuthorized,
+                  automationReadGeneration == startReadGen,
+                  accessGeneration == startAccessGen,
+                  suspensionGeneration == startSuspGen,
+                  contentGeneration == startContentGen,
+                  !isLibraryLocked, !editsLocked, !lifecycleSuspended, !shuttingDown, recoveryMessage == nil else {
+                if isLibraryLocked {
+                    return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before searching via automation.", bundle: L10n.bundle))
+                }
+                return .failure(code: .consentDisabled, message: String(localized: "Automation search was revoked before returning results.", bundle: L10n.bundle))
+            }
+            struct ResultRow: Encodable {
+                let id: String
+                let kind: String
+                let title: String?
+                let preview: String
+                let isPinned: Bool
+                let copiedAt: String
+            }
+            let formatter = ISO8601DateFormatter()
+            let projectNow = nowProvider()
+            // Require the clip to still be live in `indexCache.itemsByID` with matching occurrence
+            // and projected metadata (never falling back to an evicted clip or stale cached metadata
+            // when the repository has newer edits not yet applied to `indexCache`).
+            let eligibleMatches: [ClipboardItem] = matches.compactMap { match in
+                guard let live = indexCache.itemsByID[match.id],
+                      live.occurrenceToken == match.occurrenceToken,
+                      live.title == match.title,
+                      live.textPreview == match.textPreview,
+                      live.isPinned == match.isPinned,
+                      live.copiedAt == match.copiedAt,
+                      live.kind == match.kind,
+                      isOrdinarilyEligibleStrict(live, at: projectNow, savedIDs: indexCache.savedIDs) else {
+                    return nil
+                }
+                return live
+            }
+            let rows = eligibleMatches.prefix(limit).map { item in
+                ResultRow(
+                    id: item.id.uuidString,
+                    kind: item.kind.rawValue,
+                    title: item.title,
+                    preview: String(item.textPreview.prefix(240)),
+                    isPinned: item.isPinned,
+                    copiedAt: formatter.string(from: item.copiedAt)
+                )
+            }
+            let data = try JSONEncoder().encode(rows)
+            return .success(String(data: data, encoding: .utf8) ?? "[]")
+        } catch is CancellationError {
+            if isLibraryLocked {
+                return .failure(code: .libraryLocked, message: String(localized: "Unlock Winnel before searching via automation.", bundle: L10n.bundle))
+            }
+            return .failure(code: .consentDisabled, message: String(localized: "Automation search was revoked before reading results.", bundle: L10n.bundle))
+        } catch {
+            if Self.makesLibraryUnreadable(error) { fail(error) }
+            return .failure(code: .storageFailed, message: String(localized: "Search failed.", bundle: L10n.bundle))
+        }
+    }
+}
+
+/// Thread-safe delivery gate revoking in-flight outbound Drop Shelf drags immediately when
+/// the shelf clears, an entry is removed/purged, or Winnel locks/sleeps/enters recovery.
+final class DropShelfDragGate: @unchecked Sendable {
+    static let shared = DropShelfDragGate()
+    private final class HookBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: (@Sendable () -> Void)?
+        var value: (@Sendable () -> Void)? {
+            get { lock.withLock { handler } }
+            set { lock.withLock { handler = newValue } }
+        }
+    }
+    private static let testHookBox = HookBox()
+    /// Optional thread-safe test hook invoked between external representation conversion and
+    /// final authorization/delivery check in `DropShelfOutboundProviderBuilder`.
+    static var beforeExternalCompletionHook: (@Sendable () -> Void)? {
+        get { testHookBox.value }
+        set { testHookBox.value = newValue }
+    }
+    static func invokeBeforeExternalCompletionHookIfInstalled() {
+        testHookBox.value?()
+    }
+    private let lock = NSLock()
+    private var authorized = false
+    private var generation: UInt64 = 0
+    private var nowProvider: @Sendable () -> Date = { Date() }
+    /// Maps each authorized Drop Shelf entry ID to its optional retention expiry deadline
+    /// (`nil` = saved or external entry with no time expiry; non-nil = unsaved recent deadline).
+    private var entryDeadlines: [UUID: Date?] = [:]
+
+    func setNowProviderForTesting(_ provider: (@Sendable () -> Date)?) {
+        lock.withLock {
+            self.nowProvider = provider ?? { Date() }
+        }
+    }
+
+    func update(authorized: Bool, generation: UInt64, entryDeadlines: [UUID: Date?]) {
+        lock.withLock {
+            self.authorized = authorized
+            self.generation = generation
+            self.entryDeadlines = entryDeadlines
+        }
+    }
+
+    func update(authorized: Bool, generation: UInt64, entryIDs: Set<UUID>) {
+        var map: [UUID: Date?] = [:]
+        for id in entryIDs { map[id] = .some(nil) }
+        update(authorized: authorized, generation: generation, entryDeadlines: map)
+    }
+
+    private func isEntryLiveLocked(entryID: UUID, now: Date) -> Bool {
+        guard authorized, let deadlineOpt = entryDeadlines[entryID] else { return false }
+        if let deadline = deadlineOpt, now >= deadline { return false }
+        return true
+    }
+
+    func isAuthorized(entryID: UUID, generation expectedGen: UInt64, now: Date? = nil) -> Bool {
+        lock.withLock {
+            let checkNow = now ?? nowProvider()
+            return generation == expectedGen && isEntryLiveLocked(entryID: entryID, now: checkNow)
+        }
+    }
+
+    func isEntryAuthorized(entryID: UUID, now: Date? = nil) -> Bool {
+        lock.withLock {
+            let checkNow = now ?? nowProvider()
+            return isEntryLiveLocked(entryID: entryID, now: checkNow)
+        }
+    }
+
+    /// Rechecks BOTH library access (including occurrence & live retention deadline for
+    /// library-backed entries) and Drop Shelf entry authorization atomically right before
+    /// delivering outbound drag bytes, passing empty `Data()` if revoked or expired.
+    func deliverIfAuthorized(
+        accessGeneration: UInt64,
+        entryID: UUID,
+        libraryItemID: UUID? = nil,
+        libraryOccurrence: ItemOccurrence? = nil,
+        data: Data,
+        now: Date? = nil,
+        completion: (Data?, Error?) -> Void
+    ) {
+        let payload: Data = lock.withLock {
+            let checkNow = now ?? nowProvider()
+            guard isEntryLiveLocked(entryID: entryID, now: checkNow) else { return Data() }
+            if let libraryItemID {
+                guard WinnelItemDragID.AccessGate.shared.isAuthorized(
+                    for: accessGeneration,
+                    itemID: libraryItemID,
+                    occurrence: libraryOccurrence
+                ) else {
+                    return Data()
+                }
+            } else {
+                guard WinnelItemDragID.AccessGate.shared.isAuthorized(for: accessGeneration) else {
+                    return Data()
+                }
+            }
+            return data
+        }
+        completion(payload, nil)
     }
 }

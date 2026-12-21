@@ -53,48 +53,98 @@ import WinnelCore
     }
 }
 
-/// Process-local opaque drag payload transferring a clip's UUID plus an in-memory per-launch
-/// nonce and live access generation for internal stack filing/reordering, plus OPTIONAL pure
-/// in-memory UTF-8 text/URL export for complete (non-truncated) text/URL clips. Revalidates the
-/// active access generation at delivery time so a drag begun before Library Lock delivers empty
-/// bytes if dropped after lock. Never writes plaintext temp files to disk and never exports images
-/// or file references externally.
+/// Compact bounded internal drag identifier transferred under `org.madeordinary.winnel.item-drag-id`.
+/// Contains ONLY identity, occurrence, process token, and access generation (never multi-megabyte
+/// outbound text or URL payloads), allowing receivers to bound bytes strictly before JSON decoding.
+struct WinnelInternalDragToken: Codable, Equatable, Sendable {
+    static let maxEncodedBytes = 2_048
+    let itemID: UUID
+    let occurrence: ItemOccurrence?
+    let token: UUID
+    let accessGeneration: UInt64
+
+    var isValidLocalDrag: Bool {
+        token == WinnelItemDragID.processToken
+            && WinnelItemDragID.AccessGate.shared.isAuthorized(for: accessGeneration, itemID: itemID, occurrence: occurrence)
+    }
+}
+
+/// Process-local drag payload with an in-memory per-launch nonce so external apps cannot forge
+/// internal stack reorder drags, plus an access-generation-gated outbound text/URL representation
+/// that fails closed if the library locks mid-drag. Never writes plaintext temp files to disk and
+/// never exports images or file references externally.
 struct WinnelItemDragID: Codable, Hashable, Transferable, Sendable {
     static let processToken = UUID()
     static let dragContentType = UTType(exportedAs: "org.madeordinary.winnel.item-drag-id", conformingTo: .data)
 
-    /// Thread-safe process-wide gate updated by `AppModel` whenever the library locks/unlocks,
-    /// allowing `Transferable` export closures (which run off `@MainActor`) to fail closed.
+    /// Thread-safe process-wide gate updated by `AppModel` whenever the library locks, suspends,
+    /// shuts down, or updates live items/retention, allowing `Transferable` export closures (which
+    /// run off `@MainActor`) to fail closed on lock, suspension, deletion, mutation, or expiry.
     final class AccessGate: @unchecked Sendable {
         static let shared = AccessGate()
         private let lock = NSLock()
         private var currentGeneration: UInt64 = 1
         private var isUnlocked: Bool = true
+        private var liveItemsByID: [UUID: (occurrence: ItemOccurrence, expiresAt: Date?)]? = nil
+        private var nowProvider: @Sendable () -> Date = { Date() }
+
+        func setNowProviderForTesting(_ provider: (@Sendable () -> Date)?) {
+            lock.withLock {
+                self.nowProvider = provider ?? { Date() }
+            }
+        }
 
         func update(unlocked: Bool, generation: UInt64) {
             lock.withLock {
                 self.isUnlocked = unlocked
                 self.currentGeneration = generation
+                if !unlocked {
+                    self.liveItemsByID = nil
+                }
             }
         }
 
+        func updateLiveItems(_ items: [UUID: (occurrence: ItemOccurrence, expiresAt: Date?)]) {
+            lock.withLock {
+                self.liveItemsByID = items
+            }
+        }
+
+        static let deniedGenerationSentinel: UInt64 = .max
+
         func isAuthorized(for generation: UInt64) -> Bool {
             lock.withLock {
+                guard generation != Self.deniedGenerationSentinel else { return false }
                 // `generation == 0` is used only by explicit unit-test fixtures that do not bind a session.
                 if generation == 0 { return isUnlocked }
                 return isUnlocked && currentGeneration == generation
             }
         }
+
+        func isAuthorized(for generation: UInt64, itemID: UUID, occurrence: ItemOccurrence?) -> Bool {
+            lock.withLock {
+                guard generation != Self.deniedGenerationSentinel else { return false }
+                if generation == 0 { return isUnlocked }
+                guard isUnlocked && currentGeneration == generation else { return false }
+                guard let liveItemsByID else { return false }
+                guard let entry = liveItemsByID[itemID] else { return false }
+                if let occurrence, entry.occurrence != occurrence { return false }
+                if let expiresAt = entry.expiresAt, nowProvider() >= expiresAt { return false }
+                return true
+            }
+        }
     }
 
     let itemID: UUID
+    let occurrence: ItemOccurrence?
     let token: UUID
     let accessGeneration: UInt64
     let outboundUTF8: Data?
     let outboundURLData: Data?
 
-    init(itemID: UUID, token: UUID = Self.processToken, accessGeneration: UInt64 = 0, outboundUTF8: Data? = nil, outboundURLData: Data? = nil) {
+    init(itemID: UUID, occurrence: ItemOccurrence? = nil, token: UUID = Self.processToken, accessGeneration: UInt64 = 0, outboundUTF8: Data? = nil, outboundURLData: Data? = nil) {
         self.itemID = itemID
+        self.occurrence = occurrence
         self.token = token
         self.accessGeneration = accessGeneration
         self.outboundUTF8 = outboundUTF8
@@ -103,6 +153,7 @@ struct WinnelItemDragID: Codable, Hashable, Transferable, Sendable {
 
     init(item: ClipboardItem, accessGeneration: UInt64 = 0, fullText: String? = nil, canonicalPlainText: String? = nil, explicitURL: String? = nil) {
         self.itemID = item.id
+        self.occurrence = item.occurrenceToken
         self.token = Self.processToken
         self.accessGeneration = accessGeneration
         switch item.kind {
@@ -145,28 +196,49 @@ struct WinnelItemDragID: Codable, Hashable, Transferable, Sendable {
         }
     }
 
-    var isValidLocalDrag: Bool { token == Self.processToken && AccessGate.shared.isAuthorized(for: accessGeneration) }
+    var internalToken: WinnelInternalDragToken {
+        WinnelInternalDragToken(itemID: itemID, occurrence: occurrence, token: token, accessGeneration: accessGeneration)
+    }
+
+    var isValidLocalDrag: Bool {
+        token == Self.processToken && AccessGate.shared.isAuthorized(for: accessGeneration, itemID: itemID, occurrence: occurrence)
+    }
 
     func authorizedOutboundURLData() -> Data {
-        guard AccessGate.shared.isAuthorized(for: accessGeneration), let data = outboundURLData else { return Data() }
+        guard AccessGate.shared.isAuthorized(for: accessGeneration, itemID: itemID, occurrence: occurrence),
+              let data = outboundURLData else { return Data() }
         return data
     }
 
     func authorizedOutboundUTF8Data() -> Data {
-        guard AccessGate.shared.isAuthorized(for: accessGeneration), let data = outboundUTF8 else { return Data() }
+        guard AccessGate.shared.isAuthorized(for: accessGeneration, itemID: itemID, occurrence: occurrence),
+              let data = outboundUTF8 else { return Data() }
         return data
     }
 
     static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: Self.dragContentType)
-            .visibility(.ownProcess)
+        DataRepresentation(contentType: Self.dragContentType) { payload in
+            try JSONEncoder().encode(payload.internalToken)
+        } importing: { data in
+            guard data.count <= WinnelInternalDragToken.maxEncodedBytes else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            let decoded = try JSONDecoder().decode(WinnelInternalDragToken.self, from: data)
+            return WinnelItemDragID(
+                itemID: decoded.itemID,
+                occurrence: decoded.occurrence,
+                token: decoded.token,
+                accessGeneration: decoded.accessGeneration
+            )
+        }
+        .visibility(.ownProcess)
         DataRepresentation(exportedContentType: .url) { payload in
             payload.authorizedOutboundURLData()
         }
-        .exportingCondition { $0.outboundURLData != nil && AccessGate.shared.isAuthorized(for: $0.accessGeneration) }
+        .exportingCondition { $0.outboundURLData != nil && AccessGate.shared.isAuthorized(for: $0.accessGeneration, itemID: $0.itemID, occurrence: $0.occurrence) }
         DataRepresentation(exportedContentType: .utf8PlainText) { payload in
             payload.authorizedOutboundUTF8Data()
         }
-        .exportingCondition { $0.outboundUTF8 != nil && AccessGate.shared.isAuthorized(for: $0.accessGeneration) }
+        .exportingCondition { $0.outboundUTF8 != nil && AccessGate.shared.isAuthorized(for: $0.accessGeneration, itemID: $0.itemID, occurrence: $0.occurrence) }
     }
 }

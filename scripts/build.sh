@@ -37,6 +37,7 @@ for product in Winnel WinnelFixture; do
   update_keys=""
   if [ "$product" = Winnel ]; then
     /usr/bin/ditto "$bin_path/Winnel_WinnelApp.bundle" "$app_path/Contents/Resources/Winnel_WinnelApp.bundle"
+    cp "$PWD/packaging/automation/Winnel.sdef" "$app_path/Contents/Resources/Winnel.sdef"
     # Sparkle (MIT) for optional, user-confirmed updates. Winnel is not sandboxed, so the
     # framework's sandbox-only XPC services are left out. ditto keeps the framework symlinks.
     # SwiftPM names the artifacts folder after the checkout, so find Sparkle wherever it is.
@@ -52,7 +53,9 @@ for product in Winnel WinnelFixture; do
     for helper in "$framework/Versions/B/Autoupdate" "$framework/Versions/B/Updater.app" "$framework"; do
       /usr/bin/codesign --force --sign - "$helper"
     done
-    update_keys="<key>SUFeedURL</key><string>https://github.com/madeordinary/winnel/releases/latest/download/appcast.xml</string>
+    update_keys="<key>NSAppleScriptEnabled</key><true/>
+<key>OSAScriptingDefinition</key><string>Winnel.sdef</string>
+<key>SUFeedURL</key><string>https://github.com/madeordinary/winnel/releases/latest/download/appcast.xml</string>
 <key>SUPublicEDKey</key><string>$sparkle_public_key</string>
 <key>SURequireSignedFeed</key><true/>
 <key>SUVerifyUpdateBeforeExtraction</key><true/>
@@ -90,6 +93,10 @@ for product in Winnel WinnelFixture; do
 <key>UTExportedTypeDeclarations</key><array><dict>
   <key>UTTypeIdentifier</key><string>org.madeordinary.winnel.item-drag-id</string>
   <key>UTTypeDescription</key><string>Winnel Internal Item Drag Identifier</string>
+  <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+</dict><dict>
+  <key>UTTypeIdentifier</key><string>org.madeordinary.winnel.shelf-reorder</string>
+  <key>UTTypeDescription</key><string>Winnel Internal Drop Shelf Reorder Identifier</string>
   <key>UTTypeConformsTo</key><array><string>public.data</string></array>
 </dict></array>
 $update_keys

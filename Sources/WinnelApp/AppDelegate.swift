@@ -19,6 +19,7 @@ final class PalettePanel: NSPanel {
     private let shortcuts = ShortcutRegistry()
     private let feedback = FeedbackHUD()
     private lazy var queueHUD = QueueHUD(model: model)
+    private lazy var dropShelfController = DropShelfController(model: model)
     /// Unavailable in fixture modes, which run the real bundle with synthetic data: there the Sparkle
     /// controller is never created.
     private lazy var updater: Updater = {
@@ -30,6 +31,7 @@ final class PalettePanel: NSPanel {
     private var localKeys: Any?
     private var localActivityMonitor: Any?
     private var quitting = false
+    private var terminationConfirmed = false
     private var recoveryPresented = false
     private var placingPalette = false
     private var pendingShortcutReconcile = false
@@ -38,6 +40,19 @@ final class PalettePanel: NSPanel {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = makeMainMenu()
+        WinnelAutomationBridge.shared.model = model
+        model.onShowDropShelf = { [weak self] in self?.dropShelfController.show() }
+        model.onHideDropShelf = { [weak self] in self?.dropShelfController.hide() }
+        model.onObscureForShutdown = { [weak self] in
+            guard let self else { return }
+            self.dismissPalette(cancelPendingCopy: false)
+            self.library?.orderOut(nil)
+            self.settings?.orderOut(nil)
+            self.onboarding?.orderOut(nil)
+            self.feedback.hide()
+            self.queueHUD.hide()
+            self.dropShelfController.hide()
+        }
         model.onDismissPalette = { [weak self] in self?.dismissPalette(cancelPendingCopy: false) }
         // The palette opens before setup hides, so Winnel is never left without a visible window.
         model.onDismissOnboarding = { [weak self] in self?.showPalette(); self?.onboarding?.orderOut(nil) }
@@ -48,9 +63,13 @@ final class PalettePanel: NSPanel {
         model.$lifecycleSuspended.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshMenu(); self?.refreshQueueHUD() }.store(in: &subscriptions)
         model.$isLibraryLocked.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] locked in
             guard let self else { return }
-            if locked {
+            // `onLockStateChanged` already dismisses sheets synchronously on every real lock.
+            // Skip the delayed Combine tick while `quitting == true` so locking immediately before
+            // showing the unpersisted-opt-out quit alert cannot asynchronously abort that alert.
+            if locked && !self.quitting {
                 self.feedback.hide()
                 self.queueHUD.hide()
+                self.dropShelfController.hide()
                 self.onboarding?.orderOut(nil)
                 self.dismissAttachedSheetsOnLock()
             }
@@ -62,12 +81,15 @@ final class PalettePanel: NSPanel {
             if locked {
                 self.feedback.hide()
                 self.queueHUD.hide()
+                self.dropShelfController.hide()
                 self.onboarding?.orderOut(nil)
                 self.dismissAttachedSheetsOnLock()
                 self.shortcuts.mode = .active
                 self.pendingShortcutReconcile = false
-                self.configureShortcuts(revokeProvisionalOnFailure: true)
-            } else {
+                if !self.quitting {
+                    self.configureShortcuts(revokeProvisionalOnFailure: true)
+                }
+            } else if !self.quitting {
                 self.configureShortcuts(revokeProvisionalOnFailure: true)
             }
             self.refreshMenu()
@@ -87,7 +109,7 @@ final class PalettePanel: NSPanel {
                 self.recoveryPresented = false
                 Task { @MainActor [weak self] in
                     await Task.yield()
-                    guard let self, self.model.recoveryMessage == nil, !self.model.state.settings.onboardingComplete else { return }
+                    guard let self, !self.quitting, !self.model.isShuttingDown, self.model.recoveryMessage == nil, !self.model.state.settings.onboardingComplete else { return }
                     self.dismissPalette(); self.showOnboarding()
                 }
                 return
@@ -95,7 +117,7 @@ final class PalettePanel: NSPanel {
             self.recoveryPresented = true
             Task { @MainActor [weak self] in
                 await Task.yield()
-                guard let self, self.model.recoveryMessage != nil else { return }
+                guard let self, !self.quitting, !self.model.isShuttingDown, self.model.recoveryMessage != nil else { return }
                 self.showPalette()
                 self.onboarding?.orderOut(nil)
             }
@@ -342,7 +364,7 @@ final class PalettePanel: NSPanel {
     /// Dismisses open attached sheets and application-modal export previews when Full Library Lock engages.
     private func dismissAttachedSheetsOnLock() {
         model.dismissActiveExportModal(includeAnyActiveModal: true)
-        for window in [panel, library, settings, onboarding].compactMap({ $0 }) {
+        for window in [panel, library, settings, onboarding, dropShelfController.window].compactMap({ $0 }) {
             if let sheet = window.attachedSheet {
                 window.endSheet(sheet, returnCode: .cancel)
             }
@@ -361,6 +383,9 @@ final class PalettePanel: NSPanel {
                 add(String(localized: "Open Recovery…", bundle: L10n.bundle), action: #selector(openRecoveryFromMenu), to: menu, symbol: "exclamationmark.triangle")
             } else {
                 info(String(localized: "Winnel is locked", bundle: L10n.bundle), to: menu)
+                if model.hasUnpersistedAutomationOptOut {
+                    info(String(localized: "Automation opt-out pending disk save — unlock to finish", bundle: L10n.bundle), to: menu)
+                }
                 menu.addItem(.separator())
                 let unlockItem = add(String(localized: "Unlock Winnel…", bundle: L10n.bundle), action: #selector(unlockFromMenu), to: menu, symbol: "lock.open")
                 unlockItem.isEnabled = model.libraryReady && model.accessState != .authenticating
@@ -392,6 +417,12 @@ final class PalettePanel: NSPanel {
         // Status-bar menu equivalents apply only while the status menu itself is open, never during Settings test mode.
         _ = addShortcutItem(String(localized: "Open Winnel", bundle: L10n.bundle), spec: model.activePaletteSpec, action: #selector(openPalette), to: menu, symbol: "magnifyingglass")
         add(String(localized: "Saved Stacks…", bundle: L10n.bundle), action: #selector(openLibrary), to: menu, symbol: "square.stack")
+        if model.effectiveDropShelfEnabled && !model.isShuttingDown {
+            let shelfTitle = model.dropShelf.isEmpty
+                ? String(localized: "Drop Shelf…", bundle: L10n.bundle)
+                : String(localized: "Drop Shelf (\(model.dropShelf.entries.count))…", bundle: L10n.bundle)
+            add(shelfTitle, action: #selector(toggleDropShelfFromMenu), to: menu, symbol: "tray.and.arrow.down")
+        }
         menu.addItem(.separator())
         if model.lifecycleSuspended { add(String(localized: "Resume After Lock or Sleep", bundle: L10n.bundle), action: #selector(resumeFromSuspension), to: menu, symbol: "play.fill") }
         if !model.state.settings.captureEnabled {
@@ -432,6 +463,7 @@ final class PalettePanel: NSPanel {
     }
     @objc private func lockFromMenu() { model.lockLibrary() }
     @objc private func unlockFromMenu() {
+        guard !quitting, !model.isShuttingDown else { return }
         showPalette()
         Task { await model.unlockLibrary() }
     }
@@ -472,6 +504,7 @@ final class PalettePanel: NSPanel {
     @objc private func queueCancel() { model.cancelQueue() }
     @objc private func openPalette() { showPalette() }
     @objc private func openRecoveryFromMenu() { showPalette() }
+    @objc private func toggleDropShelfFromMenu() { dropShelfController.toggle() }
     @objc private func openSetup() { showOnboarding() }
     @objc private func openLibrary() { showLibrary() }
     @objc private func openSettings() { showSettings() }
@@ -480,10 +513,11 @@ final class PalettePanel: NSPanel {
     @objc private func quit() { NSApp.terminate(nil) }
     /// The Open shortcut closes a palette the user is looking at, like Spotlight.
     private func togglePalette() {
+        guard !quitting, !model.isShuttingDown else { return }
         if let panel, panel.isVisible, panel.isOnActiveSpace, panel.isKeyWindow, panel.attachedSheet == nil { dismissPalette() } else { showPalette() }
     }
     @discardableResult func showPalette() -> Bool {
-        guard NSApp.modalWindow == nil else { return false }
+        guard !quitting, !model.isShuttingDown, NSApp.modalWindow == nil else { return false }
         model.monitor.pollNow()
         // Only a fresh opening captures a paste target and starts a new session. Re-focusing an
         // already-visible palette keeps the original captured target, query and selection intact.
@@ -579,6 +613,7 @@ final class PalettePanel: NSPanel {
         if let monitor = clickAwayMonitor { NSEvent.removeMonitor(monitor); clickAwayMonitor = nil }
     }
     func showLibrary() {
+        guard !quitting, !model.isShuttingDown else { return }
         dismissPalette()
         if library == nil {
             let window = makeWindow(title: String(localized: "Saved Stacks", bundle: L10n.bundle), size: .init(width: 1100, height: 700), view: LibraryView(model: model), bridgesToolbar: true)
@@ -589,6 +624,7 @@ final class PalettePanel: NSPanel {
         present(library)
     }
     func showSettings(_ section: SettingsSection? = nil) {
+        guard !quitting, !model.isShuttingDown else { return }
         dismissPalette()
         if settings == nil { settings = makeSettingsWindow() }
         if let section, let tabs = settings?.contentViewController as? NSTabViewController, let index = SettingsSection.allCases.firstIndex(of: section) { tabs.selectedTabViewItemIndex = index }
@@ -612,6 +648,7 @@ final class PalettePanel: NSPanel {
         return false
     }
     private func handleReopen() {
+        guard !quitting, !model.isShuttingDown else { return }
         // A sheet or dialog in progress in the palette comes first and stays in front.
         if let panel, panel.isVisible, panel.attachedSheet != nil || NSApp.modalWindow != nil { showPalette(); return }
         if model.recoveryMessage != nil { showPalette() }
@@ -645,6 +682,7 @@ final class PalettePanel: NSPanel {
         return window
     }
     func showOnboarding() {
+        guard !quitting, !model.isShuttingDown else { return }
         guard !model.isLibraryLocked else { showPalette(); return }
         dismissPaletteUnlessBusy()
         if onboarding == nil { onboarding = makeWindow(title: String(localized: "Welcome to Winnel", bundle: L10n.bundle), size: .init(width: 580, height: 680), view: OnboardingView(model: model)) }
@@ -705,20 +743,76 @@ final class PalettePanel: NSPanel {
             }
         })
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.queueHUD.hide(); self?.refreshMenu() } })
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(); self?.dismissPalette(); self?.feedback.hide(); self?.queueHUD.hide(); self?.dropShelfController.hide(); self?.refreshMenu() } })
         }
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.resumeAfterWake(); self?.refreshMenu(); self?.refreshQueueHUD() } })
         }
-        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(screenLocked: true); self?.dismissPalette(); self?.feedback.hide(); self?.queueHUD.hide() } })
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleLifecycleSuspension(screenLocked: true); self?.dismissPalette(); self?.feedback.hide(); self?.queueHUD.hide(); self?.dropShelfController.hide() } })
         observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.model.handleScreenUnlocked(); self?.refreshMenu(); self?.refreshQueueHUD() } })
     }
+    /// Explicitly requires `.alertSecondButtonReturn` ("Quit Anyway") to finalize quit when an
+    /// automation opt-out could not be persisted; Cancel, Escape, and `NSApp.abortModal()` (for
+    /// example if Library Lock engages while the alert is up) all cancel termination safely.
+    static func shouldFinalizeQuitAfterUnpersistedOptOut(response: NSApplication.ModalResponse) -> Bool {
+        response == .alertSecondButtonReturn
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateNow }; quitting = true
+        if terminationConfirmed { return .terminateNow }
+        // Reject duplicate termination requests cleanly while the active shutdown/confirmation cycle
+        // owns the single `.terminateLater` reply (avoiding unmatched nested `.terminateLater` replies).
+        if quitting { return .terminateCancel }
+        quitting = true
         stopWatchingForClickAway()
-        if let localKeys { NSEvent.removeMonitor(localKeys); self.localKeys = nil }
-        if let localActivityMonitor { NSEvent.removeMonitor(localActivityMonitor); self.localActivityMonitor = nil }
-        shortcuts.shutdown(); feedback.hide(); queueHUD.hide()
-        Task { await model.shutdown(); NSApp.reply(toApplicationShouldTerminate: true) }; return .terminateLater
+        // Unregister active hot keys while keeping the Carbon event handler intact so Cancel Quit
+        // can cleanly restore working global shortcuts without losing event delivery.
+        shortcuts.unregister(); feedback.hide(); queueHUD.hide(); dropShelfController.hide()
+        Task {
+            await model.shutdown()
+            if model.shutdownNeedsQuitConfirmation {
+                if model.fixtureMode {
+                    await model.finalizeShutdownAfterUserConfirmedQuit()
+                } else {
+                    // Hide content-bearing windows while the quit confirmation alert is modal so
+                    // expired clips cannot remain visible behind the alert when Library Lock is off.
+                    dismissPalette(cancelPendingCopy: false)
+                    library?.orderOut(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    if model.hasUnpersistedAutomationOptOut {
+                        alert.messageText = String(localized: "Automation opt-out was not saved to disk", bundle: L10n.bundle)
+                        alert.informativeText = String(localized: "Winnel could not persist an automation privacy opt-out to the vault or journal. Cancel quit and unlock Winnel (resolving any storage recovery first) to retry saving, or quit anyway.", bundle: L10n.bundle)
+                    } else if model.hasUnpersistedPauseRestoration {
+                        alert.messageText = String(localized: "Capture pause could not be saved to disk", bundle: L10n.bundle)
+                        alert.informativeText = String(localized: "Winnel could not persist your restored capture pause after a failed automation resume. Cancel quit and resolve storage recovery to retry saving, or quit anyway.", bundle: L10n.bundle)
+                    } else {
+                        alert.messageText = String(localized: "Temporary export staging file could not be removed", bundle: L10n.bundle)
+                        alert.informativeText = String(localized: "Winnel could not remove a temporary export staging artifact from its destination folder. Cancel quit after restoring folder permissions to retry cleanup automatically, or quit anyway.", bundle: L10n.bundle)
+                    }
+                    alert.addButton(withTitle: String(localized: "Cancel Quit", bundle: L10n.bundle))
+                    alert.addButton(withTitle: String(localized: "Quit Anyway", bundle: L10n.bundle))
+                    let response = alert.runModal()
+                    guard Self.shouldFinalizeQuitAfterUnpersistedOptOut(response: response) else {
+                        quitting = false
+                        model.cancelIncompleteShutdownForUserRetry()
+                        configureShortcuts()
+                        refreshMenu()
+                        refreshQueueHUD()
+                        if panel?.isVisible == true { watchForClickAway() }
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                    await model.finalizeShutdownAfterUserConfirmedQuit()
+                }
+            }
+            terminationConfirmed = true
+            shortcuts.shutdown()
+            if let localKeys { NSEvent.removeMonitor(localKeys); self.localKeys = nil }
+            if let localActivityMonitor { NSEvent.removeMonitor(localActivityMonitor); self.localActivityMonitor = nil }
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

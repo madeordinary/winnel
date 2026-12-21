@@ -71,19 +71,19 @@ final class ManifestCodecAndSearchTests: XCTestCase {
 
     func testVersionFirstDecodeRejectsFutureVersionsAndCorruptInputs() throws {
         // Future JSON schema with unknown enum case must report .unsupportedVersion (not .corruptData).
-        let futureJSON = Data(#"{"schemaVersion":4,"settings":{"retention":"tenYears"}}"#.utf8)
+        let futureJSON = Data(#"{"schemaVersion":5,"settings":{"retention":"tenYears"}}"#.utf8)
         XCTAssertThrowsError(try ManifestCodec.decode(futureJSON)) { error in
             XCTAssertEqual(error as? ManifestCodecError, .unsupportedVersion)
         }
 
-        // Future binary header byte (WNLM\x05) must report .unsupportedVersion.
-        let futureBinaryHeader = Data([0x57, 0x4E, 0x4C, 0x4D, 0x05]) + Data("bplist00".utf8)
+        // Future binary header byte (WNLM\x06) must report .unsupportedVersion.
+        let futureBinaryHeader = Data([0x57, 0x4E, 0x4C, 0x4D, 0x06]) + Data("bplist00".utf8)
         XCTAssertThrowsError(try ManifestCodec.decode(futureBinaryHeader)) { error in
             XCTAssertEqual(error as? ManifestCodecError, .unsupportedVersion)
         }
 
         // Frozen immutable WNLM\x02 (UInt16 item flags) byte fixture produced under the c2ffbc6
-        // format (independent of the current WNLM\x04 encoder) must remain decodable verbatim.
+        // format (independent of the current WNLM\x05 encoder) must remain decodable verbatim.
         let frozenV2Base64 = "V05MTQIAAAACAAAAAAAJAAAJAAAAAC0AAAkAAAABAAAAAAD0A4CAgAqAgID6AQAAAAAAAAAAAAABERERESIiMzNERFVVVVVVVQEADxEREREiIjMzRERVVVVVVVVBxYIUQAAAAAABQAVmcC12Mg5MZWdhY3kgdjIgaXRlbQ5MZWdhY3kgdjIgaXRlbRFjb20uZXhhbXBsZS5ub3RlcwVOb3RlcwAA"
         let frozenV2Data = try XCTUnwrap(Data(base64Encoded: frozenV2Base64))
         XCTAssertEqual(frozenV2Data.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, 0x02]))
@@ -96,7 +96,7 @@ final class ManifestCodecAndSearchTests: XCTestCase {
         XCTAssertEqual(decodedLegacyV2.items[0].source.bundleIdentifier, "com.example.notes")
         XCTAssertTrue(decodedLegacyV2.items[0].isPinned)
 
-        // WNLM\x03 (UInt32 flags, schema 2) must round-trip cleanly alongside WNLM\x04.
+        // WNLM\x03 (UInt32 flags, schema 2) and WNLM\x04 (schema 3) must round-trip cleanly alongside WNLM\x05.
         let v3State = LibraryState(schemaVersion: 2, items: decodedLegacyV2.items, stacks: [], settings: Settings(), lastUserCopyID: decodedLegacyV2.lastUserCopyID)
         let v3Data = try ManifestCodec.encode(v3State, formatVersion: ManifestCodec.binaryFormatVersionV3)
         XCTAssertEqual(v3Data.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, 0x03]))
@@ -105,19 +105,31 @@ final class ManifestCodecAndSearchTests: XCTestCase {
         XCTAssertEqual(decodedV3.schemaVersion, 2)
         XCTAssertEqual(decodedV3.items.count, 1)
 
-        // Binary WNLM\x02 containing schemaVersion 4 in header must report .unsupportedVersion.
-        let futureBinarySchema = Data([0x57, 0x4E, 0x4C, 0x4D, 0x02, 0x00, 0x00, 0x00, 0x04])
+        let v4State = LibraryState(schemaVersion: 3, items: decodedLegacyV2.items, stacks: [], settings: Settings(), lastUserCopyID: decodedLegacyV2.lastUserCopyID)
+        let v4Data = try ManifestCodec.encode(v4State, formatVersion: ManifestCodec.binaryFormatVersionV4)
+        XCTAssertEqual(v4Data.prefix(5), Data([0x57, 0x4E, 0x4C, 0x4D, 0x04]))
+        XCTAssertTrue(ManifestCodec.isBinaryManifest(v4Data))
+        let decodedV4 = try ManifestCodec.decode(v4Data)
+        XCTAssertEqual(decodedV4.schemaVersion, 3)
+        XCTAssertEqual(decodedV4.items.count, 1)
+
+        // Binary WNLM\x02 containing schemaVersion 5 in header must report .unsupportedVersion.
+        let futureBinarySchema = Data([0x57, 0x4E, 0x4C, 0x4D, 0x02, 0x00, 0x00, 0x00, 0x05])
         XCTAssertThrowsError(try ManifestCodec.decode(futureBinarySchema)) { error in
             XCTAssertEqual(error as? ManifestCodecError, .unsupportedVersion)
         }
 
-        // Format/schema mismatch (WNLM\x02 claiming schema 3 or WNLM\x04 claiming schema 2) must report .corruptData.
+        // Format/schema mismatch (WNLM\x02 claiming schema 3, WNLM\x04 claiming schema 2, WNLM\x05 claiming schema 3) must report .corruptData.
         let mismatchV2Schema3 = Data([0x57, 0x4E, 0x4C, 0x4D, 0x02, 0x00, 0x00, 0x00, 0x03])
         XCTAssertThrowsError(try ManifestCodec.decode(mismatchV2Schema3)) { error in
             XCTAssertEqual(error as? ManifestCodecError, .corruptData)
         }
         let mismatchV4Schema2 = Data([0x57, 0x4E, 0x4C, 0x4D, 0x04, 0x00, 0x00, 0x00, 0x02])
         XCTAssertThrowsError(try ManifestCodec.decode(mismatchV4Schema2)) { error in
+            XCTAssertEqual(error as? ManifestCodecError, .corruptData)
+        }
+        let mismatchV5Schema3 = Data([0x57, 0x4E, 0x4C, 0x4D, 0x05, 0x00, 0x00, 0x00, 0x03])
+        XCTAssertThrowsError(try ManifestCodec.decode(mismatchV5Schema3)) { error in
             XCTAssertEqual(error as? ManifestCodecError, .corruptData)
         }
 

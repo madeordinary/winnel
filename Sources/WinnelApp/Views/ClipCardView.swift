@@ -36,6 +36,8 @@ struct ClipCardView: View {
     var onCopyOCRText: (() -> Void)? = nil
     var onCopyAndPin: (() -> Void)? = nil
     var onCopyAndDelete: (() -> Void)? = nil
+    var onCopyAsCodeBlock: (() -> Void)? = nil
+    var onAddToDropShelf: (() -> Void)? = nil
     var onEditAnnotations: (() -> Void)? = nil
     var stacks: [SavedStack] = []
     var onAddToStack: ((UUID) -> Void)? = nil
@@ -452,6 +454,9 @@ struct ClipCardView: View {
         if !autoCopiesAsPlainText, let onCopyPlainText, [.text, .richText, .url].contains(item.kind) {
             Button(String(localized: "Copy as Plain Text", bundle: L10n.bundle)) { onCopyPlainText() }
         }
+        if let onCopyAsCodeBlock {
+            Button(String(localized: "Copy as Code Block", bundle: L10n.bundle)) { onCopyAsCodeBlock() }
+        }
         if let onCopyTransform, [.text, .richText, .url].contains(item.kind) {
             Menu(String(localized: "Copy Transformed", bundle: L10n.bundle)) {
                 GroupedTransformMenuItems(onSelect: onCopyTransform)
@@ -486,6 +491,9 @@ struct ClipCardView: View {
                     Button(stack.name) { onAddToStack(stack.id) }
                 }
             }
+        }
+        if let onAddToDropShelf {
+            Button(String(localized: "Add to Drop Shelf", bundle: L10n.bundle)) { onAddToDropShelf() }
         }
         Divider()
         Button(String(localized: "Delete Everywhere…", bundle: L10n.bundle), role: .destructive) { onDelete() }

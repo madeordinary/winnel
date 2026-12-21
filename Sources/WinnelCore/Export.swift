@@ -16,6 +16,21 @@ public struct ExportDocument: Sendable {
     public var assets: [String: Data]
 }
 public enum ExportError: Error, Equatable { case emptySelection, unsafeDestination, destinationExists, unsupportedImage, tooLarge }
+
+/// Thrown when an export fails or is canceled AND removing the staged temporary artifact also
+/// fails, so callers retain cleanup ownership and surface a content-free warning instead of
+/// silently discarding plaintext staging files on disk.
+public struct ExportStagingCleanupError: Error, Sendable {
+    public let stagingURL: URL
+    public let operationWasCancelled: Bool
+    public let underlyingErrorDescription: String
+
+    public init(stagingURL: URL, operationWasCancelled: Bool, underlyingErrorDescription: String) {
+        self.stagingURL = stagingURL
+        self.operationWasCancelled = operationWasCancelled
+        self.underlyingErrorDescription = underlyingErrorDescription
+    }
+}
 public enum ExportBuilder {
     private struct JSONDocument: Encodable { let schemaVersion: Int; let title: String; let items: [JSONItem] }
     private struct JSONItem: Encodable {
@@ -71,6 +86,20 @@ public enum ExportBuilder {
 /// Writes exactly the previewed document and asset list into a new user-selected folder.
 /// Existing paths are never overwritten. Only caller-supplied captured bytes are written.
 public enum ExportWriter {
+    private static func isConfirmedAbsentError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
+        }
+        return false
+    }
+
     public static func write(document: ExportDocument, to directory: URL) throws {
         try Task.checkCancellation()
         let fm = FileManager.default
@@ -89,6 +118,59 @@ public enum ExportWriter {
             }
             try Task.checkCancellation()
             try fm.moveItem(at: staging, to: directory)
-        } catch { try? fm.removeItem(at: staging); throw error }
+        } catch let writeError {
+            do {
+                try fm.removeItem(at: staging)
+            } catch let cleanupError where !isConfirmedAbsentError(cleanupError) {
+                throw ExportStagingCleanupError(
+                    stagingURL: staging,
+                    operationWasCancelled: writeError is CancellationError,
+                    underlyingErrorDescription: cleanupError.localizedDescription
+                )
+            } catch {}
+            throw writeError
+        }
+    }
+
+    /// Stages the complete export folder first, invokes `beforePublish` immediately prior to
+    /// atomic destination publication, and discards staging cleanly if authorization is revoked.
+    public static func write(
+        document: ExportDocument,
+        to directory: URL,
+        beforePublish: (@Sendable () async -> Bool)?
+    ) async throws {
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        guard directory.isFileURL, directory.lastPathComponent != ".", directory.lastPathComponent != "..",
+              directory.deletingLastPathComponent().resolvingSymlinksInPath() == directory.deletingLastPathComponent().standardizedFileURL,
+              document.suggestedFilename == "winnel-export.md" || document.suggestedFilename == "winnel-export.json",
+              document.assets.keys.allSatisfy({ !$0.contains("/") && !$0.contains("\\") && $0 != "." && $0 != ".." }) else { throw ExportError.unsafeDestination }
+        guard !fm.fileExists(atPath: directory.path) else { throw ExportError.destinationExists }
+        let staging = directory.deletingLastPathComponent().appendingPathComponent(".winnel-export-" + UUID().uuidString)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            try document.content.write(to: staging.appendingPathComponent(document.suggestedFilename), options: .withoutOverwriting)
+            if !document.assets.isEmpty {
+                let assets = staging.appendingPathComponent("assets"); try fm.createDirectory(at: assets, withIntermediateDirectories: false)
+                for (name, data) in document.assets { try Task.checkCancellation(); try data.write(to: assets.appendingPathComponent(name), options: .withoutOverwriting) }
+            }
+            try Task.checkCancellation()
+            if let beforePublish {
+                guard await beforePublish() else { throw CancellationError() }
+            }
+            try Task.checkCancellation()
+            try fm.moveItem(at: staging, to: directory)
+        } catch let writeError {
+            do {
+                try fm.removeItem(at: staging)
+            } catch let cleanupError where !isConfirmedAbsentError(cleanupError) {
+                throw ExportStagingCleanupError(
+                    stagingURL: staging,
+                    operationWasCancelled: writeError is CancellationError,
+                    underlyingErrorDescription: cleanupError.localizedDescription
+                )
+            } catch {}
+            throw writeError
+        }
     }
 }

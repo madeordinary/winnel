@@ -290,11 +290,13 @@ public enum SearchEngine {
         public let minTier: Int
         public let totalTier: Int
         public let matchedInOCR: Bool
-        public init(item: ClipboardItem, minTier: Int, totalTier: Int, matchedInOCR: Bool = false) {
+        public let originalOffset: Int
+        public init(item: ClipboardItem, minTier: Int, totalTier: Int, matchedInOCR: Bool = false, originalOffset: Int = 0) {
             self.item = item
             self.minTier = minTier
             self.totalTier = totalTier
             self.matchedInOCR = matchedInOCR
+            self.originalOffset = originalOffset
         }
     }
 
@@ -337,6 +339,7 @@ public enum SearchEngine {
         stacks: [SavedStack],
         fullTextByID: [UUID: String] = [:],
         ocrTextByID: [UUID: String] = [:],
+        lastUserCopyID: UUID? = nil,
         calendar: Calendar = .current
     ) -> [ClipboardItem] {
         let parsed = SearchQuery.parse(rawQuery, calendar: calendar)
@@ -352,7 +355,8 @@ public enum SearchEngine {
             stackNamesByItemID: stackMap,
             savedIDs: savedIDs,
             fullTextByID: fullTextByID,
-            ocrTextByID: ocrTextByID
+            ocrTextByID: ocrTextByID,
+            lastUserCopyID: lastUserCopyID
         )
     }
 
@@ -362,10 +366,16 @@ public enum SearchEngine {
         stackNamesByItemID: [UUID: [String]],
         savedIDs: Set<UUID>,
         fullTextByID: [UUID: String] = [:],
-        ocrTextByID: [UUID: String] = [:]
+        ocrTextByID: [UUID: String] = [:],
+        lastUserCopyID: UUID? = nil,
+        originalOffsetsByID: [UUID: Int]? = nil
     ) -> [ClipboardItem] {
         if parsed.isEmpty {
-            return items.filter(\.isRecent).sorted { $0.copiedAt > $1.copiedAt }
+            return items.enumerated()
+                .filter(\.element.isRecent)
+                .map { (offset: originalOffsetsByID?[$0.element.id] ?? $0.offset, element: $0.element) }
+                .sorted { LibraryState.isMoreRecent($0, than: $1, lastUserCopyID: lastUserCopyID) }
+                .map(\.element)
         }
         let prepared = prepare(parsed: parsed)
         let matches = rank(
@@ -374,9 +384,10 @@ public enum SearchEngine {
             stackNamesByItemID: stackNamesByItemID,
             savedIDs: savedIDs,
             fullTextByID: fullTextByID,
-            ocrTextByID: ocrTextByID
+            ocrTextByID: ocrTextByID,
+            originalOffsetsByID: originalOffsetsByID
         )
-        return sortRanked(matches)
+        return sortRanked(matches, lastUserCopyID: lastUserCopyID)
     }
 
     public static func searchDetailed(
@@ -385,12 +396,16 @@ public enum SearchEngine {
         stackNamesByItemID: [UUID: [String]],
         savedIDs: Set<UUID>,
         fullTextByID: [UUID: String] = [:],
-        ocrTextByID: [UUID: String] = [:]
+        ocrTextByID: [UUID: String] = [:],
+        lastUserCopyID: UUID? = nil,
+        originalOffsetsByID: [UUID: Int]? = nil
     ) -> [RankedMatch] {
         if parsed.isEmpty {
-            return items.filter(\.isRecent)
-                .sorted { $0.copiedAt > $1.copiedAt }
-                .map { RankedMatch(item: $0, minTier: 6, totalTier: 6, matchedInOCR: false) }
+            return items.enumerated()
+                .filter(\.element.isRecent)
+                .map { (offset: originalOffsetsByID?[$0.element.id] ?? $0.offset, element: $0.element) }
+                .sorted { LibraryState.isMoreRecent($0, than: $1, lastUserCopyID: lastUserCopyID) }
+                .map { RankedMatch(item: $0.element, minTier: 6, totalTier: 6, matchedInOCR: false, originalOffset: $0.offset) }
         }
         let prepared = prepare(parsed: parsed)
         let matches = rank(
@@ -399,9 +414,10 @@ public enum SearchEngine {
             stackNamesByItemID: stackNamesByItemID,
             savedIDs: savedIDs,
             fullTextByID: fullTextByID,
-            ocrTextByID: ocrTextByID
+            ocrTextByID: ocrTextByID,
+            originalOffsetsByID: originalOffsetsByID
         )
-        return sortRankedDetailed(matches)
+        return sortRankedDetailed(matches, lastUserCopyID: lastUserCopyID)
     }
 
     public static func rank(
@@ -410,19 +426,22 @@ public enum SearchEngine {
         stackNamesByItemID: [UUID: [String]],
         savedIDs: Set<UUID>,
         fullTextByID: [UUID: String] = [:],
-        ocrTextByID: [UUID: String] = [:]
+        ocrTextByID: [UUID: String] = [:],
+        originalOffsetsByID: [UUID: Int]? = nil
     ) -> [RankedMatch] {
         guard !prepared.parsed.hasImpossibleFilter else { return [] }
         var ranked: [RankedMatch] = []
         ranked.reserveCapacity(min(items.count, 128))
-        for item in items {
+        for (offset, item) in items.enumerated() {
+            let effectiveOffset = originalOffsetsByID?[item.id] ?? offset
             if let match = rankItem(
                 item,
                 prepared: prepared,
                 itemStacks: stackNamesByItemID[item.id] ?? [],
                 savedIDs: savedIDs,
                 hydratedText: fullTextByID[item.id],
-                ocrText: ocrTextByID[item.id] ?? item.ocrText
+                ocrText: ocrTextByID[item.id] ?? item.ocrText,
+                originalOffset: effectiveOffset
             ) {
                 ranked.append(match)
             }
@@ -438,7 +457,8 @@ public enum SearchEngine {
         itemStacks: [String],
         savedIDs: Set<UUID>,
         hydratedText: String?,
-        ocrText: String? = nil
+        ocrText: String? = nil,
+        originalOffset: Int = 0
     ) -> RankedMatch? {
         guard !prepared.parsed.hasImpossibleFilter else { return nil }
         let effectiveOCR = ocrText ?? item.ocrText
@@ -455,7 +475,7 @@ public enum SearchEngine {
         }
 
         if prepared.compiledTextTerms.isEmpty && prepared.compiledTagOrHex.isEmpty {
-            return RankedMatch(item: item, minTier: 6, totalTier: 6, matchedInOCR: false)
+            return RankedMatch(item: item, minTier: 6, totalTier: 6, matchedInOCR: false, originalOffset: originalOffset)
         }
 
         let firstLine = prepared.compiledTextTerms.isEmpty ? "" : firstLineExcerpt(item.textPreview)
@@ -496,25 +516,25 @@ public enum SearchEngine {
             if result.viaOCR { matchedInOCR = true }
         }
 
-        return RankedMatch(item: item, minTier: minTier, totalTier: totalTier, matchedInOCR: matchedInOCR)
+        return RankedMatch(item: item, minTier: minTier, totalTier: totalTier, matchedInOCR: matchedInOCR, originalOffset: originalOffset)
     }
 
     /// Canonical comparator preserving full `RankedMatch` provenance (including `matchedInOCR`).
-    public static func sortRankedDetailed(_ matches: [RankedMatch]) -> [RankedMatch] {
+    public static func sortRankedDetailed(_ matches: [RankedMatch], lastUserCopyID: UUID? = nil) -> [RankedMatch] {
         matches.sorted { lhs, rhs in
             if lhs.minTier != rhs.minTier { return lhs.minTier > rhs.minTier }
             if lhs.totalTier != rhs.totalTier { return lhs.totalTier > rhs.totalTier }
-            if lhs.item.copiedAt != rhs.item.copiedAt { return lhs.item.copiedAt > rhs.item.copiedAt }
-            if lhs.item.effectiveOccurrenceRevision != rhs.item.effectiveOccurrenceRevision {
-                return lhs.item.effectiveOccurrenceRevision > rhs.item.effectiveOccurrenceRevision
-            }
-            return lhs.item.id.uuidString < rhs.item.id.uuidString
+            return LibraryState.isMoreRecent(
+                (offset: lhs.originalOffset, element: lhs.item),
+                than: (offset: rhs.originalOffset, element: rhs.item),
+                lastUserCopyID: lastUserCopyID
+            )
         }
     }
 
     /// Canonical comparator shared by all search surfaces and streaming/transient merges.
-    public static func sortRanked(_ matches: [RankedMatch]) -> [ClipboardItem] {
-        sortRankedDetailed(matches).map(\.item)
+    public static func sortRanked(_ matches: [RankedMatch], lastUserCopyID: UUID? = nil) -> [ClipboardItem] {
+        sortRankedDetailed(matches, lastUserCopyID: lastUserCopyID).map(\.item)
     }
 
     fileprivate struct CompiledNeedle: Sendable {

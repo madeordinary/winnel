@@ -118,7 +118,12 @@ extension EncryptedVaultTests {
             do { try await vault.commit(manifest: Data("next".utf8), newPayloads: [id: Data("fixture".utf8)], retaining: [id]); XCTFail("Fault not reached") }
             catch {
                 let committed = stage == .afterManifestRename || stage == .beforeGarbageCollection
-                XCTAssertEqual(error as? VaultError, committed ? .garbageCollectionFailed : .ioFailure)
+                let expectedError: VaultError = switch stage {
+                case .afterManifestRename: .manifestDirectorySyncFailed
+                case .beforeGarbageCollection: .garbageCollectionFailed
+                default: .ioFailure
+                }
+                XCTAssertEqual(error as? VaultError, expectedError)
                 faults.set(nil)
                 let loaded = try await vault.loadManifest()
                 XCTAssertEqual(loaded, Data((committed ? "next" : "prior").utf8))

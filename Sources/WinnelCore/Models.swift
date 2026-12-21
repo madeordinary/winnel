@@ -11,7 +11,7 @@ public enum ClipKind: String, Codable, CaseIterable, Sendable {
         case "public.url": return .url
         case "public.png", "public.tiff", "public.jpeg": return .image
         case "public.rtf": return .richText
-        case "public.utf8-plain-text", "public.text": return .text
+        case "public.utf8-plain-text", "public.text", "public.plain-text": return .text
         default: return nil
         }
     }
@@ -1008,6 +1008,15 @@ public struct Settings: Codable, Equatable, Sendable {
     /// Stored as string IDs so unknown future preset IDs round-trip harmlessly without `.corruptData`.
     public var enabledSecretIgnorePresets: [String]? = nil
     public var customIgnoreRules: [ContentIgnoreRule]? = nil
+    // Wave 3 (WNLM\x05 / schema v4) optional Auto-Stack, Drop Shelf, and local Automation preferences.
+    public var autoStackRules: [AutoStackRule]? = nil
+    public var allowAutoStackInRAMOnly: Bool? = nil
+    public var dropShelfEnabled: Bool? = nil
+    /// Granular opt-in local macOS Automation (.sdef / AppleScript) consent gates — all OFF by default.
+    public var automationControlEnabled: Bool? = nil
+    public var automationWriteEnabled: Bool? = nil
+    public var automationClipboardEnabled: Bool? = nil
+    public var automationReadEnabled: Bool? = nil
     public var effectiveSkippedCaptureKinds: Set<ClipKind> { skippedCaptureKinds ?? [] }
     public var effectiveShowFloatingQueueCard: Bool { showFloatingQueueCard ?? true }
     public var effectiveOpenPaletteAtPointer: Bool { openPaletteAtPointer ?? false }
@@ -1027,6 +1036,13 @@ public struct Settings: Codable, Equatable, Sendable {
     public var effectivePauseCaptureWhileLocked: Bool { pauseCaptureWhileLocked ?? false }
     public var effectiveEnabledSecretIgnorePresetIDs: [String] { enabledSecretIgnorePresets ?? [] }
     public var effectiveCustomIgnoreRules: [ContentIgnoreRule] { customIgnoreRules ?? [] }
+    public var effectiveAutoStackRules: [AutoStackRule] { autoStackRules ?? [] }
+    public var effectiveAllowAutoStackInRAMOnly: Bool { allowAutoStackInRAMOnly ?? false }
+    public var effectiveDropShelfEnabled: Bool { dropShelfEnabled ?? true }
+    public var effectiveAutomationControlEnabled: Bool { automationControlEnabled ?? false }
+    public var effectiveAutomationWriteEnabled: Bool { automationWriteEnabled ?? false }
+    public var effectiveAutomationClipboardEnabled: Bool { automationClipboardEnabled ?? false }
+    public var effectiveAutomationReadEnabled: Bool { automationReadEnabled ?? false }
     public func secretIgnoreConfiguration(revision: UInt64 = 0) -> SecretIgnoreConfiguration {
         SecretIgnoreConfiguration(
             revision: revision,
@@ -1041,6 +1057,15 @@ public struct Settings: Codable, Equatable, Sendable {
             || pauseCaptureWhileLocked != nil
             || enabledSecretIgnorePresets != nil
             || customIgnoreRules != nil
+    }
+    public var hasWave3Settings: Bool {
+        autoStackRules != nil
+            || allowAutoStackInRAMOnly != nil
+            || dropShelfEnabled != nil
+            || automationControlEnabled != nil
+            || automationWriteEnabled != nil
+            || automationClipboardEnabled != nil
+            || automationReadEnabled != nil
     }
     public init() {}
 }

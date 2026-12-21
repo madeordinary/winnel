@@ -8,15 +8,7 @@ enum WinnelStyle {
     static let surface = Color(nsColor: .controlBackgroundColor)
     static let border = Color(nsColor: .separatorColor)
     static func displayText(_ text: String) -> String {
-        let controls: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
-        guard text.unicodeScalars.contains(where: { controls.contains($0.value) }) else { return text }
-        var result = String(); result.reserveCapacity(text.utf8.count)
-        for scalar in text.unicodeScalars {
-            // Keep clipboard bytes unchanged; avoid an allocation per character in ordinary text.
-            if controls.contains(scalar.value) { result += "⟦U+" + String(scalar.value, radix: 16).uppercased() + "⟧" }
-            else { result.unicodeScalars.append(scalar) }
-        }
-        return result
+        DisplayTextSanitizer.escapeControls(text)
     }
     /// Storage sizes use binary units so the 20 MB and 2 GB budgets read as configured.
     static func bytes(_ count: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .binary) }
@@ -735,6 +727,13 @@ struct LockedLibraryView: View {
             .controlSize(.large)
             .disabled(!model.libraryReady || model.accessState == .authenticating)
             .keyboardShortcut(.defaultAction)
+            if model.hasUnpersistedAutomationOptOut {
+                Text(String(localized: "An automation opt-out could not be written to disk. Unlock Winnel (and resolve any storage recovery) to finish saving privacy settings.", bundle: L10n.bundle))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
+            }
             if model.libraryReady && !model.canAuthenticateWithDevice {
                 Text(String(localized: "macOS authentication is currently unavailable. Configure Touch ID or a login password in System Settings to unlock.", bundle: L10n.bundle))
                     .font(.caption)
@@ -757,6 +756,8 @@ struct PayloadPreviewView: View {
     var thumbnailImage: NSImage? = nil
     let thumbnailFinished: Bool
     var linkAction: PreviewLinkAction? = nil
+    var precomputedCodeHighlight: CodeHighlightResult? = nil
+    var precomputedSafeHTML: SafeHTMLPreviewResult? = nil
     var textScale: CGFloat = 1.0
     var recognizedOCRText: String? = nil
     var isExtractingOCR: Bool = false
@@ -764,6 +765,7 @@ struct PayloadPreviewView: View {
     var onCopyOCRText: (() -> Void)? = nil
     var onSaveOCRAsClip: ((String) -> Void)? = nil
     var onCopyColorFormat: ((ColorFormat) -> Void)? = nil
+    var onCopyAsCodeBlock: (() -> Void)? = nil
     var onOpenLink: (() -> Void)? = nil
 
     var body: some View {
@@ -852,8 +854,45 @@ struct PayloadPreviewView: View {
                             }
                         }
                     } else {
-                        Text(WinnelStyle.displayText(excerpt?.text ?? item.textPreview)).font(.system(size: 13 * textScale)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                        if excerpt?.isTruncated == true { Text(String(localized: "Showing a bounded text excerpt. Copy and Export still use the complete captured content.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary) }
+                        let rawText = excerpt?.text ?? item.textPreview
+                        if let htmlResult = precomputedSafeHTML, htmlResult.isHTML {
+                            SafeHTMLPreviewView(
+                                rendered: htmlResult,
+                                precomputedSourceHighlight: precomputedCodeHighlight,
+                                textScale: textScale,
+                                sourceTruncated: excerpt?.isTruncated == true,
+                                onCopyAsCodeBlock: onCopyAsCodeBlock
+                            )
+                            .id(item.id)
+                        } else if precomputedSafeHTML == nil && precomputedCodeHighlight == nil && rawText.utf8.count <= 4_096 && SafeHTMLPreview.looksLikeHTML(rawText) {
+                            SafeHTMLPreviewView(
+                                rendered: SafeHTMLPreview.render(rawText),
+                                precomputedSourceHighlight: nil,
+                                textScale: textScale,
+                                sourceTruncated: excerpt?.isTruncated == true,
+                                onCopyAsCodeBlock: onCopyAsCodeBlock
+                            )
+                            .id(item.id)
+                        } else if let highlighted = precomputedCodeHighlight ?? (rawText.utf8.count <= 4_096 ? CodeHighlighter.highlight(rawText) : nil),
+                                  highlighted.isLikelyCode {
+                            CodeHighlightedTextView(
+                                result: highlighted,
+                                textScale: textScale,
+                                sourceTruncated: excerpt?.isTruncated == true,
+                                onCopyAsCodeBlock: onCopyAsCodeBlock
+                            )
+                        } else {
+                            // Enforce the 32 KiB post-escape display ceiling on plain-text previews without heavy body tokenization.
+                            let bounded = precomputedCodeHighlight.map { ($0.displayText, $0.isTruncated) }
+                                ?? {
+                                    let res = DisplayTextSanitizer.boundedEscaped(rawText, maxUTF8Bytes: CodeHighlighter.maxDisplayUTF8Bytes)
+                                    return (res.text, res.isTruncated)
+                                }()
+                            Text(bounded.0).font(.system(size: 13 * textScale)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            if bounded.1 || excerpt?.isTruncated == true {
+                                Text(String(localized: "Showing a bounded text excerpt. Copy and Export still use the complete captured content.", bundle: L10n.bundle)).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
                 if item.canRunOCR {
@@ -907,6 +946,139 @@ struct PayloadPreviewView: View {
                             .background(WinnelStyle.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Safe zero-WebKit lexical syntax-highlighted text view using O(N) AttributedString segment appending.
+struct CodeHighlightedTextView: View {
+    let result: CodeHighlightResult
+    var textScale: CGFloat = 1.0
+    var sourceTruncated: Bool = false
+    var onCopyAsCodeBlock: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label(result.language.displayName, systemImage: "chevron.left.forwardslash.chevron.right")
+                    .font(.system(size: 10.5 * textScale, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let onCopyAsCodeBlock {
+                    Button(action: onCopyAsCodeBlock) {
+                        Label(String(localized: "Copy as Code Block", bundle: L10n.bundle), systemImage: "curlybraces")
+                    }
+                    .controlSize(.small)
+                }
+            }
+            Text(attributedCode())
+                .font(.system(size: 12 * textScale, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(WinnelStyle.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if result.isTruncated || sourceTruncated {
+                Text(String(localized: "Showing a bounded 32 KiB highlighted preview. Copy and Copy as Code Block use the complete captured content.", bundle: L10n.bundle))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Appends each token segment once in O(N) time — avoiding quadratic AttributedString range lookups.
+    private func attributedCode() -> AttributedString {
+        var out = AttributedString()
+        let text = result.displayText
+        for token in result.tokens {
+            var segment = AttributedString(String(text[token.range]))
+            segment.foregroundColor = color(for: token.kind)
+            if token.kind == .keyword {
+                segment.font = .system(size: 12 * textScale, weight: .semibold, design: .monospaced)
+            }
+            out.append(segment)
+        }
+        return out
+    }
+
+    private func color(for kind: CodeTokenKind) -> Color {
+        let dark = scheme == .dark
+        switch kind {
+        case .plain, .punctuation: return .primary
+        case .keyword: return dark ? Color(red: 0.99, green: 0.45, blue: 0.65) : Color(red: 0.68, green: 0.14, blue: 0.45)
+        case .string: return dark ? Color(red: 0.99, green: 0.55, blue: 0.42) : Color(red: 0.77, green: 0.18, blue: 0.10)
+        case .number: return dark ? Color(red: 0.82, green: 0.75, blue: 0.42) : Color(red: 0.11, green: 0.00, blue: 0.81)
+        case .comment: return .secondary
+        case .typeName: return dark ? Color(red: 0.42, green: 0.82, blue: 0.96) : Color(red: 0.16, green: 0.45, blue: 0.56)
+        case .property, .attribute: return dark ? Color(red: 0.62, green: 0.78, blue: 0.99) : Color(red: 0.25, green: 0.42, blue: 0.62)
+        case .tag: return dark ? Color(red: 0.45, green: 0.85, blue: 0.68) : Color(red: 0.13, green: 0.48, blue: 0.34)
+        }
+    }
+}
+
+/// Safe zero-WebKit, zero-JavaScript HTML preview defaulting to highlighted HTML Source so raw
+/// plain-text clips (including comments, scripts, styles, or JSX) are always shown honestly as
+/// Copy and Paste will deliver them, with an explicit opt-in toggle to inert Safe Text.
+struct SafeHTMLPreviewView: View {
+    let rendered: SafeHTMLPreviewResult
+    var precomputedSourceHighlight: CodeHighlightResult? = nil
+    var textScale: CGFloat = 1.0
+    var sourceTruncated: Bool = false
+    var onCopyAsCodeBlock: (() -> Void)? = nil
+    @State private var showSource = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("", selection: $showSource) {
+                    Text(String(localized: "HTML Source", bundle: L10n.bundle)).tag(true)
+                    Text(String(localized: "Safe Text", bundle: L10n.bundle)).tag(false)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel(String(localized: "HTML preview mode", bundle: L10n.bundle))
+                .frame(maxWidth: 190)
+                Spacer()
+                if let onCopyAsCodeBlock {
+                    Button(action: onCopyAsCodeBlock) {
+                        Label(String(localized: "Copy as Code Block", bundle: L10n.bundle), systemImage: "curlybraces")
+                    }
+                    .controlSize(.small)
+                }
+            }
+            if showSource {
+                CodeHighlightedTextView(
+                    result: precomputedSourceHighlight ?? CodeHighlighter.highlight(rendered.sourceSnippet, language: .html),
+                    textScale: textScale,
+                    sourceTruncated: sourceTruncated || rendered.isTruncated,
+                    onCopyAsCodeBlock: nil
+                )
+            } else {
+                Text(rendered.plainText.isEmpty
+                     ? String(localized: "No visible text in this HTML snippet.", bundle: L10n.bundle)
+                     : rendered.plainText)
+                    .font(.system(size: 13 * textScale))
+                    .foregroundStyle(rendered.plainText.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(WinnelStyle.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(
+                    rendered.droppedHiddenContent
+                        ? String(localized: "Some content (tags, comments, scripts or styles) is hidden in Safe Text view. Copy and Paste use the complete raw text.", bundle: L10n.bundle)
+                        : String(localized: "HTML tags are hidden in Safe Text view. Copy and Paste use the complete raw text.", bundle: L10n.bundle)
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if rendered.isTruncated || sourceTruncated {
+                    Text(String(localized: "Showing a bounded HTML text preview. Copy and Export still use the complete captured content.", bundle: L10n.bundle))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(String(localized: "Inert offline HTML preview. Scripts, styles and remote content are never executed or loaded.", bundle: L10n.bundle))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

@@ -2254,7 +2254,9 @@ extension AppModelTests {
         await model.waitForContentOperations()
         XCTAssertTrue(model.combinationPreview.isEmpty, "Expired item already read must never publish in Combination")
 
-        // Repeat the same two-item interleaving for startQueue.
+        // Repeat the same two-item interleaving for startQueue (restore 7d retention first so `second` starts live).
+        model.updateSettings { $0.retention = .sevenDays }
+        await model.waitForSettingsWrite()
         let third = try await addTextItem("third recent item", to: model, repo: repo, copiedAt: Date().addingTimeInterval(5))
         let agedSecond = try await repo.mutate { state in
             if let idx = state.items.firstIndex(where: { $0.id == second.id }) {
