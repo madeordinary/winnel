@@ -247,6 +247,7 @@ public struct SecretIgnoreConfiguration: Equatable, Sendable {
 /// loops, and guaranteed $O(N)$ scan speed.
 final class AhoCorasickMatcher: @unchecked Sendable {
     private let byteToClass: [Int] // 256-entry lookup table (0 = byte absent from all patterns)
+    private let asciiFoldedByteToClass: [Int] // 256-entry table folding ASCII A-Z -> a-z
     private let alphabetSize: Int
     private let transitions: [Int32]
     private let terminal: [Bool]
@@ -262,6 +263,11 @@ final class AhoCorasickMatcher: @unchecked Sendable {
         }
         let alpha = nextClass // includes class 0 ("other byte"); safely handles up to all 256 byte values
         self.byteToClass = classMap
+        var asciiFolded = classMap
+        for upper in 0x41...0x5A {
+            asciiFolded[upper] = classMap[upper + 32]
+        }
+        self.asciiFoldedByteToClass = asciiFolded
         self.alphabetSize = alpha
 
         var trieNext: [[Int32]] = [[Int32](repeating: -1, count: alpha)]
@@ -332,22 +338,37 @@ final class AhoCorasickMatcher: @unchecked Sendable {
         guard terminal.count > 1, !text.isEmpty else { return false }
         var copy = text
         let result: Bool? = copy.withUTF8 { buffer in
-            for idx in 0..<buffer.count where buffer[idx] >= 0x80 {
-                return nil
+            guard let inBase = buffer.baseAddress else { return false }
+            let count = buffer.count
+            let rawPtr = UnsafeRawPointer(inBase)
+            var idx = 0
+            let limit8 = count &- 7
+            while idx < limit8 {
+                if (rawPtr.loadUnaligned(fromByteOffset: idx, as: UInt64.self) & 0x8080_8080_8080_8080) != 0 {
+                    return nil
+                }
+                idx &+= 8
+            }
+            while idx < count {
+                if inBase[idx] >= 0x80 { return nil }
+                idx &+= 1
             }
             let alpha = alphabetSize
-            return byteToClass.withUnsafeBufferPointer { cmap in
+            precondition(asciiFoldedByteToClass.count == 256 && transitions.count == terminal.count * alpha)
+            return asciiFoldedByteToClass.withUnsafeBufferPointer { cmap in
                 transitions.withUnsafeBufferPointer { table in
                     terminal.withUnsafeBufferPointer { term in
+                        guard let cmapBase = cmap.baseAddress,
+                              let tableBase = table.baseAddress,
+                              let termBase = term.baseAddress else {
+                            return false
+                        }
                         var state = 0
-                        let count = buffer.count
                         var i = 0
                         while i < count {
-                            let raw = buffer[i]
-                            let b = (raw >= 0x41 && raw <= 0x5A) ? (raw &+ 32) : raw
-                            let c = cmap[Int(b)]
-                            state = Int(table[state &* alpha &+ c])
-                            if term[state] { return true }
+                            let c = cmapBase[Int(inBase[i])]
+                            state = Int(tableBase[state &* alpha &+ c])
+                            if termBase[state] { return true }
                             i &+= 1
                         }
                         return false
@@ -363,17 +384,24 @@ final class AhoCorasickMatcher: @unchecked Sendable {
     func containsMatch(inFoldedUTF8 bytes: [UInt8]) -> Bool {
         guard terminal.count > 1, !bytes.isEmpty else { return false }
         let alpha = alphabetSize
+        precondition(byteToClass.count == 256 && transitions.count == terminal.count * alpha)
         return bytes.withUnsafeBufferPointer { input in
             byteToClass.withUnsafeBufferPointer { cmap in
                 transitions.withUnsafeBufferPointer { table in
                     terminal.withUnsafeBufferPointer { term in
+                        guard let inBase = input.baseAddress,
+                              let cmapBase = cmap.baseAddress,
+                              let tableBase = table.baseAddress,
+                              let termBase = term.baseAddress else {
+                            return false
+                        }
                         var state = 0
                         let count = input.count
                         var i = 0
                         while i < count {
-                            let c = cmap[Int(input[i])]
-                            state = Int(table[state &* alpha &+ c])
-                            if term[state] { return true }
+                            let c = cmapBase[Int(inBase[i])]
+                            state = Int(tableBase[state &* alpha &+ c])
+                            if termBase[state] { return true }
                             i &+= 1
                         }
                         return false
